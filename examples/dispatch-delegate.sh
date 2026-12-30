@@ -38,6 +38,7 @@ TASK_REASONING=""
 GEMLATCH_BIN="${GEMLATCH_BIN:-}"
 TIMEOUT_SEC=600
 APPROVAL_TIMEOUT_SEC=180
+IGNORE_APPROVAL_CARDS=0
 PORT=3006
 CDP_PORT=9222
 FORCE=0
@@ -85,6 +86,7 @@ while [[ $# -gt 0 ]]; do
     --gemlatch-bin) GEMLATCH_BIN="$2"; shift 2 ;;
     --timeout-sec) TIMEOUT_SEC="$2"; shift 2 ;;
     --approval-timeout-sec) APPROVAL_TIMEOUT_SEC="$2"; shift 2 ;;
+    --ignore-approval-cards) IGNORE_APPROVAL_CARDS=1; shift ;;
     --port) PORT="$2"; shift 2 ;;
     --cdp-port) CDP_PORT="$2"; shift 2 ;;
     --force) FORCE=1; shift ;;
@@ -327,6 +329,9 @@ PY
   if [[ "$STOP_ON_ERROR" -eq 1 ]]; then
     CMD+=(--stop-on-error)
   fi
+  if [[ "$IGNORE_APPROVAL_CARDS" -eq 1 ]]; then
+    CMD+=(--ignore-approval-cards)
+  fi
   if [[ -n "$REPORT_PATH" ]]; then
     CMD+=(--report-path "$REPORT_PATH")
   fi
@@ -341,6 +346,9 @@ else
     --max-stdout-bytes "$MAX_STDOUT_BYTES"
     --format json
   )
+  if [[ "$IGNORE_APPROVAL_CARDS" -eq 1 ]]; then
+    CMD+=(--ignore-approval-cards)
+  fi
 
   if [[ -n "$TAB_URL" ]]; then
     CMD+=(--continue --tab-url "$TAB_URL")

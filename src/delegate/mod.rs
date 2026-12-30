@@ -305,6 +305,8 @@ pub struct DelegateOptions {
     pub force: bool,
     pub timeout_sec: u64,
     pub approval_timeout_sec: u64,
+    #[serde(default)]
+    pub ignore_approval_cards: bool,
     pub nudge_once: bool,
     pub allow_text_sentinel: bool,
     pub format: OutputFormat,

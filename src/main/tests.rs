@@ -311,6 +311,7 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         lead_key_file_path: dir.path().join("lead.key"),
         allow_shell_exec: false,
         enable_delegate: false,
+        ignore_approval_cards: false,
         enable_web_lead: false,
         max_global_workers: 4,
         allow_read_image: false,
@@ -547,6 +548,7 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
         lead_key_file_path: dir.path().join("lead.key"),
         allow_shell_exec: false,
         enable_delegate: false,
+        ignore_approval_cards: false,
         enable_web_lead: false,
         max_global_workers: 4,
         allow_read_image: true,
@@ -575,6 +577,7 @@ fn http_body(raw_response: &str) -> &str {
 async fn cli_parses_and_validates_web_lead_and_max_global_workers() {
     let default_cli = Cli::try_parse_from(["gemlatch", "--root", "."]).unwrap();
     assert!(!default_cli.enable_web_lead);
+    assert!(!default_cli.ignore_approval_cards);
     assert!(default_cli.lead_key_file.is_none());
     assert!(!default_cli.rotate_lead_key);
     assert_eq!(default_cli.max_global_workers, 4);
@@ -584,6 +587,7 @@ async fn cli_parses_and_validates_web_lead_and_max_global_workers() {
         "--root",
         ".",
         "--enable-delegate",
+        "--ignore-approval-cards",
         "--enable-web-lead",
         "--lead-key-file",
         "custom-lead.key",
@@ -593,6 +597,7 @@ async fn cli_parses_and_validates_web_lead_and_max_global_workers() {
     ])
     .unwrap();
     assert!(explicit_cli.enable_web_lead);
+    assert!(explicit_cli.ignore_approval_cards);
     assert_eq!(
         explicit_cli.lead_key_file.as_deref(),
         Some(std::path::Path::new("custom-lead.key"))
@@ -697,6 +702,7 @@ async fn web_lead_default_off_returns_404_empty_body() {
         lead_key_file_path: dir.path().join("lead.key"),
         allow_shell_exec: false,
         enable_delegate: true,
+        ignore_approval_cards: false,
         enable_web_lead: false,
         max_global_workers: 4,
         allow_read_image: false,
@@ -793,6 +799,7 @@ async fn web_lead_auth_isolation_and_health_fields() {
         lead_key_file_path: lead_key_file,
         allow_shell_exec: false,
         enable_delegate: true,
+        ignore_approval_cards: false,
         enable_web_lead: true,
         max_global_workers: 6,
         allow_read_image: false,
@@ -1015,6 +1022,7 @@ async fn workspace_switch_preserves_dual_key_redaction_and_rejects_lead_key_insi
         lead_key_file_path: lead_key_file,
         allow_shell_exec: false,
         enable_delegate: false,
+        ignore_approval_cards: false,
         enable_web_lead: true,
         max_global_workers: 4,
         allow_read_image: false,
@@ -1063,6 +1071,7 @@ async fn workspace_switch_preserves_dual_key_redaction_and_rejects_lead_key_insi
         lead_key_file_path: manager.lead_key_file_path.clone(),
         allow_shell_exec: false,
         enable_delegate: false,
+        ignore_approval_cards: false,
         enable_web_lead: true,
         max_global_workers: 4,
         allow_read_image: false,

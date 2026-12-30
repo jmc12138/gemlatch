@@ -244,6 +244,7 @@ pub(super) async fn run_cross_review(
         force: false,
         timeout_sec: primary_opts.review_timeout_sec.max(10),
         approval_timeout_sec: primary_opts.approval_timeout_sec,
+        ignore_approval_cards: primary_opts.ignore_approval_cards,
         nudge_once: primary_opts.nudge_once,
         allow_text_sentinel: false,
         format: primary_opts.format,

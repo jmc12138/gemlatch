@@ -117,6 +117,14 @@ const fixtures = [
     )],
     ['Unrelated Allow-named control', false, node('button', { 'aria-label': 'Allow notifications' })],
     ['Allow and Deny in separate regions', false, node('main', {}, '', wrap(button('Allow')), wrap(button('Deny')))],
+    ['Stale approval card in earlier model-response ignored', false, node('main', {}, '',
+        node('model-response', {}, '', node('message-content', {}, '', inlineV2Card())),
+        node('model-response', {}, '', node('message-content', {}, '', node('p', {}, 'Latest turn'))),
+    )],
+    ['Active approval card in latest model-response detected', true, node('main', {}, '',
+        node('model-response', {}, '', node('message-content', {}, '', node('p', {}, 'Earlier turn'))),
+        node('model-response', {}, '', node('message-content', {}, '', inlineV2Card())),
+    )],
 ];
 
 for (const [name, expected, region] of fixtures) {

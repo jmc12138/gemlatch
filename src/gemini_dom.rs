@@ -76,6 +76,8 @@ pub struct DomSelectors {
     pub upload_menu_item: Vec<String>,
     pub file_input: Vec<String>,
     pub attachment_preview: Vec<String>,
+    #[serde(default)]
+    pub ignore_approval_cards: bool,
 }
 
 impl Default for DomSelectors {
@@ -177,6 +179,7 @@ impl Default for DomSelectors {
                 "file-preview".into(),
                 "gem-media-attachment".into(),
             ],
+            ignore_approval_cards: false,
         }
     }
 }
@@ -367,7 +370,9 @@ async fn probe_page_inner(
             const sendEnabled = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
             const stopBtn = firstVis(sel.stop_button);
             const connectingToApp = stopBtn ? detectConnectingApp(document, isVis) : null;
-            const approvalVisible = hasVisibleApprovalCard(document, sel.approval_button || [], isVis);
+            const approvalVisible = sel.ignore_approval_cards
+                ? false
+                : hasVisibleApprovalCard(document, sel.approval_button || [], isVis);
             // When the Chrome window is minimized or hidden, the latest `div.markdown.animate`
             // can keep `height: 0` while its `textContent` already holds the finished reply
             // (`innerText` is empty for zero-height nodes). Fall back to zero-size nodes and
@@ -417,8 +422,11 @@ async fn probe_page_inner(
         Some(serde_json::Value::String(reply)) => reply,
         _ => String::new(),
     };
-    let probe = serde_json::from_value(val)
+    let mut probe: PageProbe = serde_json::from_value(val)
         .map_err(|err| CdpError::Protocol(format!("invalid page probe response: {err}")))?;
+    if selectors.ignore_approval_cards {
+        probe.approval_card_visible = false;
+    }
     Ok((probe, reply))
 }
 
@@ -427,7 +435,7 @@ pub(crate) async fn probe_unblocked_page(
     selectors: &DomSelectors,
 ) -> Result<PageProbe, DomError> {
     let probe = probe_page(cdp, selectors).await?;
-    if probe.approval_card_visible {
+    if !selectors.ignore_approval_cards && probe.approval_card_visible {
         return Err(DomError::ApprovalRequired {
             url: probe.url,
             last_reply_preview: probe.last_reply_preview,
@@ -494,6 +502,11 @@ pub(crate) async fn click_stop_and_wait_idle(
     let expected_url_json = serde_json::to_string(expected_url).expect("URL can be encoded");
     let approval_helpers =
         &PROBE_HELPERS[..PROBE_HELPERS.find("function replyFingerprint(").unwrap()];
+    let approval_guard = if selectors.ignore_approval_cards {
+        String::new()
+    } else {
+        format!("if (hasVisibleApprovalCard(document, {approval_sel}, isVis)) return false;")
+    };
     let script = format!(
         r#"(() => {{
             {VISIBILITY_HELPER}
@@ -502,7 +515,7 @@ pub(crate) async fn click_stop_and_wait_idle(
             const expected = new URL({expected_url_json});
             const path = u => u.pathname.replace(/\/+$/, '');
             if (actual.origin !== expected.origin || path(actual) !== path(expected)) return false;
-            if (hasVisibleApprovalCard(document, {approval_sel}, isVis)) return false;
+            {approval_guard}
             for (const q of {stop_sel}) {{
                 for (const stopEl of document.querySelectorAll(q)) {{
                     if (isVis(stopEl) && !stopEl.disabled && stopEl.getAttribute('aria-disabled') !== 'true') {{

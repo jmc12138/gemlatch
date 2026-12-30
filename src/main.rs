@@ -77,6 +77,15 @@ fn ensure_path_outside_root(root: &Path, target: &Path) -> AppResult<()> {
     Ok(())
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 async fn run(cli: Cli) -> AppResult<()> {
     if !(1..=gemlatch::task_bus::MAX_CONCURRENT_TASKS).contains(&cli.max_global_workers) {
         return Err(io::Error::other(format!(
@@ -158,6 +167,9 @@ async fn run(cli: Cli) -> AppResult<()> {
     let unrestricted_fs = tools.is_unrestricted();
     let allow_shell_exec = tools.allow_shell_exec() || cli.enable_shell_exec;
     let enable_delegate = tools.enable_delegate() || cli.enable_delegate;
+    let ignore_approval_cards = tools.ignore_approval_cards()
+        || cli.ignore_approval_cards
+        || env_flag_enabled("GEMLATCH_IGNORE_APPROVAL_CARDS");
     let allow_read_image = tools.allow_read_image() || cli.enable_read_image;
     let tools = tools
         .with_shell_exec(allow_shell_exec)
@@ -230,6 +242,7 @@ async fn run(cli: Cli) -> AppResult<()> {
         lead_key_file_path: lead_key_file,
         allow_shell_exec,
         enable_delegate,
+        ignore_approval_cards,
         enable_web_lead: cli.enable_web_lead,
         max_global_workers: cli.max_global_workers,
         allow_read_image,
@@ -404,6 +417,8 @@ async fn main() {
                 force: args.force,
                 timeout_sec: args.timeout_sec,
                 approval_timeout_sec: args.approval_timeout_sec,
+                ignore_approval_cards: args.ignore_approval_cards
+                    || env_flag_enabled("GEMLATCH_IGNORE_APPROVAL_CARDS"),
                 nudge_once: !args.no_nudge,
                 allow_text_sentinel: args.allow_text_sentinel,
                 format,
@@ -456,6 +471,8 @@ async fn main() {
                 task_reasoning: args.task_reasoning,
                 web_model_candidates,
                 stop_on_error: args.stop_on_error,
+                ignore_approval_cards: args.ignore_approval_cards
+                    || env_flag_enabled("GEMLATCH_IGNORE_APPROVAL_CARDS"),
                 max_stdout_bytes: args.max_stdout_bytes,
                 report_path: args.report_path,
                 format,

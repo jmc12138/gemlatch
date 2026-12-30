@@ -50,10 +50,18 @@ struct GatewayGuard {
 
 impl GatewayGuard {
     async fn spawn(enable_delegate: bool) -> Self {
-        Self::spawn_with_read_roots(enable_delegate, &[]).await
+        Self::spawn_with_extra_args(enable_delegate, &[], &[]).await
     }
 
     async fn spawn_with_read_roots(enable_delegate: bool, read_roots: &[String]) -> Self {
+        Self::spawn_with_extra_args(enable_delegate, read_roots, &[]).await
+    }
+
+    async fn spawn_with_extra_args(
+        enable_delegate: bool,
+        read_roots: &[String],
+        extra_args: &[&str],
+    ) -> Self {
         let dir = tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir(&root).unwrap();
@@ -83,6 +91,7 @@ impl GatewayGuard {
         if enable_delegate {
             cmd.arg("--enable-delegate");
         }
+        cmd.args(extra_args);
         cmd.env("GEMLATCH_WORKTREE_CACHE", &worktree_cache);
         let mut child = cmd
             .stdout(Stdio::null())
@@ -4019,4 +4028,82 @@ async fn delegate_recovers_neon_connecting_to_gemlatch_stall_and_diagnoses_perma
         "{snap}"
     );
     assert!(gw.active_task_id().await.is_none());
+}
+
+#[tokio::test]
+async fn ignore_approval_cards_completes_via_cli_and_gateway_health() {
+    let quick_acceptance = if cfg!(windows) {
+        "Start-Sleep -Seconds 2"
+    } else {
+        "sleep 2"
+    };
+
+    // 1. Explicit CLI --ignore-approval-cards ignores approval cards and completes with exit 0.
+    let gw_cli = GatewayGuard::spawn(true).await;
+    let (cdp_port1, _) =
+        spawn_mock_chrome(gw_cli.port, gw_cli.key.clone(), MockMode::ApprovalCard).await;
+    let out1 = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Auto-allowed approval".into(),
+        "--port".into(),
+        gw_cli.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port1.to_string(),
+        "--acceptance".into(),
+        quick_acceptance.into(),
+        "--ignore-approval-cards".into(),
+        "--format".into(),
+        "json".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let report1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(report1["status"], "completed");
+    assert!(!String::from_utf8_lossy(&out1.stderr).contains("Action required"));
+
+    // 2. Gateway --ignore-approval-cards propagates via /health to delegate callers.
+    let gw_auto =
+        GatewayGuard::spawn_with_extra_args(true, &[], &["--ignore-approval-cards"]).await;
+    let health: Value = get_json(gw_auto.port, "/health", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(health["ignore_approval_cards"], true);
+
+    let (cdp_port2, _) =
+        spawn_mock_chrome(gw_auto.port, gw_auto.key.clone(), MockMode::ApprovalCard).await;
+    let out2 = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Gateway auto-allow propagation".into(),
+        "--port".into(),
+        gw_auto.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port2.to_string(),
+        "--acceptance".into(),
+        quick_acceptance.into(),
+        "--format".into(),
+        "json".into(),
+        "--timeout-sec".into(),
+        "15".into(),
+    ])
+    .await;
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let report2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(report2["status"], "completed");
+    assert!(!String::from_utf8_lossy(&out2.stderr).contains("Action required"));
 }

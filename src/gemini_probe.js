@@ -1,5 +1,6 @@
 function hasVisibleApprovalCard(document, approvalSelectors, isVisible) {
     const controls = 'button,[role="button"]';
+    const turns = 'model-response,[data-test-id*="model-response"]';
     const inlineCards = 'remy-confirmation-card-v2,gem-banner.remy-confirmation-card-v2';
     const cards = `dialog,mat-card,[role="dialog"],[role="alertdialog"],[data-test-id*="confirmation"],[data-test-id*="approval"],[data-test-id*="tool-call-card"],${inlineCards}`;
     const groups = 'mat-card-actions,[role="group"],[data-test-id*="actions"],.card-actions,.confirmation-actions,.approval-actions,.button-group,.button-row';
@@ -8,8 +9,16 @@ function hasVisibleApprovalCard(document, approvalSelectors, isVisible) {
     const hidden = '[hidden],[aria-hidden="true"],[inert]';
     const disabled = '[disabled],[aria-disabled="true"]';
     const broadRegion = 'html,body,main,model-response,[role="main"],[role="log"],[role="toolbar"]';
+    const allTurns = Array.from(document.querySelectorAll(turns))
+        .filter(el => el && !el.closest?.('user-query,[data-test-id="user-query"],[hidden],[aria-hidden="true"],[inert]'));
+    const latestTurn = allTurns.length > 1 ? allTurns.at(-1) : null;
+    const inStaleTurn = el => {
+        if (!latestTurn || !el || typeof el.closest !== 'function') return false;
+        const turn = el.closest(turns);
+        return !!turn && turn !== latestTurn;
+    };
     const inInlineCard = el => !!el.closest(inlineCards) && !el.closest('user-query');
-    const visible = el => el && isVisible(el) && !el.closest(hidden) && (!el.closest(prose) || inInlineCard(el));
+    const visible = el => el && isVisible(el) && !inStaleTurn(el) && !el.closest(hidden) && (!el.closest(prose) || inInlineCard(el));
     const enabledControl = el => !el.disabled && !el.closest(disabled);
     const label = text => (text || '').normalize('NFKC').replace(/[‘’]/g, "'")
         .trim().replace(/\s+/g, ' ').replace(/[.!?:。！？：]+$/u, '').toLowerCase();

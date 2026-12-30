@@ -53,6 +53,10 @@ struct AllowlistConfig {
     /// Opt-in delegation task bus tools (`get_pending_task`, `report_task_done`).
     #[serde(default)]
     enable_delegate: bool,
+    /// Opt-in bypass for Gemini Web Allow/Deny approval-card exits when an
+    /// external auto-allow plugin or CDP helper handles approvals.
+    #[serde(default)]
+    ignore_approval_cards: bool,
     /// Opt-in unrestricted filesystem mode (cross-directory/absolute access).
     #[serde(default)]
     allow_unrestricted_fs: bool,
@@ -154,6 +158,7 @@ pub struct AllowlistExecutor {
     max_response_bytes: usize,
     allow_shell_exec: bool,
     enable_delegate: bool,
+    ignore_approval_cards: bool,
     allow_unrestricted_fs: bool,
     allow_read_image: bool,
     extra_read_roots: Vec<ReadRootSpec>,
@@ -291,6 +296,7 @@ impl AllowlistExecutor {
             max_response_bytes: config.max_response_bytes,
             allow_shell_exec: config.allow_shell_exec,
             enable_delegate: config.enable_delegate,
+            ignore_approval_cards: config.ignore_approval_cards,
             allow_unrestricted_fs: config.allow_unrestricted_fs,
             allow_read_image: config.allow_read_image,
             extra_read_roots: config.extra_read_roots,
@@ -332,6 +338,11 @@ impl AllowlistExecutor {
     /// Whether delegation task bus tools were explicitly allowed in allowlist.toml.
     pub fn enable_delegate(&self) -> bool {
         self.enable_delegate
+    }
+
+    /// Whether Allow/Deny approval cards should be ignored by delegation workers.
+    pub fn ignore_approval_cards(&self) -> bool {
+        self.ignore_approval_cards
     }
 
     /// Whether unrestricted filesystem mode was enabled in allowlist.toml.

@@ -67,6 +67,8 @@ param(
 
     [int]$ApprovalTimeoutSec = 180,
 
+    [switch]$IgnoreApprovalCards,
+
     [int]$Port = 3006,
 
     [int]$CdpPort = 9222,
@@ -341,6 +343,9 @@ if ($isBatch) {
     if ($StopOnError) {
         $baseArgs += '--stop-on-error'
     }
+    if ($IgnoreApprovalCards) {
+        $baseArgs += '--ignore-approval-cards'
+    }
     if (-not [string]::IsNullOrWhiteSpace($ReportPath)) {
         $baseArgs += @('--report-path', $ReportPath.Trim())
     }
@@ -455,6 +460,9 @@ if ($isBatch) {
     }
     if ($Force) {
         $baseArgs += '--force'
+    }
+    if ($IgnoreApprovalCards) {
+        $baseArgs += '--ignore-approval-cards'
     }
     if ($needsWorkspaceSwitch) {
         $baseArgs += @('--workspace', $resolvedTargetDir)

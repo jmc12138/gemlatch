@@ -1,5 +1,10 @@
 # Changelog / 更新说明
 
+## 0.8.4 (2026-12-30)
+
+- **Approval card bypass (`--ignore-approval-cards`) / 支持关闭 Allow/Deny 审批卡强制中断** — Add opt-in `--ignore-approval-cards` across gateway, `delegate`, `delegate-batch`, `allowlist.toml` (`ignore_approval_cards = true`), batch manifests, `GEMLATCH_IGNORE_APPROVAL_CARDS=1`, and dispatch scripts. Propagated via `/health` and `spawn_batch_scheduler` so external auto-allow plugins/CDP helpers can dismiss approval cards without triggering premature `exit 4 (needs_human)`. Real login, CAPTCHA, and rate-limit guards remain active.
+- **Historical approval-card DOM filter / 过滤历史轮次残留审批卡** — Scope `hasVisibleApprovalCard` to ignore stale cards rendered inside earlier `model-response` turns when a newer turn exists.
+
 ## 0.8.3 (2026-12-29)
 
 - **Gemini Web @mentions / 应用选择 (#68, #69)** — Recognize selected Lexical mentions by their exact @name inside the editor. Plain typed text stays unconfirmed. / 修复 Lexical 编辑器中已选中应用仍报 `chip_not_confirmed` 的问题，仅接受编辑器内完整匹配的加粗 `@应用名`，普通输入仍不算选中。

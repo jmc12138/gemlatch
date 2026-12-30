@@ -1425,6 +1425,7 @@ fn spawn_batch_scheduler(
     batch_id: &str,
     gateway_port: u16,
     cdp_port: u16,
+    ignore_approval_cards: bool,
     log_path: &std::path::Path,
 ) -> std::io::Result<std::process::Child> {
     use std::process::{Command, Stdio};
@@ -1448,6 +1449,9 @@ fn spawn_batch_scheduler(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log_file));
+    if ignore_approval_cards {
+        command.arg("--ignore-approval-cards");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1524,7 +1528,13 @@ async fn launch_batch_scheduler(
     let log_path = runtime
         .batch_scheduler_log_path(batch_id)
         .map_err(internal)?;
-    let child = match spawn_batch_scheduler(batch_id, state.port, cdp_port, &log_path) {
+    let child = match spawn_batch_scheduler(
+        batch_id,
+        state.port,
+        cdp_port,
+        state.manager.ignore_approval_cards,
+        &log_path,
+    ) {
         Ok(child) => child,
         Err(spawn_error) => {
             state
@@ -2669,6 +2679,7 @@ mod recovery_tests {
             lead_key_file_path: temp.path().join("lead.key"),
             allow_shell_exec: false,
             enable_delegate: true,
+            ignore_approval_cards: false,
             enable_web_lead: false,
             max_global_workers: 4,
             allow_read_image: false,

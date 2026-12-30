@@ -62,6 +62,8 @@ pub(super) struct HealthResponse {
     pub(super) tools: Option<usize>,
     pub(super) delegate: Option<bool>,
     #[serde(default)]
+    pub(super) ignore_approval_cards: Option<bool>,
+    #[serde(default)]
     pub(super) web_lead: Option<bool>,
     #[serde(default)]
     pub(super) max_global_workers: Option<usize>,

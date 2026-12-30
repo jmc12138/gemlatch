@@ -39,6 +39,10 @@ pub(super) struct Cli {
     /// Opt into delegation task bus tools (get_pending_task, report_task_done).
     #[arg(long)]
     pub(super) enable_delegate: bool,
+    /// Ignore Gemini Web Allow/Deny approval cards (do not exit 4 / needs_human) when an
+    /// external auto-allow plugin or CDP helper handles approvals.
+    #[arg(long)]
+    pub(super) ignore_approval_cards: bool,
     /// Opt into unrestricted filesystem mode (cross-directory/absolute access;
     /// allowlist.toml and secret.key remain protected). Off by default.
     #[arg(long)]
@@ -318,9 +322,12 @@ pub(super) struct DelegateArgs {
     /// Overall delegation timeout in seconds.
     #[arg(long, default_value_t = 600)]
     pub(super) timeout_sec: u64,
-    /// Retained for compatibility. An Allow/Deny card always triggers an immediate exit.
+    /// Retained for compatibility. An Allow/Deny card triggers an immediate exit unless --ignore-approval-cards is set.
     #[arg(long, default_value_t = 180)]
     pub(super) approval_timeout_sec: u64,
+    /// Ignore Gemini Web Allow/Deny approval cards (also enabled via GEMLATCH_IGNORE_APPROVAL_CARDS=1 or gateway --ignore-approval-cards).
+    #[arg(long)]
+    pub(super) ignore_approval_cards: bool,
     /// Disable the one-time report_task_done reminder for write tasks.
     #[arg(long)]
     pub(super) no_nudge: bool,
@@ -397,6 +404,9 @@ pub(super) struct DelegateBatchArgs {
     /// Stop queue on general task failure (blocking errors always abort).
     #[arg(long)]
     pub(super) stop_on_error: bool,
+    /// Ignore Gemini Web Allow/Deny approval cards across batch tasks (also enabled via GEMLATCH_IGNORE_APPROVAL_CARDS=1 or gateway --ignore-approval-cards).
+    #[arg(long)]
+    pub(super) ignore_approval_cards: bool,
     /// UTF-8 bytes including the newline. Minimum 40.
     #[arg(long, default_value_t = MAX_COMPACT_REPORT_BYTES)]
     pub(super) max_stdout_bytes: usize,

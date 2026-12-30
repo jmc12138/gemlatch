@@ -85,6 +85,17 @@ struct DelegatePage<'a> {
     started: Instant,
 }
 
+fn env_ignore_approval_cards() -> bool {
+    std::env::var("GEMLATCH_IGNORE_APPROVAL_CARDS")
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
 #[derive(Clone, Copy)]
 enum HumanBlock {
     ApprovalCard,
@@ -94,8 +105,13 @@ enum HumanBlock {
 }
 
 impl HumanBlock {
+    #[cfg(test)]
     fn from_probe(probe: &PageProbe) -> Option<Self> {
-        if probe.approval_card_visible {
+        Self::from_probe_with_options(probe, false)
+    }
+
+    fn from_probe_with_options(probe: &PageProbe, ignore_approval_cards: bool) -> Option<Self> {
+        if !ignore_approval_cards && probe.approval_card_visible {
             Some(Self::ApprovalCard)
         } else if probe.login_redirect {
             Some(Self::Login)
@@ -577,7 +593,7 @@ pub(super) async fn prepare_delegate(
             .map(|model| (*model).to_owned())
             .collect();
     }
-    let selectors = DomSelectors::load_optional(opts.selectors_path.as_deref())
+    let mut selectors = DomSelectors::load_optional(opts.selectors_path.as_deref())
         .map_err(|err| DelegateError::new(DelegateErrorKind::LocalError, err.to_string()))?;
 
     let health =
@@ -604,6 +620,15 @@ pub(super) async fn prepare_delegate(
                 opts.port
             ),
         ));
+    }
+    if health.ignore_approval_cards.unwrap_or(false)
+        || env_ignore_approval_cards()
+        || selectors.ignore_approval_cards
+    {
+        opts.ignore_approval_cards = true;
+    }
+    if opts.ignore_approval_cards {
+        selectors.ignore_approval_cards = true;
     }
     let mut workspace_root = health.root.map(PathBuf::from);
     if let Some(target_ws) = &opts.workspace {
@@ -1370,7 +1395,9 @@ impl DelegatePage<'_> {
                     .with_send_phase("not_sent"),
                 ));
             }
-            if let Some(block) = HumanBlock::from_probe(&probe) {
+            if let Some(block) =
+                HumanBlock::from_probe_with_options(&probe, opts.ignore_approval_cards)
+            {
                 web_meta.web_model = probe.web_model;
                 return Err(StartError::NeedsHuman {
                     block,
@@ -2059,7 +2086,10 @@ async fn watchdog_loop(
         // Break out even when the gateway long poll has yet to return.
         let probe_fut = async {
             match observe_page(&mut page.cdp, page.selectors).await {
-                Ok(probe) => match HumanBlock::from_probe(&probe.value) {
+                Ok(probe) => match HumanBlock::from_probe_with_options(
+                    &probe.value,
+                    page.opts.ignore_approval_cards,
+                ) {
                     Some(block) => Err((block, probe.value)),
                     None => Ok(Ok(probe)),
                 },
@@ -2400,7 +2430,9 @@ async fn watchdog_loop(
                 sleep_remainder(iter_started, Duration::from_millis(500)).await;
                 continue;
             }
-            if let Some(block) = HumanBlock::from_probe(&latest) {
+            if let Some(block) =
+                HumanBlock::from_probe_with_options(&latest, page.opts.ignore_approval_cards)
+            {
                 let fallback = available_reply(&reply, saved_partial_reply.as_deref());
                 return Ok(page.finish_human(envelope, block, fallback).await);
             }
@@ -2974,6 +3006,47 @@ mod tests {
         assert!(matches!(
             HumanBlock::from_probe(&probe),
             Some(HumanBlock::ApprovalCard)
+        ));
+    }
+
+    #[test]
+    fn ignore_approval_cards_skips_cards_but_keeps_login_captcha_and_rate_limit() {
+        let only_card = PageProbe {
+            approval_card_visible: true,
+            generating: true,
+            ..Default::default()
+        };
+        assert!(HumanBlock::from_probe_with_options(&only_card, true).is_none());
+
+        let with_login = PageProbe {
+            approval_card_visible: true,
+            login_redirect: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            HumanBlock::from_probe_with_options(&with_login, true),
+            Some(HumanBlock::Login)
+        ));
+
+        let with_captcha = PageProbe {
+            approval_card_visible: true,
+            captcha_required: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            HumanBlock::from_probe_with_options(&with_captcha, true),
+            Some(HumanBlock::Captcha)
+        ));
+
+        let with_rate_limit = PageProbe {
+            approval_card_visible: true,
+            rate_limited: true,
+            retry_after_sec: Some(45),
+            ..Default::default()
+        };
+        assert!(matches!(
+            HumanBlock::from_probe_with_options(&with_rate_limit, true),
+            Some(HumanBlock::RateLimited(45))
         ));
     }
 

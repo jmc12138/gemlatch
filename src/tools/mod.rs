@@ -1761,6 +1761,7 @@ pub struct AgentTools {
     mutation: tokio::sync::Mutex<()>,
     allow_shell_exec: bool,
     enable_delegate: bool,
+    ignore_approval_cards: bool,
     allow_read_image: bool,
     task_bus: Option<Arc<TaskBus>>,
     redactor: Arc<Redactor>,
@@ -1832,6 +1833,7 @@ impl AgentTools {
             mutation: tokio::sync::Mutex::new(()),
             allow_shell_exec,
             enable_delegate,
+            ignore_approval_cards: executor.ignore_approval_cards(),
             allow_read_image,
             task_bus: if enable_delegate {
                 Some(Arc::new(
@@ -1975,6 +1977,10 @@ impl AgentTools {
 
     pub fn enable_delegate(&self) -> bool {
         self.enable_delegate
+    }
+
+    pub fn ignore_approval_cards(&self) -> bool {
+        self.ignore_approval_cards
     }
 
     pub fn validate_batch_acceptance_command(&self, command: &str) -> Result<(), String> {

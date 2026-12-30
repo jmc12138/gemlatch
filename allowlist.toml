@@ -8,6 +8,9 @@ allow_shell_exec = false
 # Opt-in delegation task bus tools (get_pending_task, report_task_done).
 # Off by default so safe mode exposes 8 tools (or 9 with shell_exec).
 enable_delegate = false
+# Opt-in bypass for Gemini Web Allow/Deny approval-card exits (exit 4) when an
+# external auto-allow plugin or CDP helper automatically clicks Allow.
+# ignore_approval_cards = false
 # Opt-in unrestricted filesystem mode (allows absolute/cross-directory paths;
 # allowlist.toml and secret.key remain protected). Off by default (safe-by-default).
 # allow_unrestricted_fs = false

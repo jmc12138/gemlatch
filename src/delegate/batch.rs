@@ -222,6 +222,8 @@ pub struct BatchDefaults {
     pub mention: Option<String>,
     pub timeout_sec: Option<u64>,
     pub approval_timeout_sec: Option<u64>,
+    #[serde(default)]
+    pub ignore_approval_cards: Option<bool>,
     pub acceptance_timeout_sec: Option<u64>,
     pub max_acceptance_retries: Option<u32>,
     pub cross_review: Option<bool>,
@@ -263,6 +265,8 @@ pub struct BatchTaskItem {
     pub acceptance_timeout_sec: Option<u64>,
     pub max_acceptance_retries: Option<u32>,
     pub timeout_sec: Option<u64>,
+    #[serde(default)]
+    pub ignore_approval_cards: Option<bool>,
     pub web_model: Option<StringOrVec>,
     pub ui_mode: Option<String>,
     pub task_reasoning: Option<TaskReasoning>,
@@ -526,6 +530,7 @@ pub struct BatchCliOptions {
     pub task_reasoning: Option<TaskReasoning>,
     pub web_model_candidates: Vec<String>,
     pub stop_on_error: bool,
+    pub ignore_approval_cards: bool,
     pub max_stdout_bytes: usize,
     pub report_path: Option<PathBuf>,
     pub format: OutputFormat,
@@ -1958,6 +1963,12 @@ fn build_item_delegate_options(
         force: false,
         timeout_sec,
         approval_timeout_sec: plan.defaults.approval_timeout_sec.unwrap_or(180),
+        ignore_approval_cards: cli.ignore_approval_cards
+            || task
+                .item
+                .ignore_approval_cards
+                .or(plan.defaults.ignore_approval_cards)
+                .unwrap_or(false),
         nudge_once: true,
         allow_text_sentinel: false,
         format: cli.format,
