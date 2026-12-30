@@ -1820,6 +1820,7 @@ impl AgentTools {
             .with_protected_paths(protected_paths);
         let allow_shell_exec = executor.allow_shell_exec();
         let enable_delegate = executor.enable_delegate();
+        let ignore_approval_cards = executor.ignore_approval_cards();
         let allow_read_image = executor.allow_read_image();
         let redactor = Arc::new(Redactor::new(executor.redaction_config(), Some(root))?);
         let fence = executor.write_fence();
@@ -1833,7 +1834,7 @@ impl AgentTools {
             mutation: tokio::sync::Mutex::new(()),
             allow_shell_exec,
             enable_delegate,
-            ignore_approval_cards: executor.ignore_approval_cards(),
+            ignore_approval_cards,
             allow_read_image,
             task_bus: if enable_delegate {
                 Some(Arc::new(

@@ -21,6 +21,8 @@ param(
     [switch]$EnableShellExec,
     # Opt into delegation task bus tools (get_pending_task, report_task_done, batch_*, workspace_switch).
     [switch]$EnableDelegate,
+    # Ignore Allow/Deny approval cards when an external auto-allow plugin/CDP helper is active.
+    [switch]$IgnoreApprovalCards,
     # Opt into Web Lead Mode (--enable-web-lead; requires -EnableDelegate). Off by default.
     [switch]$EnableWebLead,
     # Rotate lead.key atomically during startup (works with -EnableWebLead or standalone while keeping Web Lead off).
@@ -338,6 +340,7 @@ try {
     )
     if ($EnableShellExec) { $arguments += '--enable-shell-exec' }
     if ($EnableDelegate) { $arguments += '--enable-delegate' }
+    if ($IgnoreApprovalCards) { $arguments += '--ignore-approval-cards' }
     if ($EnableWebLead) {
         $arguments += '--enable-web-lead'
     }

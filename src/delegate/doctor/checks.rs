@@ -507,6 +507,7 @@ mod tests {
             version: Some("0.5.1".into()),
             tools: Some(10),
             delegate: Some(delegate),
+            ignore_approval_cards: None,
             web_lead: None,
             max_global_workers: None,
             redaction: None,

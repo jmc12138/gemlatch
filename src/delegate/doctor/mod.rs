@@ -593,6 +593,7 @@ mod tests {
             version: Some("0.8.0".into()),
             tools: Some(10),
             delegate: Some(true),
+            ignore_approval_cards: None,
             web_lead: Some(true),
             max_global_workers: Some(4),
             redaction: None,
