@@ -310,6 +310,9 @@ fn mention_probe_helpers() -> &'static str {
         .unwrap_or(PROBE_HELPERS)
 }
 
+// Match both legacy task IDs and managed batch IDs. Keep the capture exact.
+const TASK_ID_MARKER_PATTERN: &str = r#"task_id="((?:task|t)_[a-z0-9_]+)""#;
+
 pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<PageProbe, DomError> {
     Ok(probe_page_inner(cdp, selectors, false).await?.0)
 }
@@ -384,7 +387,7 @@ async fn probe_page_inner(
             const userMessages = Array.from(document.querySelectorAll('user-query,[data-test-id="user-query"]'))
                 .filter(n => !n.parentElement?.closest('user-query,[data-test-id="user-query"]'));
             const lastUserText = userMessages.at(-1)?.innerText || '';
-            const lastUserTaskId = lastUserText.match(/task_id="(task_[a-z0-9_]+)"/i)?.[1] || null;
+            const lastUserTaskId = lastUserText.match(/{TASK_ID_MARKER_PATTERN}/i)?.[1] || null;
             const modeControls = findModeControls(sel.mode_button, input);
             const activeMode = modeControls.find(control => control.active
                 && (control.sameInputRegion || control.sameMain || control.fallbackPair));
@@ -2180,5 +2183,22 @@ attachment_preview = [".my-preview"]
             empty_err.to_string(),
             "Gemini Web could not confirm selection of @MY (stage=menu_not_found)"
         );
+    }
+}
+
+#[cfg(test)]
+mod managed_task_marker_tests {
+    use super::TASK_ID_MARKER_PATTERN;
+
+    #[test]
+    fn marker_matches_legacy_and_managed_ids_exactly() {
+        let re = regex::RegexBuilder::new(TASK_ID_MARKER_PATTERN)
+            .case_insensitive(true).build().unwrap();
+        for id in ["task_20261231_042453_65efc2", "t_9cba8d30988745560e5b68b05eef0159"] {
+            let input = format!("Please proceed with task_id=\"{id}\".");
+            assert_eq!(&re.captures(&input).unwrap()[1], id);
+        }
+        assert!(re.captures("task_id=\"t_\"").is_none());
+        assert!(re.captures("task_id=\"other_abc\"").is_none());
     }
 }

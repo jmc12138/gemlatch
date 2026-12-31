@@ -1332,9 +1332,11 @@ pub(super) async fn execute_prepared(
         && let Some(chat_url) = report.chat_url.as_deref()
         && gemini_tab_urls_match(chat_url, &session_state.chat_url)
     {
-        let _ = close_finished_owned_tab(
+        if !close_finished_owned_tab(
             opts.cdp_port, &session_state.target_id, chat_url, &task_id, &selectors,
-        ).await;
+        ).await {
+            eprintln!("gemlatch: retained task-owned tab {task_id}: cleanup could not verify safe closure");
+        }
     }
 
     Ok(report)
@@ -2516,7 +2518,7 @@ async fn watchdog_loop(
                 return Ok(finalize_nonce_report(&page, checkpoint.report).await);
             }
             let (open, close) = result_delimiters(nonce);
-            let nudge = format!("Please resend the same result wrapped with {open} and {close}.");
+            let nudge = format!("Please resend the same result wrapped with {open} and {close} for task_id=\"{}\".", page.task_id);
             let follow_up_res = match page.acquire_follow_up_guard().await {
                 Some(guard) => {
                     let res =
