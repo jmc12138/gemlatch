@@ -30,7 +30,7 @@ use super::report::{
 use super::review::run_cross_review;
 use super::session::{
     DelegateSession, FinalizeRemoteInput, HealthResponse, SubmitResponse, TaskEnvelope,
-    WebSessionMeta, cancel_remote, classify_dom_error, classify_http_error, finalize_remote,
+    WebSessionMeta, cancel_remote, classify_dom_error, classify_http_error, close_finished_owned_tab, finalize_remote,
     gemini_tab_urls_match, is_fresh_gemini_app_url, is_gemini_host_url,
     is_specific_gemini_chat_url, load_session, load_session_for_task,
     maybe_update_session_chat_url, save_session, save_session_for_task, select_or_open_leased_tab,
@@ -1315,6 +1315,26 @@ pub(super) async fn execute_prepared(
         report.review = Some(review);
         report.metrics.total_ms = started.elapsed().as_millis() as u64;
         update_persisted_full_report(&mut report);
+    }
+
+    // Never close a tab supplied by the user, reused from an existing landing page, or
+    // still needed for human action. The lease remains held through cleanup.
+    if opened_new_tab
+        && !std::env::var("GEMLATCH_KEEP_TASK_TABS").is_ok_and(|v| v == "1")
+        && matches!(report.status,
+            TaskStatus::Completed | TaskStatus::Failed | TaskStatus::TimedOut |
+            TaskStatus::Cancelled | TaskStatus::CompletedUnreported)
+        && report.exit_code != EXIT_NEEDS_HUMAN
+        && report.action_required.is_none()
+        && report.report_path.as_deref().is_some_and(|path| {
+            fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+        })
+        && let Some(chat_url) = report.chat_url.as_deref()
+        && gemini_tab_urls_match(chat_url, &session_state.chat_url)
+    {
+        let _ = close_finished_owned_tab(
+            opts.cdp_port, &session_state.target_id, chat_url, &task_id, &selectors,
+        ).await;
     }
 
     Ok(report)

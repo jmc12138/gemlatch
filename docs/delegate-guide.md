@@ -412,3 +412,7 @@ gemlatch wait <task_id> --timeout 600 --format json
 `--detach` 输出任务 ID 和后台 worker PID。`wait` 仅读取回环长轮询和已持久化的报告，可反复运行。`wait` 超时会返回退出码 `5`，后台任务仍可继续。登录、CAPTCHA 和审批卡返回 `4`。模型限流返回 `15` 与 `retry_after_sec`，下次派单会跳过冷却中的 `--web-model` 候选项。
 
 任务本身完成后，若隔离产物的保全或交付失败，`delivery_incomplete` 会使退出码变为 `1`。按报告中的 `retained_worktree` 和 `preservation_error` 处理。`worker_error` 记录执行器异常，`report_copy_error` 记录额外副本失败。`wait` 会等待副本结果最多 15 秒。较早的托管任务归档到任务库旁的 `tasks.archive/`，仍可按原任务 ID 查询。普通任务的历史按最近 20 条终态记录轮换。
+
+### Gemini 标签页资源管理
+
+新建会话前优先复用空白且空闲的 Gemini 标签页；新建前在 UI 调度锁内重新获取浏览器标签页清单，默认最多 4 个 Gemini 聊天/新建会话页（不计用量页和其他站点），可通过 `GEMLATCH_MAX_GEMINI_CHAT_TABS=1..8` 调整。达到上限时不继续打开。任务进入可回收终态、报告已保存、且新建标签仍匹配该任务及聊天 URL、没有生成/草稿/权限提示时自动关闭，仅关闭 GemLatch 自己创建的标签；用户提供或既有复用标签不动。要保留任务新建标签页可设置 `GEMLATCH_KEEP_TASK_TABS=1`；`--continue` 可重新打开已保存且已关闭的原会话，不创建新的聊天记录。聊天历史与本地报告不删除。
