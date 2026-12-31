@@ -227,6 +227,30 @@ async fn read_runtime_tunnel(base: &Path) -> Option<TunnelProbe> {
     })
 }
 
+async fn probe_mcp_share_url(base: &Path) -> Option<TunnelProbe> {
+    let url_path = base.join(".runtime").join("current-mcp-url.txt");
+    let raw = read_trimmed_key_file(&url_path).await?;
+    let origin = https_origin(&raw)?;
+    let (_, key) = raw.split_once("/mcp/")?;
+    let key = key.trim_matches('/');
+    if !is_valid_key_format(key) {
+        return None;
+    }
+    let status = post_mcp_status(
+        8100,
+        &format!("/mcp/{key}"),
+        &mcp_initialize_payload(),
+        Duration::from_millis(800),
+    )
+    .await;
+    (status == Some(200)).then(|| TunnelProbe {
+        active: true,
+        provider: Some("ju-mcp-share".into()),
+        public_origin: Some(origin),
+        source: Some("mcp_share_proxy".into()),
+    })
+}
+
 async fn probe_local_tunnel(gateway_ok: bool) -> Option<TunnelProbe> {
     if let Some(tunnel) = probe_ngrok(4040).await {
         return Some(tunnel);
@@ -234,13 +258,15 @@ async fn probe_local_tunnel(gateway_ok: bool) -> Option<TunnelProbe> {
     if !gateway_ok {
         return None;
     }
-    if let Ok(cwd) = env::current_dir()
-        && let Some(tunnel) = read_runtime_tunnel(&cwd).await
-    {
-        return Some(tunnel);
+    for base in local_key_search_bases() {
+        if let Some(tunnel) = read_runtime_tunnel(&base).await {
+            return Some(tunnel);
+        }
+        if let Some(tunnel) = probe_mcp_share_url(&base).await {
+            return Some(tunnel);
+        }
     }
-    let exe = env::current_exe().ok()?;
-    read_runtime_tunnel(exe.parent()?).await
+    None
 }
 
 fn mcp_initialize_payload() -> String {

@@ -8,7 +8,7 @@ param(
     [switch]$RotateKey,
     # For automated diagnostics only; normal interactive use prints the full URL.
     [switch]$RedactUrl,
-    [ValidateSet('cloudflared', 'ngrok', 'auto')]
+    [ValidateSet('cloudflared', 'ngrok', 'ju', 'auto')]
     [string]$Tunnel = 'auto',
     [string]$NgrokDomain = $env:GEMLATCH_NGROK_DOMAIN,
     [ValidateSet('auto', 'http2', 'quic')]
@@ -276,19 +276,26 @@ try {
     }
     $ngrokSpec = Validate-NgrokDomain $NgrokDomain
     $resolvedTunnel = $Tunnel
+    $mcpShareCfgFile = 'D:\tools\mcp-share\config.json'
+    $hasJuMcpShare = Test-Path -LiteralPath $mcpShareCfgFile -PathType Leaf
     $ngrokExe = Find-TunnelBinary 'ngrok'
     $cloudflaredExe = Find-TunnelBinary 'cloudflared'
     if ($resolvedTunnel -eq 'auto') {
-        if ($null -ne $ngrokExe) { $resolvedTunnel = 'ngrok' }
+        if ($hasJuMcpShare) { $resolvedTunnel = 'ju' }
+        elseif ($null -ne $ngrokExe) { $resolvedTunnel = 'ngrok' }
         elseif ($null -ne $cloudflaredExe) { $resolvedTunnel = 'cloudflared' }
         else {
-            throw ("Neither ngrok nor cloudflared was found in PATH or $repoRoot.`n" +
+            throw ("Neither ju mcp-share, ngrok, nor cloudflared was found in PATH or $repoRoot.`n" +
                 "Choose one of two setup paths:`n" +
                 "  - Quick 30s tryout (no signup): winget install Cloudflare.cloudflared`n" +
                 "  - Long-term static URL (recommended): winget install Ngrok.Ngrok, then run 'ngrok config add-authtoken <your-token>' (free accounts include 1 permanent static domain; pass -NgrokDomain <domain> once and it is saved automatically).")
         }
     }
-    if ($resolvedTunnel -eq 'ngrok') {
+    if ($resolvedTunnel -eq 'ju') {
+        if (-not $hasJuMcpShare) {
+            throw "ju mcp-share config not found at $mcpShareCfgFile. Pass -Tunnel ngrok or -Tunnel cloudflared instead."
+        }
+    } elseif ($resolvedTunnel -eq 'ngrok') {
         if ($null -eq $ngrokExe) {
             throw ("ngrok was not found in PATH or the GemLatch root folder ($repoRoot).`n" +
                 "Install it with: winget install Ngrok.Ngrok`n" +
@@ -386,7 +393,34 @@ try {
     Write-Host "Gateway ready on 127.0.0.1:$Port (PID $($gatewayProcess.Id))." -ForegroundColor Green
 
     $origin = $null
-    if ($resolvedTunnel -eq 'ngrok') {
+    $probeOrigin = $null
+    if ($resolvedTunnel -eq 'ju') {
+        $juCfg = Get-Content -LiteralPath $mcpShareCfgFile -Raw | ConvertFrom-Json
+        $juHost = ([string]$juCfg.namedHostname).Trim()
+        if ([string]::IsNullOrWhiteSpace($juHost)) { throw "namedHostname is empty in $mcpShareCfgFile" }
+        $juOauthPort = if ($juCfg.PSObject.Properties['oauthPort'] -and $juCfg.oauthPort) { [int]$juCfg.oauthPort } else { 8100 }
+        $juPidsFile = 'D:\tools\mcp-share\runtime\pids.json'
+        $oauthPid = 0
+        if (Test-Path -LiteralPath $juPidsFile -PathType Leaf) {
+            try {
+                $jp = Get-Content -LiteralPath $juPidsFile -Raw | ConvertFrom-Json
+                if ($jp.oauth -and (Get-Process -Id ([int]$jp.oauth) -ErrorAction SilentlyContinue)) { $oauthPid = [int]$jp.oauth }
+            } catch { }
+        }
+        if ($oauthPid -eq 0) {
+            & node 'D:\tools\mcp-share\mcp-share.js' start | Out-Null
+            if (Test-Path -LiteralPath $juPidsFile -PathType Leaf) {
+                $jp = Get-Content -LiteralPath $juPidsFile -Raw | ConvertFrom-Json
+                if ($jp.oauth) { $oauthPid = [int]$jp.oauth }
+            }
+        }
+        if ($oauthPid -le 0) { throw 'ju mcp-share oauth reverse-proxy is not running.' }
+        $tunnelProcess = Get-Process -Id $oauthPid -ErrorAction Stop
+        $origin = "https://$juHost"
+        $probeOrigin = "http://127.0.0.1:$juOauthPort"
+        Save-ProcessState 'Tunnel' $tunnelProcess 'ju-mcp-share' $origin
+        Write-Host "ju mcp-share reverse-proxy ready ($origin -> 127.0.0.1:$Port)." -ForegroundColor Green
+    } elseif ($resolvedTunnel -eq 'ngrok') {
         $existingApi = $null
         try { $existingApi = Invoke-RestMethod -Uri 'http://127.0.0.1:4040/api/tunnels' -TimeoutSec 1 -Proxy $null } catch { }
         if ($null -ne $existingApi) { throw 'Port 4040 is already serving an ngrok local API. Stop the other ngrok instance before running start.ps1, or pass -Tunnel cloudflared.' }
@@ -460,8 +494,10 @@ try {
         Write-Host "Cloudflare edge connection registered (protocol=$TunnelProtocol)." -ForegroundColor Green
     }
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    # Probe the actual HTTPS MCP endpoint without logging its secret.
+    # Probe the actual HTTPS MCP endpoint (or local reverse-proxy for ju) without logging its secret.
     $endpoint = "$origin/mcp/$key"
+    $effectiveProbeOrigin = if (-not [string]::IsNullOrWhiteSpace($probeOrigin)) { $probeOrigin } else { $origin }
+    $probeEndpoint = "$effectiveProbeOrigin/mcp/$key"
     $initialize = @{
         jsonrpc = '2.0'; id = 1; method = 'initialize'
         params = @{
@@ -469,7 +505,7 @@ try {
             clientInfo = @{ name = 'mcp-connectivity-check'; version = '1.0' }
         }
     } | ConvertTo-Json -Depth 5 -Compress
-    Wait-PublicMcpReady -Endpoint $endpoint -Body $initialize -SecretKey $key `
+    Wait-PublicMcpReady -Endpoint $probeEndpoint -Body $initialize -SecretKey $key `
         -GatewayProcess $gatewayProcess -TunnelProcess $tunnelProcess `
         -Label 'HTTPS' -TotalTimeoutSec 60 -RequestTimeoutSec 15 -CheckRateLimit
     Write-Host 'Public HTTPS MCP initialize -> 200; negotiated 2025-11-25.' -ForegroundColor Green
@@ -480,7 +516,8 @@ try {
     $leadEndpoint = $null
     if ($EnableWebLead) {
         $leadEndpoint = "$origin/mcp/lead/$leadKey"
-        Wait-PublicMcpReady -Endpoint $leadEndpoint -Body $initialize -SecretKey $leadKey `
+        $probeLeadEndpoint = "$effectiveProbeOrigin/mcp/lead/$leadKey"
+        Wait-PublicMcpReady -Endpoint $probeLeadEndpoint -Body $initialize -SecretKey $leadKey `
             -GatewayProcess $gatewayProcess -TunnelProcess $tunnelProcess `
             -Label 'Web Lead' -TotalTimeoutSec 60 -RequestTimeoutSec 15
         Write-Host 'Public HTTPS Web Lead MCP initialize -> 200; negotiated 2025-11-25.' -ForegroundColor Green
@@ -507,10 +544,11 @@ try {
         Write-Host "Saved locally: $leadUrlFile"
     }
     Write-Host "$resolvedTunnel PID: $($tunnelProcess.Id). Public HTTPS MCP handshake verified."
-    if ($resolvedTunnel -eq 'cloudflared') { Write-Host 'Quick Tunnel URLs change after restart; use -Tunnel ngrok or a Cloudflare Named Tunnel for a fixed URL.' } elseif ($null -eq $ngrokSpec) { Write-Host 'Tip: free ngrok accounts include 1 permanent static domain. Pass -NgrokDomain <your-domain> once to save it to .runtime\ngrok-domain.txt so restarts reuse the same URL without updating Gemini Web.' }
+    if ($resolvedTunnel -eq 'cloudflared') { Write-Host 'Quick Tunnel URLs change after restart; use -Tunnel ngrok or a Cloudflare Named Tunnel for a fixed URL.' } elseif ($resolvedTunnel -eq 'ngrok' -and $null -eq $ngrokSpec) { Write-Host 'Tip: free ngrok accounts include 1 permanent static domain. Pass -NgrokDomain <your-domain> once to save it to .runtime\ngrok-domain.txt so restarts reuse the same URL without updating Gemini Web.' }
 } catch {
     if ($cleanupNeeded) {
-        foreach ($child in @($tunnelProcess, $gatewayProcess)) {
+        $ownedChildren = if ($resolvedTunnel -eq 'ju') { @($gatewayProcess) } else { @($tunnelProcess, $gatewayProcess) }
+        foreach ($child in $ownedChildren) {
             if ($null -ne $child -and -not $child.HasExited) {
                 Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
                 [void]$child.WaitForExit(5000)

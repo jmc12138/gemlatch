@@ -422,7 +422,15 @@ pub async fn probe_cdp_status(
         targets.iter().filter(|t| t.target_type == "page").collect();
     let gemini_tab = page_targets
         .iter()
-        .find(|t| t.url.contains("gemini.google.com"))
+        .find(|t| {
+            t.url.contains("gemini.google.com/app")
+                || (t.url.contains("gemini.google.com/u/") && t.url.contains("/app"))
+        })
+        .or_else(|| {
+            page_targets
+                .iter()
+                .find(|t| t.url.contains("gemini.google.com"))
+        })
         .copied();
     let mut probe_result: Option<PageProbe> = None;
     let mut probe_error: Option<String> = None;
