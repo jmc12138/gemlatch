@@ -634,7 +634,10 @@ mod tab_lifecycle_tests {
 /// identity (no query, auth or challenge data) and the last task receipt.
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FixedLane {role:String,target_id:String,#[serde(default)]chat:Option<String>,#[serde(default)]last_task_id:Option<String>}
+struct FixedLane {role:String,target_id:String,#[serde(default)]chat:Option<String>,#[serde(default)]last_task_id:Option<String>,#[serde(default)]receipt:Option<FixedReceipt>}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixedReceipt{path:PathBuf,sha256:String}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FixedLanePool {lanes:Vec<FixedLane>}
@@ -661,6 +664,7 @@ fn validate_fixed_lanes(p:&FixedLanePool)->Result<(),String>{
         if l.target_id.len()!=32||!l.target_id.bytes().all(|b|b.is_ascii_hexdigit())||!ids.insert(l.target_id.to_ascii_lowercase()){return Err("fixed lanes contain invalid or duplicate browser targets".into());}
         if let Some(c)=&l.chat{if fixed_chat_identity(c).as_ref()!=Some(c)||!chats.insert(c.clone()){return Err("fixed lanes contain invalid or duplicate conversation identities".into());}}
         if let Some(t)=&l.last_task_id{validate_task_id(t).map_err(|e|e.to_string())?;}
+        if let Some(r)=&l.receipt{if !r.path.is_absolute()||r.sha256.len()!=64||!r.sha256.bytes().all(|b|b.is_ascii_hexdigit())||l.chat.is_none()||l.last_task_id.is_none(){return Err("fixed lane receipt identity invalid".into());}}
     }
     Ok(())
 }
@@ -684,19 +688,58 @@ fn fixed_target_index(lane:&FixedLane,live:&[CdpTarget],other_ids:&std::collecti
     }
     live.iter().position(|t|t.target_type=="page"&&t.id==lane.target_id)
 }
+fn receipt_bytes(path:&Path)->Result<Vec<u8>,String>{
+    let m=fs::symlink_metadata(path).map_err(|_|"fixed lane receipt unavailable")?;
+    if m.file_type().is_symlink()||!m.is_file(){return Err("fixed lane receipt must be a regular local file".into());}
+    crate::budgets::read_file(path,crate::budgets::REPORT_BYTES).map_err(|_|"fixed lane receipt read failed".into())
+}
+fn bytes_hash(b:&[u8])->String{
+    use sha2::Digest;
+    sha2::Sha256::digest(b).iter().map(|x|format!("{x:02x}")).collect()
+}
+fn read_receipt(r:&FixedReceipt)->Result<Value,String>{
+    let b=receipt_bytes(&r.path)?;
+    if bytes_hash(&b)!=r.sha256{return Err("fixed lane receipt hash mismatch".into());}
+    serde_json::from_slice(&b).map_err(|_|"fixed lane receipt schema invalid".into())
+}
+fn receipt_matches(r:&Value,task_id:&str,chat:&str)->bool{
+    r["task_id"].as_str()==Some(task_id)&&r["chat_url"].as_str().and_then(fixed_chat_identity).as_deref()==Some(chat)&&r["send_phase"]=="sent"&&r["action_required"].is_null()
+}
+fn settled_receipt(r:&Value,exact_correction:bool)->bool{
+    (r["status"]=="completed"&&r["exit_code"].as_i64()==Some(0))||
+    (r["status"]=="cancelled"&&r["exit_reason"]=="cancelled")||
+    (r["status"]=="failed"&&r["exit_reason"]=="failed")||
+    (exact_correction&&r["status"]=="needs_input"&&r["exit_code"].as_i64()==Some(3))
+}
+fn make_receipt(path:&str,pid:&str,chat:&str)->Result<FixedReceipt,String>{
+    let path=fs::canonicalize(path).map_err(|_|"fixed lane report path unavailable")?;
+    let b=receipt_bytes(&path)?;
+    let r:Value=serde_json::from_slice(&b).map_err(|_|"fixed lane report invalid")?;
+    if !receipt_matches(&r,pid,chat){return Err("fixed lane report identity or send phase mismatch".into());}
+    Ok(FixedReceipt{path,sha256:bytes_hash(&b)})
+}
+pub(super) fn fixed_lane_prior_session(target_id:&str,url:&str)->Result<DelegateSession,String>{
+    let (_,p)=read_fixed_lanes()?;
+    let l=p.lanes.iter().find(|l|l.target_id==target_id).ok_or("selected target not assigned to a fixed lane")?;
+    let prior=l.last_task_id.as_ref().ok_or("fixed lane prior task missing")?;
+    let chat=fixed_chat_identity(url).ok_or("fixed lane conversation missing")?;
+    let r=read_receipt(l.receipt.as_ref().ok_or("fixed lane durable receipt missing")?)?;
+    if !receipt_matches(&r,prior,&chat){return Err("fixed lane durable receipt identity mismatch".into());}
+    Ok(DelegateSession{target_id:target_id.into(),chat_url:url.into(),mentioned_app:None,ui_mode:r["ui_mode"].as_str().map(str::to_owned),web_model:r["web_model"].as_str().map(str::to_owned),updated_at:Utc::now().to_rfc3339(),task_id:Some(prior.clone()),batch_id:None})
+}
 pub(super) fn fixed_lane_prior_task(target_id:&str)->Result<Option<String>,String>{
     let (_,p)=read_fixed_lanes()?;
     let lane=p.lanes.iter().find(|l|l.target_id==target_id).ok_or("selected target not assigned to a fixed lane")?;
     Ok(lane.last_task_id.clone())
 }
-pub(super) async fn persist_fixed_lane_chat(cdp_port:u16,target_id:&str,task_id:&str,url:&str)->Result<(),String>{
+pub(super) async fn persist_fixed_lane_chat(cdp_port:u16,target_id:&str,task_id:&str,url:&str,report_path:&str)->Result<(),String>{
     if !fixed_chat_lanes_enabled(){return Ok(());}
     let chat=fixed_chat_identity(url).ok_or("fixed lane task did not report a specific Gemini conversation")?;
     validate_task_id(task_id).map_err(|e|e.to_string())?;
     let _guard=CdpUiDispatchGuard::acquire(cdp_port,Duration::from_secs(30)).await.map_err(|e|e.to_string())?;
     let (path,mut p)=read_fixed_lanes()?;
     let lane=p.lanes.iter_mut().find(|l|l.target_id==target_id).ok_or("fixed lane target no longer exists")?;
-    lane.chat=Some(chat);lane.last_task_id=Some(task_id.to_owned());
+    lane.receipt=Some(make_receipt(report_path,task_id,&chat)?);lane.chat=Some(chat);lane.last_task_id=Some(task_id.to_owned());
     save_fixed_lanes(&path,&p)
 }
 fn fixed_pool_block(p:&PageProbe)->Option<&'static str>{
@@ -736,6 +779,7 @@ async fn select_fixed_lane(gateway_port:u16,cdp_port:u16,batch_id:Option<&str>,p
             let lane=&pool.lanes[idx];
             let specific=fixed_chat_identity(&t.url);
             let prior=probe.last_user_task_id.clone();
+            let mut receipt=lane.receipt.clone();
             let prior_verified=if let Some(chat)=&specific{
                 let Some(pid)=prior.as_deref() else{continue;};
                 if validate_task_id(pid).is_err(){continue;}
@@ -745,17 +789,21 @@ async fn select_fixed_lane(gateway_port:u16,cdp_port:u16,batch_id:Option<&str>,p
                 let origin=managed_tab_origin(cdp_port,&t.id).ok().flatten();
                 if lane.last_task_id.as_deref()!=Some(pid)&&origin.as_ref().and_then(|v|v.task_id.as_deref())!=Some(pid){continue;}
                 if lane.chat.as_ref().is_some_and(|c|c!=chat){continue;}
-                let Ok(v)=get_json::<Value>(gateway_port,&format!("/local/tasks/{pid}"),Duration::from_secs(5)).await else{continue;};
-                let r=&v["delegate_report"];
-                let identity=v["task"]["task_id"].as_str()==Some(pid)&&r["task_id"].as_str()==Some(pid)
-                    &&r["chat_url"].as_str().and_then(fixed_chat_identity).as_ref()==Some(chat)&&r["action_required"].is_null();
-                let complete=v["task"]["status"]=="completed"&&r["status"]=="completed"&&r["exit_code"].as_i64()==Some(0);
-                let correction=preferred.is_some_and(|u|fixed_chat_identity(u).as_ref()==Some(chat))&&v["task"]["status"]=="needs_input"&&r["status"]=="needs_input"&&r["exit_code"].as_i64()==Some(3);
-                identity&&(complete||correction)
+                // A durable receipt, not an evictable TaskBus history entry,
+                // is authoritative for previously bound conversations.
+                if receipt.is_none(){
+                    let Ok(v)=get_json::<Value>(gateway_port,&format!("/local/tasks/{pid}"),Duration::from_secs(5)).await else{continue;};
+                    let Some(p)=v["delegate_report"]["report_path"].as_str()else{continue;};
+                    let Ok(b)=make_receipt(p,pid,chat)else{continue;};receipt=Some(b);
+                }
+                let Some(record)=receipt.as_ref()else{continue;};
+                let Ok(r)=read_receipt(record)else{continue;};
+                let correction=preferred.is_some_and(|u|fixed_chat_identity(u).as_ref()==Some(chat));
+                receipt_matches(&r,pid,chat)&&settled_receipt(&r,correction)
             }else{pool_fresh(&probe)};
             if !prior_verified{continue;}
             let lease=match CdpTargetLease::try_acquire(cdp_port,&t.id,task_id,batch_id,ttl_sec){Ok(Some(l))=>l,Ok(None)=>continue,Err(e)=>return Err(format!("fixed conversation lease: {e}"))};
-            let l=&mut pool.lanes[idx];l.target_id=t.id.clone();l.chat=specific.clone();l.last_task_id=prior;
+            let l=&mut pool.lanes[idx];l.target_id=t.id.clone();l.chat=specific.clone();l.last_task_id=prior;l.receipt=if specific.is_some(){receipt}else{None};
             save_fixed_lanes(&path,&pool)?;
             return Ok((t,specific.is_some(),false,lease));
         }
@@ -773,8 +821,17 @@ mod fixed_lane_tests{
         for x in ["c2-w3","c2-w3-repair1","c2-w3-repair1-correction1-r1"]{assert_eq!(fixed_role(Some(&format!("{j}-{x}"))).unwrap(),"worker");}
         assert!(fixed_role(Some("other")).is_err());
     }
+    #[test]fn durable_receipt_without_live_task_history(){
+        let d=tempfile::tempdir().unwrap();let p=d.path().join("report.json");
+        let r=json!({"task_id":"task_example","chat_url":"https://gemini.google.com/app/abc?hl=en","send_phase":"sent","status":"completed","exit_code":0,"action_required":null,"ui_mode":"task"});
+        fs::write(&p,serde_json::to_vec(&r).unwrap()).unwrap();
+        let receipt=make_receipt(p.to_str().unwrap(),"task_example","https://gemini.google.com/app/abc").unwrap();
+        let actual=read_receipt(&receipt).unwrap();assert!(settled_receipt(&actual,false));
+        assert!(!receipt_matches(&actual,"task_other","https://gemini.google.com/app/abc"));
+        fs::write(&p,b"{}").unwrap();assert!(read_receipt(&receipt).is_err());
+    }
     #[test]fn lane_config_and_query_free_identity(){
-        let mut p=FixedLanePool{lanes:(0..5).map(|i|FixedLane{role:if i==0{"lead"}else{"worker"}.into(),target_id:format!("{i:032x}"),chat:None,last_task_id:None}).collect()};
+        let mut p=FixedLanePool{lanes:(0..5).map(|i|FixedLane{role:if i==0{"lead"}else{"worker"}.into(),target_id:format!("{i:032x}"),chat:None,last_task_id:None,receipt:None}).collect()};
         assert!(validate_fixed_lanes(&p).is_ok());
         p.lanes[0].chat=fixed_chat_identity("https://gemini.google.com/app/abc?hl=en");
         assert_eq!(p.lanes[0].chat.as_deref(),Some("https://gemini.google.com/app/abc"));

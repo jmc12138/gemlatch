@@ -9,7 +9,7 @@ impl Kind {
     fn schema(self)->Value {
         match self {
             Self::Review=>json!({"verdict":"pass|revise|blocked","summary":"exact original summary","repair_prompt":"exact original correction, if present","write_paths":["exact original relative paths"]}),
-            Self::Plan=>json!({"summary":"exact original summary","tasks":[{"id":"exact original id","prompt":"exact original prompt","read_paths":["exact original paths"],"write_paths":["exact original paths"],"depends_on":["exact original IDs"],"acceptance_note":"exact original note","acceptance_presets":["exact original presets"],"timeout_sec":1800}],"campaign_complete":false,"continuation":"exact original continuation"})
+            Self::Plan=>json!({"summary":"exact original summary","shared_requirements":"exact original shared requirements if present","tasks":[{"id":"exact original id","prompt":"exact original prompt","read_paths":["exact original paths"],"write_paths":["exact original paths"],"depends_on":["exact original IDs"],"acceptance_note":"exact original note","acceptance_presets":["exact original presets"],"timeout_sec":1800}],"campaign_complete":false,"continuation":"exact original continuation"})
         }
     }
 }
@@ -37,6 +37,33 @@ fn unique_field(raw:&str,pattern:&str)->Res<String>{
     if values.len()!=1{return Err("GLM recovery cannot prove an unambiguous original decision".into());}
     Ok(values.into_iter().next().unwrap())
 }
+/// Extract ONE balanced original object and remove only legal-position trailing
+/// commas. This does not manufacture missing values, keys, or associations.
+fn source_object_candidate(raw:&str)->Res<String>{
+    let mut start=None;let mut end=None;let mut depth=0usize;let mut in_string=false;let mut escaped=false;
+    for (idx,ch) in raw.char_indices(){
+        if depth==0{
+            if ch=='{'{if start.is_some(){return Err("multiple original JSON objects; ambiguous source".into());}start=Some(idx);depth=1;}
+            continue;
+        }
+        if in_string{
+            if escaped{escaped=false;}else if ch=='\\'{escaped=true;}else if ch=='"'{in_string=false;}
+            continue;
+        }
+        if ch=='"'{in_string=true;}else if ch=='{'{depth+=1;}else if ch=='}'{depth-=1;if depth==0{end=Some(idx+ch.len_utf8());}}
+    }
+    let (Some(a),Some(b))=(start,end)else{return Err("original field associations are not recoverable without guessing".into());};
+    if depth!=0||in_string{return Err("original JSON object is incomplete".into());}
+    let source=&raw[a..b];
+    let mut out=String::with_capacity(source.len());let mut quoted=false;let mut escape=false;
+    for (i,ch) in source.char_indices(){
+        if quoted{out.push(ch);if escape{escape=false;}else if ch=='\\'{escape=true;}else if ch=='"'{quoted=false;}continue;}
+        if ch=='"'{quoted=true;out.push(ch);continue;}
+        if ch==','&&source[i+1..].trim_start().starts_with(['}',']']){continue;}
+        out.push(ch);
+    }
+    Ok(out)
+}
 /// GLM cannot authorize writes or invent results. Require explicit original decision,
 /// all nonempty field values to appear in the source, exact task identities, then
 /// run the existing strict typed schema and workspace/scope validators.
@@ -44,12 +71,16 @@ pub(super) fn verify(kind:Kind,raw:&str,normalized:&Value)->Res<()>{
     if !leaves_present(raw,normalized){return Err("GLM recovery added content absent from the original report".into());}
     match kind{
         Kind::Review=>{
-            let _:model::Review=serde_json::from_value(normalized.clone()).map_err(|_|"GLM review recovery schema mismatch")?;
+            let recovered:model::Review=serde_json::from_value(normalized.clone()).map_err(|_|"GLM review recovery schema mismatch")?;
+            let original:model::Review=model::parse_json(&source_object_candidate(raw)?).map_err(|_|"cannot independently verify original review field associations")?;
+            if serde_json::to_value(&recovered).ok()!=serde_json::to_value(&original).ok(){return Err("GLM recovery changed or omitted original review field associations".into());}
             let decision=unique_field(raw,r#"(?im)(?:^|[\s,{])["']?verdict["']?\s*:\s*["']?(pass|revise|blocked)\b"#)?;
             if normalized["verdict"].as_str()!=Some(decision.as_str()){return Err("GLM recovery changed independent review verdict".into());}
         },
         Kind::Plan=>{
             let p:model::Plan=serde_json::from_value(normalized.clone()).map_err(|_|"GLM plan recovery schema mismatch")?;
+            let original:model::Plan=model::parse_json(&source_object_candidate(raw)?).map_err(|_|"cannot independently verify original task-to-scope associations")?;
+            if serde_json::to_value(&p).ok()!=serde_json::to_value(&original).ok(){return Err("GLM recovery changed or omitted task-to-scope associations, dependencies, or shared requirements".into());}
             let decision=unique_field(raw,r#"(?im)(?:^|[\s,{])["']?campaign_complete["']?\s*:\s*(true|false)\b"#)?;
             if p.campaign_complete!=(decision=="true"){return Err("GLM recovery changed campaign completion decision".into());}
             let rx=regex::Regex::new(r#"(?m)(?:^|[\s,{])["']?id["']?\s*:\s*["']([^"'\r\n]+)["']"#).map_err(|_|"internal task identity pattern error")?;
@@ -131,6 +162,14 @@ mod tests{
         let mut wrong=v.clone();wrong["write_paths"]=json!(["b.pdf"]);assert!(extract(Kind::Review,raw,&mock(wrong)).is_err());
         assert!(extract(Kind::Review,raw,&json!({"stop_reason":"max_tokens","content":[]})).is_err());
         assert!(verify(Kind::Review,"verdict: pass\nverdict: revise\nMissing markers",&v).is_err());
+    }
+    #[test]fn recovered_plan_cannot_swap_existing_scope_or_drop_dependency(){
+        let raw=r#"{"summary":"round","shared_requirements":"same format","tasks":[{"id":"a","prompt":"alpha","read_paths":["in/a"],"write_paths":["out/a"]},{"id":"b","prompt":"beta","read_paths":["in/b"],"write_paths":["out/b"],"depends_on":["a"]}],"campaign_complete":true,}"#;
+        let v:Value=serde_json::from_str(&source_object_candidate(raw).unwrap()).unwrap();
+        assert!(verify(Kind::Plan,raw,&v).is_ok());
+        let mut bad=v.clone();bad["tasks"][0]["write_paths"]=json!(["out/b"]);bad["tasks"][1]["write_paths"]=json!(["out/a"]);assert!(verify(Kind::Plan,raw,&bad).is_err());
+        let mut bad=v.clone();bad["tasks"][0]["write_paths"]=json!(["in/a"]);assert!(verify(Kind::Plan,raw,&bad).is_err());
+        let mut bad=v.clone();bad["tasks"][1]["depends_on"]=json!([]);assert!(verify(Kind::Plan,raw,&bad).is_err());
     }
     #[test]fn plan_cannot_invent_omit_or_reorder_tasks_or_complete_campaign(){
         let raw=r#"{"summary":"round","tasks":[{"id":"a","prompt":"alpha"},{"id":"b","prompt":"beta"}],"campaign_complete":false,"continuation":"more",}"#;

@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 
 pub(super) type Res<T> = Result<T, String>;
 pub(super) const MAX_ROUNDS: u32 = 128;
+pub(super) const MAX_TASK_TIMEOUT_SEC:u64=43_200;
+pub(super) const WHOLE_QUEUE_LIMIT:usize=12;
 pub(super) const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 // Plans are durable structured data, not the host or worker prompt budget.
 pub(super) const MAX_PLAN_BYTES: usize = 256 * 1024;
@@ -163,6 +165,7 @@ pub(super) struct Task {
 #[serde(deny_unknown_fields)]
 pub(super) struct Plan {
     pub summary:String,
+    #[serde(default,skip_serializing_if="String::is_empty")] pub shared_requirements:String,
     pub tasks:Vec<Task>,
     pub campaign_complete:bool,
     #[serde(default)] pub continuation:String,
@@ -184,7 +187,7 @@ pub(super) fn validate_plan(p:Plan,root:&Path)->Res<Plan>{
     let mut ids=BTreeSet::new();
     for t in &p.tasks{
         if !valid_id(&t.id)||!ids.insert(t.id.clone())||t.prompt.trim().is_empty()||t.prompt.len()>12000||t.read_paths.len()>256||t.write_paths.len()>64{return Err("invalid task id, prompt, or file count".into());}
-        if t.timeout_sec.is_some_and(|v|!(60..=7200).contains(&v)){return Err("task timeout must be 60..7200 seconds".into());}
+        if t.timeout_sec.is_some_and(|v|!(60..=MAX_TASK_TIMEOUT_SEC).contains(&v)){return Err("task timeout must be 60..43200 seconds".into());}
         for paths in [&t.read_paths,&t.write_paths]{
             let mut names=BTreeSet::new();
             for path in paths{
@@ -214,7 +217,39 @@ pub(super) fn wave(p:&Plan,done:&BTreeSet<String>,cap:usize)->Vec<Task>{
     }
     out
 }
-pub(super) fn validate_review(r:Review,allowed:&[String])->Res<Review>{
+/// Whole-task policy keeps a ready backlog, not batches of exactly four.
+ /// Parent/child path conflicts (including read-only directory contexts) are
+ /// real dependencies; only independently publishable units share a queue.
+ fn overlaps(a:&str,b:&str)->bool{
+    let a=a.to_lowercase();let b=b.to_lowercase();
+    a==b||a.strip_prefix(&b).is_some_and(|s|s.starts_with('/'))||b.strip_prefix(&a).is_some_and(|s|s.starts_with('/'))
+ }
+ pub(super) fn whole_task_queue(p:&Plan,done:&BTreeSet<String>)->Vec<Task>{
+    let mut out:Vec<Task>=vec![];
+    for t in &p.tasks{
+        if done.contains(&t.id)||!t.depends_on.iter().all(|d|done.contains(d)){continue;}
+        if out.first().is_some_and(|a|a.write_paths.is_empty()!=t.write_paths.is_empty()){continue;}
+        if out.iter().any(|a|a.write_paths.iter().any(|w|t.write_paths.iter().chain(t.read_paths.iter()).any(|x|overlaps(w,x)))
+            ||t.write_paths.iter().any(|w|a.read_paths.iter().any(|x|overlaps(w,x)))){continue;}
+        out.push(t.clone());if out.len()>=WHOLE_QUEUE_LIMIT{break;}
+    }
+    out
+ }
+ pub(super) fn validate_whole_plan(p:Plan,root:&Path)->Res<Plan>{
+    let p=validate_plan(p,root)?;
+    if !p.tasks.is_empty()&&(p.shared_requirements.trim().is_empty()||p.shared_requirements.len()>12_000){
+        return Err("whole-task plan requires concise explicit shared quality and context requirements".into());
+    }
+    if p.tasks.iter().any(|t|t.acceptance_note.trim().is_empty()){
+        return Err("each whole Task requires an end-to-end deliverable acceptance note".into());
+    }
+    Ok(p)
+ }
+ pub(super) fn is_input_scope(path:&str,scope:&str)->bool{
+    let p=path.to_lowercase();let s=scope.to_lowercase();
+    p==s||p.strip_prefix(&s).is_some_and(|tail|tail.starts_with('/'))
+ }
+ pub(super) fn validate_review(r:Review,allowed:&[String])->Res<Review>{
     if !matches!(r.verdict.as_str(),"pass"|"revise"|"blocked")||r.summary.trim().is_empty(){return Err("invalid independent review verdict".into());}
     if r.verdict=="revise"&&(r.repair_prompt.trim().is_empty()||r.write_paths.is_empty()||r.write_paths.iter().any(|p|!allowed.contains(p))){return Err("repair exceeds task's original file scope or lacks clear instruction".into());}
     Ok(r)
@@ -247,6 +282,8 @@ pub(super) fn artifact(root:&Path,path:&str)->Res<Artifact>{
     Ok(Artifact{path:path.into(),sha256:hash_file(&f)?,bytes:m.len()})
 }
 pub(super) const PLANNER:&str="You are Gemini Lead. Inspect ORIGINAL workspace using read-only MCP. The host merely forwards the user request. Plan up to 12 concise, coarse-grained tasks for the NEXT campaign round; use shorter next rounds if you need many file paths. A campaign may have many rounds. Return ONLY JSON inside the required nonce: {\"summary\":\"round goal\",\"tasks\":[{\"id\":\"unique\",\"prompt\":\"worker instruction\",\"read_paths\":[\"exact existing input file\"],\"write_paths\":[\"exact output file\"],\"depends_on\":[],\"acceptance_note\":\"objective verification\",\"timeout_sec\":1800}],\"campaign_complete\":false,\"continuation\":\"remaining scope, follow-up next round\"}. Mark campaign_complete true only if this round will finish the ENTIRE user request; if no remaining work, tasks may be empty. Include all EXACT existing input files a writer requires: its isolated snapshot contains ONLY those files and existing declared output files. No absolute paths/globs, no protected files. Independent tasks use disjoint write scopes; dependent tasks explicitly list dependencies. Use document/chapters, never page-at-a-time. Large binary rendering can be a separate task; do not fabricate PDFs. Respect previous verified deliveries; do not redo them. User request:";
+pub(super) const WHOLE_TASK_PLANNER:&str="You are the read-only Lead dispatcher of general-purpose long-running Gemini Task-mode agents. Read the complete user goal and actual workspace before planning. DEFAULT: allocate ONE end-to-end Task for ONE complete deliverable. Only split into multiple Tasks when their complete deliverables are genuinely independent or have necessary real data dependencies. Do not distribute sequential internal thinking, reading, designing, translating, editing, rendering, building, testing, or fixing of one deliverable across workers. A worker owns that deliverable from understanding the full source, planning its internal steps, directly invoking MCP, creating/modifying files, testing and correcting, through final checked delivery. A long or complex goal is not itself a reason to fragment it. For multiple independent deliverables, queue up to 12 whole Tasks; the native executor refills its four available execution lanes as each Task finishes. Provide a shared_requirements string covering global format, terminology, style, interfaces, constraints, quality and user-specific standards that every worker must apply. Preserve original user requirements; discover actual dependencies and enough context for each worker to understand its complete deliverable. read_paths may name exact existing files or exact relative input directories, not absolute paths, globs or protected paths. write_paths lists exact final deliverable and necessary output files, not unrestricted directories. Never invent a completed artifact. Set realistic task_timeout_sec budgets; workers may continue in Task mode for a substantial complete job. A Task may internally work in stages within its same session, without a new dispatch. Each Task must have a concrete end-to-end acceptance_note with objective output and quality checks, not merely a step done. Return ONLY JSON inside the required nonce: {\"summary\":\"round goal\",\"shared_requirements\":\"global quality, format, terminology and context\",\"tasks\":[{\"id\":\"whole-unit-id\",\"prompt\":\"complete deliverable goal, full source context and constraints\",\"read_paths\":[\"exact input file or directory\"],\"write_paths\":[\"exact deliverable output file\"],\"depends_on\":[],\"acceptance_note\":\"complete deliverable and quality checks\",\"timeout_sec\":7200}],\"campaign_complete\":false,\"continuation\":\"remaining full deliverables\"}. Mark campaign_complete true only when every required complete deliverable is accounted for; no remaining work may use an empty task list. If more units remain, continue another queue of complete deliverables. User request:";
+
 pub(super) const REVIEWER:&str="You are an independent Gemini Reviewer. Inspect actual delivered files in original workspace and compare the input, assigned task, and user requirements. Do not edit. Return ONLY JSON inside required nonce: {\"verdict\":\"pass|revise|blocked\",\"summary\":\"specific verified facts\",\"repair_prompt\":\"if revise, exact correction\",\"write_paths\":[\"original exact paths only\"]}. Do not pass based solely on worker claims.";
 pub(super) fn task_json(t:&Task,prompt:String,isolate:bool,default_timeout:u64)->Value{
     let write=!t.write_paths.is_empty();
@@ -264,11 +301,22 @@ mod tests{
    for i in 0..12 {
     tasks.push(Task{id:format!("t{i}"),prompt:"context ".repeat(220),read_paths:(0..6).map(|j|format!("source/{}/{}/chapter-{j}.txt","long-file-path-".repeat(6),i)).collect(),write_paths:(0..5).map(|j|format!("output/{}/{}/chapter-{j}.zh.md","long-file-path-".repeat(6),i)).collect(),depends_on:vec![],acceptance_note:"complete".into(),acceptance_presets:vec![],timeout_sec:None});
    }
-   let plan=Plan{summary:"plan".into(),tasks,campaign_complete:false,continuation:"next round".into()};
+   let plan=Plan{summary:"plan".into(),shared_requirements:String::new(),tasks,campaign_complete:false,continuation:"next round".into()};
    let bytes=serde_json::to_vec(&plan).unwrap().len();
    assert!(bytes>24*1024 && bytes<MAX_PLAN_BYTES);
    assert!(validate_plan(plan,&root).is_ok());
  }
+ #[test]fn whole_queue_keeps_more_than_four_independent_complete_units_ready(){
+   let mk=|n:usize|Task{id:format!("whole{n}"),prompt:"complete entire deliverable using own tools and checks".into(),read_paths:vec![format!("source/unit{n}")],write_paths:vec![format!("out/unit{n}.pdf")],depends_on:vec![],acceptance_note:"complete checked result".into(),acceptance_presets:vec![],timeout_sec:Some(10800)};
+   let p=Plan{summary:"batch".into(),shared_requirements:"same format, full deliverable".into(),tasks:(0..8).map(mk).collect(),campaign_complete:true,continuation:String::new()};
+   assert_eq!(wave(&p,&BTreeSet::new(),4).len(),4);
+   assert_eq!(whole_task_queue(&p,&BTreeSet::new()).len(),8);
+   let mut done=BTreeSet::new();done.insert("whole0".into());assert_eq!(whole_task_queue(&p,&done).len(),7);
+   let mut q=p.clone();q.tasks[1].read_paths=vec!["out".into()];assert_eq!(whole_task_queue(&q,&BTreeSet::new()).len(),7);
+   q.tasks[1].read_paths=vec!["out/unit0.pdf".into()];assert_eq!(whole_task_queue(&q,&BTreeSet::new()).len(),7);
+   q.tasks[1].depends_on=vec!["whole0".into()];assert_eq!(whole_task_queue(&q,&BTreeSet::new()).len(),7);
+   let d=tempfile::tempdir().unwrap();let root=fs::canonicalize(d.path()).unwrap();assert!(validate_whole_plan(p.clone(),&root).is_ok());let mut invalid=p;invalid.shared_requirements.clear();assert!(validate_whole_plan(invalid,&root).is_err());
+ }
  #[test]fn invalid_review_scope(){let r=Review{verdict:"revise".into(),summary:"bad".into(),repair_prompt:"fix".into(),write_paths:vec!["secret".into()]};assert!(validate_review(r,&["output".into()]).is_err());}
- #[test]fn wave_respects_write_read_conflicts(){let t=|id:&str,r:&str,w:&str|Task{id:id.into(),prompt:"x".into(),read_paths:vec![r.into()],write_paths:vec![w.into()],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};let p=Plan{summary:"p".into(),tasks:vec![t("a","r","a"),t("b","a","b"),t("c","r","c")],campaign_complete:true,continuation:String::new()};assert_eq!(wave(&p,&BTreeSet::new(),4).iter().map(|x|x.id.as_str()).collect::<Vec<_>>(),vec!["a","c"]);}
+ #[test]fn wave_respects_write_read_conflicts(){let t=|id:&str,r:&str,w:&str|Task{id:id.into(),prompt:"x".into(),read_paths:vec![r.into()],write_paths:vec![w.into()],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};let p=Plan{summary:"p".into(),shared_requirements:String::new(),tasks:vec![t("a","r","a"),t("b","a","b"),t("c","r","c")],campaign_complete:true,continuation:String::new()};assert_eq!(wave(&p,&BTreeSet::new(),4).iter().map(|x|x.id.as_str()).collect::<Vec<_>>(),vec!["a","c"]);}
 }

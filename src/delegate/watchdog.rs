@@ -1002,7 +1002,7 @@ pub(super) async fn execute_prepared(
         .await);
     }
 
-    let session = if opts.continue_chat {
+    let mut session = if opts.continue_chat {
         let loaded = match task_scoped {
             Some(tid) => workspace_root
                 .as_deref()
@@ -1083,6 +1083,8 @@ pub(super) async fn execute_prepared(
         if opened_new_tab{handle_dispatch_error(&opts,&task_id,true).await;return Err(DelegateError::new(DelegateErrorKind::LocalError,"fixed lane unexpectedly opened an additional tab").with_send_phase("not_sent"));}
         if is_specific_gemini_chat_url(&target.url)&&skip_mention{
             let prior=super::session::fixed_lane_prior_task(&target.id).map_err(|e|DelegateError::new(DelegateErrorKind::LocalError,e).with_send_phase("not_sent"))?.ok_or_else(||DelegateError::new(DelegateErrorKind::LocalError,"fixed conversation last task cannot be verified").with_send_phase("not_sent"))?;
+            let saved=super::session::fixed_lane_prior_session(&target.id,&target.url).map_err(|e|DelegateError::new(DelegateErrorKind::LocalError,e).with_send_phase("not_sent"))?;
+            session=Some(saved);
             opts.tab_url=Some(target.url.clone());opts.continue_chat=true;opts.continuation_prior_task_id=Some(prior);
         }else if is_fresh_gemini_app_url(&target.url)&&!skip_mention{
             opts.tab_url=None;opts.continue_chat=false;opts.continuation_prior_task_id=None;
@@ -1395,8 +1397,9 @@ pub(super) async fn execute_prepared(
         && let Some(chat_url)=report.chat_url.as_deref()
         && is_specific_gemini_chat_url(chat_url)
         && gemini_tab_urls_match(chat_url,&session_state.chat_url)
+        && let Some(report_path)=report.report_path.as_deref()
     {
-        if let Err(e)=super::session::persist_fixed_lane_chat(opts.cdp_port,&session_state.target_id,&task_id,chat_url).await{
+        if let Err(e)=super::session::persist_fixed_lane_chat(opts.cdp_port,&session_state.target_id,&task_id,chat_url,report_path).await{
             // Preserve the task receipt. Do not reclaim or send anything else
             // into a lane whose durable binding is uncertain.
             eprintln!("gemlatch: fixed lane receipt persistence failed: {e}");

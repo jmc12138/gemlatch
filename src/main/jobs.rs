@@ -79,14 +79,15 @@ struct SubmitArgs{
  prompt:String,workspace:Option<PathBuf>,idempotency_key:Option<String>,
  #[serde(default="parallel_default")]max_parallel:usize,
  #[serde(default="round_default")]max_rounds:u32,
- #[serde(default="timeout_default")]task_timeout_sec:u64,
+ #[serde(default)]task_timeout_sec:Option<u64>,
  #[serde(default)]expected_outputs:Vec<String>,
 }
-fn parallel_default()->usize{4}fn round_default()->u32{64}fn timeout_default()->u64{1800}
+fn parallel_default()->usize{4}fn round_default()->u32{64}fn timeout_default()->u64{7200}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 struct Request{prompt:String,workspace:PathBuf,max_parallel:usize,max_rounds:u32,task_timeout_sec:u64,expected_outputs:Vec<String>}
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
-struct Stage{batch_id:String,request_hash:String,workspace:PathBuf,attempt:u32,done:bool,reports:Vec<Report>,progress:Value,#[serde(default)]preserved:Vec<BatchCheckpointItem>}
+struct Stage{batch_id:String,request_hash:String,workspace:PathBuf,attempt:u32,done:bool,reports:Vec<Report>,progress:Value,#[serde(default)]preserved:Vec<BatchCheckpointItem>,#[serde(default)]admission:Option<String>}
+fn missing_checkpoint_safe_to_admit(s:&Stage)->bool{s.admission.as_deref()==Some("not_attempted")&&!s.done&&s.progress.is_null()}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Report{id:String,task_id:String,report_path:PathBuf,summary:String,web_model:Option<String>}
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -103,6 +104,7 @@ struct Work{snapshot:Option<Snapshot>,deliveries:Option<Vec<Delivery>>,published
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Job{
  schema_version:u32,job_id:String,request:Request,status:String,revision:u64,created_at:u64,updated_at:u64,
+ #[serde(default)]dispatch_policy:u8,
  #[serde(default)]cancel_requested:bool,
  #[serde(default)]retry_unsent:bool,
  #[serde(default)]prior_root:Option<PathBuf>,
@@ -116,7 +118,7 @@ struct Job{
  #[serde(default)]corrections:BTreeMap<String,IsolatedCorrection>,
 }
 impl Job{
- fn status(&self)->Value{json!({"job_id":self.job_id,"schema_version":self.schema_version,"mode":"gemini_lead","engine":"rust_native","status":self.status,"revision":self.revision,"workspace":self.request.workspace,"round":self.round,"wave":self.wave,"active_stage":self.active_stage,"progress":self.active_stage.as_ref().and_then(|s|self.stages.get(s)).map(|s|&s.progress),"cancel_requested":self.cancel_requested,"error":self.error,"artifacts_count":self.artifacts.len(),"completed_tasks_in_round":self.done_tasks.len(),"created_at":self.created_at,"updated_at":self.updated_at,"workspace_restore":self.workspace_restore})}
+ fn status(&self)->Value{json!({"job_id":self.job_id,"schema_version":self.schema_version,"mode":"gemini_lead","engine":"rust_native","dispatch_policy":if self.dispatch_policy==1{"whole_task_rolling_v1"}else{"legacy_wave_v0"},"status":self.status,"revision":self.revision,"workspace":self.request.workspace,"round":self.round,"wave":self.wave,"active_stage":self.active_stage,"progress":self.active_stage.as_ref().and_then(|s|self.stages.get(s)).map(|s|&s.progress),"cancel_requested":self.cancel_requested,"error":self.error,"artifacts_count":self.artifacts.len(),"completed_tasks_in_round":self.done_tasks.len(),"created_at":self.created_at,"updated_at":self.updated_at,"workspace_restore":self.workspace_restore})}
 }
 #[derive(Default)]struct Owner{job:Option<String>,batch:Option<String>}
 pub(super) struct JobEngine{
@@ -173,7 +175,7 @@ impl JobEngine{
   v.get("allowed_workspace_roots").and_then(Value::as_array).is_some_and(|a|a.iter().filter_map(Value::as_str).filter_map(|p|fs::canonicalize(p).ok()).any(|p|root.starts_with(p)))
  }
  fn submit(&self,args:SubmitArgs)->Res<Value>{
-  if args.prompt.trim().is_empty()||args.prompt.len()>model::MAX_PROMPT_BYTES||!(1..=4).contains(&args.max_parallel)||!(1..=model::MAX_ROUNDS).contains(&args.max_rounds)||!(60..=7200).contains(&args.task_timeout_sec){return Err("invalid prompt, concurrency, campaign round budget, or task timeout".into());}
+  if args.prompt.trim().is_empty()||args.prompt.len()>model::MAX_PROMPT_BYTES||!(1..=4).contains(&args.max_parallel)||!(1..=model::MAX_ROUNDS).contains(&args.max_rounds)||args.task_timeout_sec.is_some_and(|v|!(60..=model::MAX_TASK_TIMEOUT_SEC).contains(&v)){return Err("invalid prompt, concurrency, campaign round budget, or task timeout".into());}
   if args.idempotency_key.as_ref().is_some_and(|s|s.is_empty()||s.len()>180||s.chars().any(char::is_control)){return Err("invalid idempotency key".into());}
   let id=if let Some(k)=&args.idempotency_key{format!("j_{}",&model::hash(k.as_bytes())[..20])}else{format!("j_{}",&model::hash(format!("{}-{}-{:?}",args.prompt,now(),SystemTime::now()).as_bytes())[..20])};
   let _lock=self.lock.lock().map_err(|_|"job store lock poisoned")?;
@@ -182,9 +184,10 @@ impl JobEngine{
   let workspace=if let Some(ws)=args.workspace {fs::canonicalize(ws).map_err(|e|e.to_string())?}else if let Some(o)=&old{o.request.workspace.clone()}else if self.active()||self.manager.current_tools().task_bus().is_some_and(|b|b.active_task_count()>0){return Err("explicit workspace required while gateway is busy".into())}else{self.manager.current_tools().root().to_path_buf()};
   if !workspace.is_dir()||(!self.operator_allows(&workspace)&&old.is_none()){return Err("workspace not in operator-authorized job roots".into());}
   for p in &args.expected_outputs{model::target(&workspace,p)?;}
-  let req=Request{prompt:args.prompt,workspace,max_parallel:args.max_parallel,max_rounds:args.max_rounds,task_timeout_sec:args.task_timeout_sec,expected_outputs:args.expected_outputs};
+  let task_timeout_sec=args.task_timeout_sec.or_else(||old.as_ref().map(|o|o.request.task_timeout_sec)).unwrap_or_else(timeout_default);
+  let req=Request{prompt:args.prompt,workspace,max_parallel:args.max_parallel,max_rounds:args.max_rounds,task_timeout_sec,expected_outputs:args.expected_outputs};
   if let Some(o)=old{if o.request!=req{return Err("idempotency key reused with different request".into());}if !terminal(&o.status){self.wake.notify_one();}return Ok(o.status())}
-  let j=Job{schema_version:2,job_id:id,request:req,status:"queued".into(),revision:1,created_at:now(),updated_at:now(),cancel_requested:false,retry_unsent:false,prior_root:None,workspace_restore:None,active_stage:None,error:None,round:0,wave:0,plan:None,done_tasks:BTreeSet::new(),stages:BTreeMap::new(),works:BTreeMap::new(),artifacts:BTreeMap::new(),round_history:vec![],reviews:BTreeMap::new(),final_review:None,corrections:BTreeMap::new()};
+  let j=Job{schema_version:2,job_id:id,request:req,status:"queued".into(),dispatch_policy:1,revision:1,created_at:now(),updated_at:now(),cancel_requested:false,retry_unsent:false,prior_root:None,workspace_restore:None,active_stage:None,error:None,round:0,wave:0,plan:None,done_tasks:BTreeSet::new(),stages:BTreeMap::new(),works:BTreeMap::new(),artifacts:BTreeMap::new(),round_history:vec![],reviews:BTreeMap::new(),final_review:None,corrections:BTreeMap::new()};
   atomic(&path,&j)?;self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
  }
  fn cancel(&self,id:&str)->Res<Value>{
@@ -211,7 +214,7 @@ impl JobEngine{
      }
     }
     return Ok((false,"child batch contains sent/completed/ambiguous items; recover exact existing batch first, no replay".into()));
-   }
+   }else if !missing_checkpoint_safe_to_admit(s){return Ok((false,"child checkpoint missing after possible admission; reconcile durable receipts, no replay".into()));}
   }
   Ok((true,"no submitted child requiring replay; continue from persisted checkpoint".into()))
  }
@@ -225,10 +228,22 @@ impl JobEngine{
   j.status="queued".into();j.error=None;j.retry_unsent=true;j.revision+=1;j.updated_at=now();atomic(&self.path(id)?,&j)?;
   self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
  }
+ fn execution_cap(&self,j:&Job)->usize{j.request.max_parallel.min(self.manager.max_global_workers).min(4)}
+ fn execution_queue(&self,j:&Job,plan:&Plan)->Vec<Task>{
+  if j.dispatch_policy==1{model::whole_task_queue(plan,&j.done_tasks)}
+  else{model::wave(plan,&j.done_tasks,self.execution_cap(j))}
+ }
+ fn work_parallel(&self,j:&Job,count:usize)->usize{
+  if j.dispatch_policy==1{self.execution_cap(j).min(count)}else{count}
+ }
+ fn whole_worker_prompt(&self,j:&Job,t:&Task)->String{
+  let shared=j.plan.as_ref().map(|p|p.shared_requirements.as_str()).unwrap_or("");
+  format!("OWN THIS COMPLETE DELIVERABLE end-to-end in one long-lived Task-mode conversation. Read the whole relevant source/context, plan your internal steps, call MCP directly, create/modify the permitted outputs, run objective checks and correct issues before reporting. Do not hand off internal steps or make incremental completion claims. Use the exact isolated input context and output fence.\nORIGINAL USER REQUEST (complete):\n{}\nSHARED GLOBAL REQUIREMENTS (apply across all deliverables):\n{}\nASSIGNED COMPLETE DELIVERABLE:\n{}\nInput file/directory scopes: {}\nExact output files: {}\nEnd-to-end acceptance: {}",j.request.prompt,shared,t.prompt,t.read_paths.join(", "),t.write_paths.join(", "),t.acceptance_note)
+ }
  fn correction_tasks(&self,j:&Job,stage:&str)->Res<Vec<Task>>{
   let label=format!("c{}-w{}",j.round,j.wave);
   let plan=j.plan.as_ref().ok_or("missing original plan")?;
-  let mut pending=model::wave(plan,&j.done_tasks,j.request.max_parallel.min(self.manager.max_global_workers).min(if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){4}else{usize::MAX}));
+  let mut pending=self.execution_queue(j,plan);
   if stage==label{return Ok(pending);}
   let attempt=stage.strip_prefix(&format!("{label}-repair")).and_then(|s|s.parse::<u32>().ok()).filter(|n|*n<=1).ok_or("not an original write or bounded review repair stage")?;
   for n in 0..=attempt{
@@ -251,7 +266,7 @@ impl JobEngine{
   if inputs.len()>16{return Err("operator correction input scope exceeds 16 files".into());}
   let mut seen=BTreeSet::new();let mut out=vec![];
   for i in inputs{
-   if !seen.insert(&i.path)||!task.read_paths.contains(&i.path)||task.write_paths.contains(&i.path)||i.before_sha256==i.after_sha256{return Err("corrected input is not a distinct original read-only task input".into());}
+   if !seen.insert(&i.path)||!task.read_paths.iter().any(|scope|model::is_input_scope(&i.path,scope))||task.write_paths.contains(&i.path)||i.before_sha256==i.after_sha256{return Err("corrected input is not a distinct original read-only task input".into());}
    let before=model::target(&snap.path,&i.path)?;
    if model::hash_file(&before)?!=i.before_sha256{return Err("corrected input original snapshot hash mismatch".into());}
    if j.artifacts.get(&i.path).is_some_and(|a|a.sha256!=i.before_sha256&&a.sha256!=i.after_sha256){return Err("corrected input prior published artifact hash mismatch".into());}
@@ -392,11 +407,14 @@ impl JobEngine{
  }
  async fn stage(&self,j:&mut Job,name:&str,workspace:&Path,tasks:Vec<Value>,parallel:usize)->Res<(Vec<Report>,BatchCheckpoint)>{
   self.check_cancel(j)?;
+  if j.dispatch_policy==1&&tasks.iter().any(|t|t["prompt"].as_str().is_none_or(|p|gemlatch::task_bus::prompt_omitted_bytes(p)>0)){
+   return Err("complete Task input would be truncated; no dispatch; keep the deliverable intact and reduce redundant scope description".into());
+  }
   let request_hash=model::hash(&serde_json::to_vec(&tasks).map_err(|e|e.to_string())?);
-  let mut s=if let Some(s)=j.stages.get(name){if s.request_hash!=request_hash||s.workspace!=workspace{return Err("stage replay identity mismatch".into())}s.clone()}else{Stage{batch_id:format!("{}-{name}",j.job_id),request_hash,workspace:workspace.to_path_buf(),..Default::default()}};
+  let mut s=if let Some(s)=j.stages.get(name){if s.request_hash!=request_hash||s.workspace!=workspace{return Err("stage replay identity mismatch".into())}s.clone()}else{Stage{batch_id:format!("{}-{name}",j.job_id),request_hash,workspace:workspace.to_path_buf(),admission:Some("not_attempted".into()),..Default::default()}};
   if !model::valid_id(&s.batch_id){return Err("invalid child batch id".into())}
   if s.done{let cp=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?.ok_or("completed stage checkpoint missing")?;let combined=combine(&s,cp)?;let reports=self.report(&combined,workspace)?;return Ok((reports,combined));}
-  j.active_stage=Some(name.into());j.status=if name.contains("review"){"reviewing"}else if name.contains("plan"){"planning"}else{"executing"}.into();j.stages.insert(name.into(),s.clone());self.save(j)?;
+  j.active_stage=Some(name.into());j.status=if name.contains("review")||name.contains("-v")||name.ends_with("-final"){"reviewing"}else if name.contains("plan"){"planning"}else{"executing"}.into();j.stages.insert(name.into(),s.clone());self.save(j)?;
   self.set_batch(Some(s.batch_id.clone()));
   let mut prior=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?;
   if let Some(cp)=&prior{
@@ -410,29 +428,40 @@ impl JobEngine{
     s.attempt+=1;if s.attempt>3{return Err("safe child retry budget exhausted".into())}
     s.batch_id=format!("{}-{name}-r{}",j.job_id,s.attempt);
     if !model::valid_id(&s.batch_id){return Err("retry batch id too long".into());}
-    j.retry_unsent=false;self.set_batch(Some(s.batch_id.clone()));j.stages.insert(name.into(),s.clone());self.save(j)?;prior=None;
+    j.retry_unsent=false;s.admission=Some("not_attempted".into());s.progress=Value::Null;self.set_batch(Some(s.batch_id.clone()));j.stages.insert(name.into(),s.clone());self.save(j)?;prior=None;
    }
   }
+  if prior.is_none()&&!missing_checkpoint_safe_to_admit(&s){return Err("child checkpoint missing after possible admission; no automatic replay".into());}
   if prior.is_none()||prior.as_ref().is_some_and(|p|p.status=="queued"&&p.scheduler_pid.is_none()&&p.items.iter().all(|i|i.send_phase=="not_sent")){
    self.ensure_workspace(j,workspace).await?;
    self.check_cancel(j)?;
    let already:BTreeSet<&str>=s.preserved.iter().map(|i|i.id.as_str()).collect();let remaining:Vec<_>=tasks.iter().filter(|t|t["id"].as_str().is_some_and(|id|!already.contains(id))).cloned().collect();
    if remaining.is_empty(){return Err("resume has no unexecuted task; inspect prior checkpoint".into());}
-   let manifest=json!({"batch_id":s.batch_id,"max_parallel":parallel.min(remaining.len()),"stop_on_error":true,"workspace_root":workspace,"tasks":remaining});
-   let req=json!({"manifest":manifest,"max_parallel":manifest["max_parallel"],"workspace_root":workspace,"idempotency_key":s.batch_id,"origin":"local_host","stop_on_error":true,"adaptive_parallelism":true});
+   // Independent deliverables continue on ordinary business failures. The
+   // underlying scheduler still freezes all sends on human/security/ambiguous
+   // dispatch blockers; no automatic retry of a sent task.
+   let stop_on_error=!(j.dispatch_policy==1&&name.contains("-w")&&!name.contains("-v")&&tasks.len()>1);
+   let manifest=json!({"batch_id":s.batch_id,"max_parallel":parallel.min(remaining.len()),"stop_on_error":stop_on_error,"workspace_root":workspace,"tasks":remaining});
+   let req=json!({"manifest":manifest,"max_parallel":manifest["max_parallel"],"workspace_root":workspace,"idempotency_key":s.batch_id,"origin":"local_host","stop_on_error":stop_on_error,"adaptive_parallelism":true});
+   // Persist that dispatch may have happened BEFORE crossing the admission boundary.
+   s.admission=Some("attempted".into());j.stages.insert(name.into(),s.clone());self.save(j)?;
    match post_json::<Value>(self.port,"/local/batches:submit",&req,Duration::from_secs(30)).await{
     Ok(v)=>{if v["batch_id"].as_str()!=Some(s.batch_id.as_str()){return Err("gateway returned unrelated duplicate batch; no adoption".into());}},
     Err(e)=>{if self.runtime.batch_progress(&s.batch_id).map_err(|err|err.to_string())?.is_none(){return Err(format!("batch admission unconfirmed: {e}"));}}
    }
+   if self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?.is_some(){s.admission=Some("confirmed".into());j.stages.insert(name.into(),s.clone());self.save(j)?;}
   }
   let mut changes=self.runtime.subscribe_batch_changes();let mut jchanges=self.change.subscribe();
-  let deadline=tokio::time::Instant::now()+Duration::from_secs(86400);
+  // Whole tasks can run for hours. Bound the queue by its full serial
+  // execution budget (not an arbitrary small wave), while preserving cancel.
+  let queue_budget=if j.dispatch_policy==1{tasks.iter().map(|t|t["timeout_sec"].as_u64().unwrap_or(j.request.task_timeout_sec)).fold(3600u64,u64::saturating_add).clamp(86400,7*86400)}else{86400};
+  let deadline=tokio::time::Instant::now()+Duration::from_secs(queue_budget);
   let mut observed=Value::Null;
   loop{
    self.check_cancel(j)?;
    let cp=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?.ok_or("batch checkpoint disappeared")?;
    if cp.workspace_root.as_ref().is_some_and(|p|fs::canonicalize(p).ok().as_deref()!=Some(workspace)){return Err("batch workspace mismatch".into());}
-   let slim=json!({"batch_id":cp.batch_id,"status":cp.status,"items":cp.items.iter().map(|i|json!({"id":i.id,"status":i.status,"task_id":i.task_id,"send_phase":i.send_phase,"exit_reason":i.exit_reason})).collect::<Vec<_>>()});
+   let slim=json!({"batch_id":cp.batch_id,"status":cp.status,"items":cp.items.iter().map(|i|json!({"id":i.id,"status":i.status,"task_id":i.task_id,"send_phase":i.send_phase,"exit_reason":i.exit_reason,"target_id":i.target_id,"duration_ms":i.duration_ms})).collect::<Vec<_>>()});
    if slim!=observed{s.progress=slim.clone();j.stages.insert(name.into(),s.clone());self.save(j)?;observed=slim;}
    if batch_terminal(&cp.status)||cp.status=="paused"{
     if cp.status!="completed" {return Err(format!("child batch {}: {}; preserved for review/resume",cp.batch_id,cp.status))}
@@ -486,8 +515,8 @@ impl JobEngine{
  async fn work(&self,j:&mut Job,name:&str,tasks:&[Task])->Res<Vec<Report>>{
   let source=j.request.workspace.clone();
   if tasks.iter().all(|t|t.write_paths.is_empty()){
-   let specs=tasks.iter().map(|t|model::task_json(t,format!("Original user request:\n{}\nAssigned read-only work:\n{}",j.request.prompt,t.prompt),false,j.request.task_timeout_sec)).collect();
-   return Ok(self.stage(j,name,&source,specs,tasks.len()).await?.0)
+   let specs=tasks.iter().map(|t|model::task_json(t,if j.dispatch_policy==1{self.whole_worker_prompt(j,t)}else{format!("Original user request:\n{}\nAssigned read-only work:\n{}",j.request.prompt,t.prompt)},false,j.request.task_timeout_sec)).collect();
+   return Ok(self.stage(j,name,&source,specs,self.work_parallel(j,tasks.len())).await?.0)
   }
   let mut state=j.works.get(name).cloned().unwrap_or_default();
   if state.published{return Ok(state.reports)}
@@ -503,8 +532,31 @@ impl JobEngine{
   let isolate=tasks.len()>1;
   if state.deliveries.is_none(){
    let continuation=name.strip_suffix("-correction1").and_then(|n|j.corrections.get(n)).and_then(|c|c.continuation_url.as_ref().map(|u|(u,&c.failed_task_id)));if continuation.is_some()&&tasks.len()!=1{return Err("conversation continuation requires one exact corrective task".into());}
-   let specs=tasks.iter().map(|t|{let mut v=model::task_json(t,format!("Use only the exact copied inputs and output paths in your isolated staging workspace. Original user request:\n{}\nAssigned work:\n{}\nInput paths: {}\nWrite paths: {}",j.request.prompt,t.prompt,t.read_paths.join(", "),t.write_paths.join(", ")),isolate,j.request.task_timeout_sec);if let Some((url,prior))=continuation{v["mode"]=json!("continue");v["continuation_chat_url"]=json!(url);v["continuation_prior_task_id"]=json!(prior);}v}).collect();
-   let (reports,cp)=self.stage(j,name,&snap.path,specs,tasks.len()).await?;
+   let specs=tasks.iter().map(|t|{let mut v=model::task_json(t,if j.dispatch_policy==1{self.whole_worker_prompt(j,t)}else{format!("Use only the exact copied inputs and output paths in your isolated staging workspace. Original user request:\n{}\nAssigned work:\n{}\nInput paths: {}\nWrite paths: {}",j.request.prompt,t.prompt,t.read_paths.join(", "),t.write_paths.join(", "))},isolate,j.request.task_timeout_sec);if let Some((url,prior))=continuation{v["mode"]=json!("continue");v["continuation_chat_url"]=json!(url);v["continuation_prior_task_id"]=json!(prior);}v}).collect();
+   let result=self.stage(j,name,&snap.path,specs,self.work_parallel(j,tasks.len())).await;
+   let (reports,cp)=match result{
+    Ok(v)=>v,
+    Err(err)=>{
+     // Retain verified successful independent deliveries from a terminal
+     // queue even when another whole unit needs correction. Never publish
+     // against an active worker or after the user requested cancellation.
+     if j.dispatch_policy==1&&isolate&&self.check_cancel(j).is_ok()&&self.manager.current_tools().task_bus().is_none_or(|b|b.active_task_count()==0&&b.in_flight_calls()==0){
+      if let Some(saved)=j.stages.get(name){
+       if let Some(cp)=self.runtime.batch_progress(&saved.batch_id).map_err(|e|e.to_string())?.filter(|c|batch_terminal(&c.status)){
+        let combined=combine(saved,cp)?;
+        let ok:Vec<_>=combined.items.into_iter().filter(|i|confirmed_complete(i)&&i.artifact_status.as_deref()==Some("verified")&&i.commit_sha.is_some()).collect();
+        if !ok.is_empty(){
+         let ts:Vec<_>=tasks.iter().filter(|t|ok.iter().any(|i|i.id==t.id)).cloned().collect();
+         let snapshot=snap.clone();let root=source.clone();
+         let salvage=tokio::task::spawn_blocking(move||{let ds=staging::collect(&snapshot,&ts,&ok,true)?;staging::publish(&root,&ds)}).await.map_err(|e|e.to_string())?;
+         match salvage{Ok(v)=>{self.check_cancel(j)?;for a in v{j.artifacts.insert(a.path.clone(),a);}self.save(j)?;},Err(e)=>return Err(format!("{err}; sibling delivery not published: {e}"))}
+        }
+       }
+      }
+     }
+     return Err(err)
+    }
+   };
    let snapshot=snap.clone();let ts=tasks.to_vec();let items=cp.items;
    let ds=tokio::task::spawn_blocking(move||staging::collect(&snapshot,&ts,&items,isolate)).await.map_err(|e|e.to_string())??;
    state.reports=reports.into_iter().map(|mut r|{r.summary=bounded(&r.summary,1800);r}).collect();state.deliveries=Some(ds);j.works.insert(name.into(),state.clone());self.save(j)?;
@@ -542,15 +594,15 @@ impl JobEngine{
  }
 
  async fn review_wave(&self,j:&mut Job,label:&str,tasks:&[Task],reports:&[Report])->Res<()>{
-  let root=j.request.workspace.clone();let mut pending:Vec<Task>=tasks.to_vec();
+  let root=j.request.workspace.clone();let mut pending:Vec<Task>=tasks.to_vec();let mut latest=reports.to_vec();
   for attempt in 0..=2{
    let review_name=format!("{label}-v{attempt}");
    let specs:Vec<Value>=pending.iter().enumerate().map(|(idx,t)|{
-    let summary=reports.iter().find(|r|r.id==t.id).map(|r|bounded(&r.summary,1800)).unwrap_or_default();
-    let prompt=format!("{}\nUSER REQUEST:\n{}\nASSIGNED TASK:\n{}\nExpected files: {:?}\nInput paths: {:?}\nWorker claims: {}",model::REVIEWER,j.request.prompt,t.prompt,t.write_paths,t.read_paths,summary);
+    let summary=latest.iter().find(|r|r.id==t.id).map(|r|bounded(&r.summary,1800)).unwrap_or_default();
+    let prompt=if j.dispatch_policy==1{format!("{}\nUSER REQUEST:\n{}\nSHARED GLOBAL REQUIREMENTS:\n{}\nASSIGNED COMPLETE DELIVERABLE:\n{}\nEnd-to-end acceptance: {}\nExpected files: {:?}\nInput scopes: {:?}\nWorker claims (verify independently): {}",model::REVIEWER,j.request.prompt,j.plan.as_ref().map(|p|p.shared_requirements.as_str()).unwrap_or(""),t.prompt,t.acceptance_note,t.write_paths,t.read_paths,summary)}else{format!("{}\nUSER REQUEST:\n{}\nASSIGNED TASK:\n{}\nExpected files: {:?}\nInput paths: {:?}\nWorker claims: {}",model::REVIEWER,j.request.prompt,t.prompt,t.write_paths,t.read_paths,summary)};
     model::task_json(&Task{id:format!("review{idx}"),prompt:prompt.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None},prompt,false,j.request.task_timeout_sec)
    }).collect();
-   let (rs,_)=self.stage(j,&review_name,&root,specs,if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){1}else{pending.len()}).await?;
+   let (rs,_)=self.stage(j,&review_name,&root,specs,if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){1}else if j.dispatch_policy==1{self.execution_cap(j).min(pending.len())}else{pending.len()}).await?;
    let mut fixes=vec![];let mut next=vec![];
    for(idx,t)in pending.iter().enumerate(){
     let r=rs.iter().find(|x|x.id==format!("review{idx}")).ok_or("missing per-task review")?;
@@ -560,7 +612,8 @@ impl JobEngine{
    }
    if fixes.is_empty(){return Ok(())}
    // A review can request a subset of original disjoint writes. Retain the same input scope.
-   self.work(j,&format!("{label}-repair{attempt}"),&fixes).await?;
+   let repaired=self.work(j,&format!("{label}-repair{attempt}"),&fixes).await?;
+   if j.dispatch_policy==1{for r in repaired{if let Some(slot)=latest.iter_mut().find(|old|old.id==r.id){*slot=r;}else{latest.push(r);}}}
    pending=next;
   }
   Err("review retry exhausted".into())
@@ -574,10 +627,10 @@ impl JobEngine{
     self.ensure_workspace(j,&root).await?;
     let evidence=bounded(&j.round_history.join("\n"),10000);
     let delivered=bounded(&j.artifacts.keys().cloned().collect::<Vec<_>>().join("\n"),10000);
-    let prompt=format!("{}\n{}\nVERIFIED PREVIOUS ROUNDS:\n{}\nDELIVERED FILES (do not repeat unless fixing):\n{}",model::PLANNER,j.request.prompt,evidence,delivered);
+    let prompt=format!("{}\n{}\nVERIFIED PREVIOUS ROUNDS:\n{}\nDELIVERED FILES (do not repeat unless fixing):\n{}",if j.dispatch_policy==1{model::WHOLE_TASK_PLANNER}else{model::PLANNER},j.request.prompt,evidence,delivered);
     let mut valid=None;let mut last_error=String::new();
     for attempt in 0..=2 {
-      let corrected=if attempt==0{prompt.clone()}else{format!("{prompt}\nPrevious read-only planning report failed structural validation: {}. Produce a smaller valid JSON plan with at most four coarse tasks for this round if size was the problem. Never drop requirements; use campaign continuation for remaining units.",bounded(&last_error,600))};
+      let corrected=if attempt==0{prompt.clone()}else{format!("{prompt}\nPrevious read-only planning report failed structural validation: {}. Reduce the number of complete independent deliverables in the queue or express input directories compactly if size was the problem. Never fragment a single deliverable or drop requirements; use campaign continuation for remaining whole units.",bounded(&last_error,600))};
       let task=Task{id:"lead".into(),prompt:corrected.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};
       let name=if attempt==0{format!("c{}-plan",j.round)}else{format!("c{}-plan-fmt{attempt}",j.round)};
       // Completed read-only planner reports remain authoritative across a
@@ -588,7 +641,8 @@ impl JobEngine{
        if cp.status!="completed"||cp.items.len()!=1||cp.items[0].id!="lead"||!confirmed_complete(&cp.items[0]){return Err("saved planner identity invalid; no replay".into());}
        self.report(&cp,&root)?
       }else{self.stage(j,&name,&root,vec![model::task_json(&task,corrected,false,j.request.task_timeout_sec)],1).await?.0};
-      match model::validate_plan(self.parse_structured::<Plan>(j,format_repair::Kind::Plan,&reports[0].summary).await?,&root){
+      let proposed=self.parse_structured::<Plan>(j,format_repair::Kind::Plan,&reports[0].summary).await?;
+      match if j.dispatch_policy==1{model::validate_whole_plan(proposed,&root)}else{model::validate_plan(proposed,&root)}{
        Ok(plan)=>{valid=Some(plan);break;},Err(err)=>{last_error=err;}
       }
     }
@@ -597,7 +651,7 @@ impl JobEngine{
    }
    let plan=j.plan.clone().ok_or("missing plan")?;
    while j.done_tasks.len()<plan.tasks.len(){
-    let selected=model::wave(&plan,&j.done_tasks,j.request.max_parallel.min(self.manager.max_global_workers).min(if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){4}else{usize::MAX}));
+    let selected=self.execution_queue(j,&plan);
     if selected.is_empty(){return Err("campaign dependency deadlock".into())}
     let label=format!("c{}-w{}",j.round,j.wave);
     let reports=self.work(j,&label,&selected).await?;
@@ -617,7 +671,7 @@ impl JobEngine{
     j.final_review=Some(final_review.clone());self.save(j)?;
     if final_review.verdict=="pass"{
      for expected in &j.request.expected_outputs{if !j.artifacts.contains_key(expected){return Err(format!("required artifact not delivered: {expected}"));}}
-     let low=j.request.prompt.to_lowercase();if low.contains("pdf")&&(low.contains("translate")||low.contains("generate")||low.contains("翻译")||low.contains("生成"))&&!j.artifacts.keys().any(|p|p.to_ascii_lowercase().ends_with(".pdf")){return Err("requested PDF output missing".into());}
+     let low=j.request.prompt.to_lowercase();if j.dispatch_policy==0&&low.contains("pdf")&&(low.contains("translate")||low.contains("generate")||low.contains("翻译")||low.contains("生成"))&&!j.artifacts.keys().any(|p|p.to_ascii_lowercase().ends_with(".pdf")){return Err("requested PDF output missing".into());}
      let artifacts=j.artifacts.clone();let root_for_check=root.clone();tokio::task::spawn_blocking(move||{for(p,a)in artifacts{if model::artifact(&root_for_check,&p)?.sha256!=a.sha256{return Err(format!("artifact changed after review: {p}"));}}Ok::<(),String>(())}).await.map_err(|e|e.to_string())??;
      self.check_cancel(j)?;j.round_history.push(summary);j.status="completed".into();j.active_stage=None;self.save(j)?;return Ok(())
     }else if final_review.verdict=="blocked"{return Err(format!("final review blocked: {}",bounded(&final_review.summary,500)))}
@@ -630,7 +684,7 @@ impl JobEngine{
 }
 fn tool_schema(name:&str,description:&str,properties:Value,required:&[&str])->Value{json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})}
 fn tools()->Vec<Value>{let id=json!({"job_id":{"type":"string"}});vec![
- tool_schema("job_submit","Default: send original user prompt to native Gemini Lead campaign. Returns persistent j_ job ID; Gemini plans each wave, executes and independently reviews; no host orchestration.",json!({"prompt":{"type":"string"},"workspace":{"type":"string"},"idempotency_key":{"type":"string"},"max_parallel":{"type":"integer","minimum":1,"maximum":4},"max_rounds":{"type":"integer","minimum":1,"maximum":128},"task_timeout_sec":{"type":"integer","minimum":60,"maximum":7200},"expected_outputs":{"type":"array","items":{"type":"string"}}}),&["prompt"]),
+ tool_schema("job_submit","Default: one end-to-end Task per complete deliverable. Gemini Lead identifies independent whole units; native queue refills up to four worker lanes immediately when a unit ends. Workers call MCP directly and own all internal steps. Returns a durable Job ID; independent Lead review and no sent-task replay.",json!({"prompt":{"type":"string"},"workspace":{"type":"string"},"idempotency_key":{"type":"string"},"max_parallel":{"type":"integer","minimum":1,"maximum":4},"max_rounds":{"type":"integer","minimum":1,"maximum":128},"task_timeout_sec":{"type":"integer","minimum":60,"maximum":43200,"default":7200},"expected_outputs":{"type":"array","items":{"type":"string"}}}),&["prompt"]),
  tool_schema("job_status","Read durable Job progress, revision and child status.",id.clone(),&["job_id"]),
  tool_schema("job_wait","Native event-driven wait; pass last revision, up to 90s.",json!({"job_id":{"type":"string"},"after_revision":{"type":"integer"},"timeout_ms":{"type":"integer","maximum":90000}}),&["job_id"]),
  tool_schema("job_cancel","Cancel exact queued, running or paused Job safely; retain output.",id.clone(),&["job_id"]),
@@ -705,6 +759,14 @@ mod tests {
  use std::sync::RwLock;
  use axum::extract::State;
  #[test]
+ fn missing_child_checkpoint_is_never_evidence_of_unsent(){
+  let mut stage=Stage::default();assert!(!missing_checkpoint_safe_to_admit(&stage));
+  stage.admission=Some("not_attempted".into());assert!(missing_checkpoint_safe_to_admit(&stage));
+  stage.admission=Some("attempted".into());assert!(!missing_checkpoint_safe_to_admit(&stage));
+  stage.admission=Some("confirmed".into());assert!(!missing_checkpoint_safe_to_admit(&stage));
+  stage.admission=Some("not_attempted".into());stage.progress=json!({"items":[{"send_phase":"sent"}]});assert!(!missing_checkpoint_safe_to_admit(&stage));
+ }
+ #[test]
  fn isolated_correction_eligibility_does_not_replay_sent_tasks(){
    let base="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
    let good=BatchCheckpointItem{id:"good".into(),status:"completed".into(),send_phase:"sent".into(),exit_code:Some(0),base_head:Some(base.into()),commit_sha:Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),artifact_status:Some("verified".into()),..Default::default()};
@@ -740,7 +802,7 @@ mod tests {
   let tools=AgentTools::new(&root,&allow).unwrap().with_delegate(true).unwrap();
   Arc::new(WorkspaceManager{workspace_lock:Mutex::new(HashMap::new()),current:Arc::new(RwLock::new(Arc::new(tools))),task_tools:Arc::new(RwLock::new(HashMap::new())),switch_lock:tokio::sync::Mutex::new(()),allowlist_path:allow.clone(),key_file_path:temp.join("secret.key"),lead_key_file_path:temp.join("lead.key"),allow_shell_exec:false,enable_delegate:true,ignore_approval_cards:false,enable_web_lead:false,max_global_workers:4,allow_read_image:false,unrestricted_fs:false,protected_paths:vec![allow],cli_read_roots:vec![],allow_broad_read_root:false,no_redact:false,runtime:Some(Arc::new(RuntimeState::open(temp,port).unwrap())),redaction_keys:vec![]})
  }
- fn args(key:&str)->SubmitArgs{SubmitArgs{prompt:"analyze sample".into(),workspace:None,idempotency_key:Some(key.into()),max_parallel:4,max_rounds:4,task_timeout_sec:60,expected_outputs:vec![]}}
+ fn args(key:&str)->SubmitArgs{SubmitArgs{prompt:"analyze sample".into(),workspace:None,idempotency_key:Some(key.into()),max_parallel:4,max_rounds:4,task_timeout_sec:Some(60),expected_outputs:vec![]}}
  #[tokio::test]
  async fn queued_cancel_and_stable_idempotency(){
   let temp=tempfile::tempdir().unwrap();let shut=CancellationToken::new();let e=JobEngine::new(manager(temp.path(),41983),41983,shut.clone()).unwrap();
@@ -773,7 +835,7 @@ mod tests {
     BatchCheckpointItem{id:"good".into(),task_id:Some(good_id.into()),status:"completed".into(),exit_code:Some(0),send_phase:"sent".into(),base_head:Some(snap.base.clone()),commit_sha:Some(sha),artifact_status:Some("verified".into()),report_path:Some(good_report.to_string_lossy().into_owned()),..Default::default()},
     BatchCheckpointItem{id:"bad".into(),index:1,task_id:Some(bad_id.into()),status:"failed".into(),exit_code:Some(2),exit_reason:Some("failed".into()),send_phase:"sent".into(),base_head:Some(snap.base.clone()),report_path:Some(bad_report.to_string_lossy().into_owned()),..Default::default()}
    ],..Default::default()};
-  e.runtime.set_batch_checkpoint(&cp).unwrap();j.plan=Some(Plan{summary:"fixture".into(),tasks,campaign_complete:true,continuation:String::new()});
+  e.runtime.set_batch_checkpoint(&cp).unwrap();j.plan=Some(Plan{summary:"fixture".into(),shared_requirements:"fixture standards".into(),tasks,campaign_complete:true,continuation:String::new()});
   j.stages.insert("c0-w0".into(),Stage{batch_id:bid.clone(),workspace:snap.path.clone(),..Default::default()});
   j.works.insert("c0-w0".into(),Work{snapshot:Some(snap),..Default::default()});e.save(&mut j).unwrap();
   let rt=e.runtime.clone();let seen=Arc::new(Mutex::new(Vec::<String>::new()));let capture=seen.clone();
@@ -808,11 +870,15 @@ mod tests {
   let rt=e.runtime.clone();
   let router=Router::new().route("/local/batches:submit",post(|State(rt):State<Arc<RuntimeState>>,Json(req):Json<Value>|async move{
    let m=&req["manifest"];let bid=m["batch_id"].as_str().unwrap();
+   if bid.ends_with("c0-w0"){assert_eq!(m["tasks"].as_array().unwrap().len(),8);assert_eq!(m["max_parallel"],4);assert_eq!(m["stop_on_error"],false);
+    for t in m["tasks"].as_array().unwrap(){let prompt=t["prompt"].as_str().unwrap();assert!(prompt.contains("OWN THIS COMPLETE DELIVERABLE"));assert!(prompt.contains("same objective analysis standard"));}
+   }
    let mut items=vec![];
    for (idx,t) in m["tasks"].as_array().unwrap().iter().enumerate(){
     let task_id=format!("task_{}_{}",bid,idx);
     let summary=if bid.contains("-plan"){
-     let round0=bid.contains("c0-plan");json!({"summary":if round0{"first wave"}else{"second wave"},"campaign_complete":!round0,"continuation":if round0{"one more unit"}else{""},"tasks":[{"id":"inspect","prompt":"analyze sample","read_paths":[],"write_paths":[],"depends_on":[]}]}).to_string()
+     let round0=bid.contains("c0-plan");let tasks:Vec<_>=(0..if round0{8}else{1}).map(|n|json!({"id":format!("whole{n}"),"prompt":format!("complete analysis of independent unit {n}"),"read_paths":[],"write_paths":[],"depends_on":[],"acceptance_note":"complete independently checked analysis"})).collect();
+     json!({"summary":if round0{"first complete-unit queue"}else{"second queue"},"shared_requirements":"same objective analysis standard","campaign_complete":!round0,"continuation":if round0{"one more complete unit"}else{""},"tasks":tasks}).to_string()
     }else if bid.contains("-v")||bid.contains("-final"){json!({"verdict":"pass","summary":"independent review completed","write_paths":[]}).to_string()}
     else{"analysis complete".into()};
     let path=rt.reports().join(format!("{}.json",task_id));atomic(&path,&json!({"task_id":task_id,"exit_code":0,"summary":summary,"web_model":"mock"})).unwrap();
@@ -825,7 +891,7 @@ mod tests {
   let s=e.submit(args("campaign")).unwrap();let id=s["job_id"].as_str().unwrap().to_owned();
   // No host status polling: use gateway-owned native watch until terminal.
   let mut rx=e.change.subscribe();let until=tokio::time::Instant::now()+Duration::from_secs(15);
-  loop{let j=e.read(&id).unwrap();if terminal(&j.status){assert_eq!(j.status,"completed","{}",j.error.unwrap_or_default());assert_eq!(j.round_history.len(),2);assert!(j.stages.contains_key("c0-plan"));assert!(j.stages.contains_key("c1-final"));break;}assert!(tokio::time::timeout_at(until,rx.changed()).await.is_ok());}
+  loop{let j=e.read(&id).unwrap();if terminal(&j.status){assert_eq!(j.status,"completed","{}",j.error.unwrap_or_default());assert_eq!(j.round_history.len(),2);assert!(j.stages.contains_key("c0-plan"));assert!(j.stages.contains_key("c1-final"));assert_eq!(j.dispatch_policy,1);assert!(j.stages.contains_key("c0-w0"));assert!(!j.stages.contains_key("c0-w1"));assert_eq!(j.stages["c0-w0"].reports.len(),8);break;}assert!(tokio::time::timeout_at(until,rx.changed()).await.is_ok());}
   shutdown.cancel();server.abort();
  }
 }

@@ -29,6 +29,26 @@ fn git(root:&Path,args:&[&str])->Res<Vec<u8>>{
     Ok(out.stdout)
 }
 fn text(root:&Path,args:&[&str])->Res<String>{String::from_utf8(git(root,args)?).map(|v|v.trim().to_owned()).map_err(|e|e.to_string())}
+fn protected_tree_component(name:&str)->bool{
+    let lower=name.to_ascii_lowercase();
+    matches!(lower.as_str(),".git"|".mcp-trash"|".runtime"|".ssh"|".aws"|".cache"|".venv"|"node_modules"|"target"|"__pycache__"|"secret.key"|"lead.key"|"allowlist.toml"|"current-mcp-url.txt"|"current-lead-mcp-url.txt")||lower==".env"||lower.starts_with(".env.")
+}
+fn expand_input_tree(root:&Path,relative:&str,out:&mut BTreeSet<String>)->Res<()>{
+    let path=model::target(root,relative)?;
+    let meta=fs::symlink_metadata(&path).map_err(|_|format!("declared input missing: {relative}"))?;
+    if meta.file_type().is_symlink(){return Err("input tree symlink refused".into());}
+    if meta.is_file(){out.insert(relative.to_owned());if out.len()>4096{return Err("declared input tree exceeds 4096 files; preserve the complete task but narrow its read scope".into());}return Ok(());}
+    if !meta.is_dir(){return Err(format!("snapshot input is not a regular file or directory: {relative}"));}
+    let mut entries:Vec<_>=fs::read_dir(&path).map_err(|e|e.to_string())?.collect::<Result<_,_>>().map_err(|e|e.to_string())?;
+    entries.sort_by_key(|e|e.file_name());
+    for e in entries{
+        let name=e.file_name().into_string().map_err(|_|"input tree contains non-UTF8 filename")?;
+        if protected_tree_component(&name){continue;}
+        let child=format!("{relative}/{name}");
+        expand_input_tree(root,&child,out)?;
+    }
+    Ok(())
+}
 pub(super) fn snapshot(root:&Path,stage:&Path,tasks:&[Task])->Res<Snapshot>{
     if stage.exists(){return Err("staging directory already exists without a confirmed snapshot; preserve it for recovery".into());}
     if !stage.starts_with(root){return Err("stage outside authorized root".into());}
@@ -38,7 +58,7 @@ pub(super) fn snapshot(root:&Path,stage:&Path,tasks:&[Task])->Res<Snapshot>{
     fs::create_dir_all(stage).map_err(|e|e.to_string())?;
     let stage=fs::canonicalize(stage).map_err(|e|e.to_string())?;
     let writes:BTreeSet<String>=tasks.iter().flat_map(|t|t.write_paths.iter().cloned()).collect();
-    let reads:BTreeSet<String>=tasks.iter().flat_map(|t|t.read_paths.iter().cloned()).collect();
+    let mut reads=BTreeSet::new();for path in tasks.iter().flat_map(|t|t.read_paths.iter()){expand_input_tree(root,path,&mut reads)?;}
     let files:BTreeSet<String>=writes.union(&reads).cloned().collect();
     let mut before=BTreeMap::new();let mut total=0u64;let mut copied=vec![];
     for path in files{
@@ -158,6 +178,14 @@ pub(super) fn publish(root:&Path,files:&[Delivery])->Res<Vec<Artifact>>{
 mod tests{
  use super::*;
  fn task()->Task{Task{id:"x".into(),prompt:"write".into(),read_paths:vec!["input.txt".into()],write_paths:vec!["out.txt".into()],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None}}
+ #[test]
+ fn snapshot_declared_tree_context_without_credentials_or_build_cache(){
+  let d=tempfile::tempdir().unwrap();let r=fs::canonicalize(d.path()).unwrap();
+  fs::create_dir_all(r.join("source/sub")).unwrap();fs::create_dir_all(r.join("source/.git")).unwrap();fs::create_dir_all(r.join("source/target")).unwrap();
+  fs::write(r.join("source/sub/input.txt"),"context").unwrap();fs::write(r.join("source/.git/config"),"secret").unwrap();fs::write(r.join("source/.env"),"secret").unwrap();fs::write(r.join("source/target/cache"),"generated").unwrap();
+  let mut t=task();t.read_paths=vec!["source".into()];let snap=snapshot(&r,&r.join(".mcp-trash/tree"),&[t]).unwrap();
+  assert!(snap.path.join("source/sub/input.txt").exists());assert!(!snap.path.join("source/.env").exists());assert!(!snap.path.join("source/.git").exists());assert!(!snap.path.join("source/target").exists());
+ }
  #[test]
  fn snapshot_non_git_and_dirty_workspace_independent(){let d=tempfile::tempdir().unwrap();let r=fs::canonicalize(d.path()).unwrap();fs::write(r.join("input.txt"),"one").unwrap();fs::write(r.join("unrelated.txt"),"leave me").unwrap();let s=snapshot(&r,&r.join(".mcp-trash/w1"),&[task()]).unwrap();assert!(s.path.join(".git").exists());assert!(!s.path.join("unrelated.txt").exists());assert!(!r.join(".git").exists());fs::write(s.path.join("out.txt"),"done").unwrap();let i=BatchCheckpointItem{id:"x".into(),..Default::default()};let ds=collect(&s,&[task()],&[i],false).unwrap();assert_eq!(publish(&r,&ds).unwrap().len(),1);assert_eq!(fs::read_to_string(r.join("out.txt")).unwrap(),"done");assert!(snapshot(&r,&r.join(".mcp-trash/w2"),&[task()]).is_ok());assert_eq!(fs::read_to_string(r.join("unrelated.txt")).unwrap(),"leave me");}
  #[test]
