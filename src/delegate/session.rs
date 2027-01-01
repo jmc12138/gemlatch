@@ -10,11 +10,11 @@ use tempfile::NamedTempFile;
 
 use crate::cdp::{CdpClient, CdpTarget, close_tab, list_targets, open_tab};
 use crate::gemini_dom::{DomError, DomSelectors, PageProbe, probe_page};
-use crate::local_http::{LocalHttpError, post_json};
+use crate::local_http::{LocalHttpError, get_json, post_json};
 use crate::runtime_state::validate_task_id;
 use crate::task_bus::{McpHeartbeat, TaskRecord, TaskStatus};
 
-use super::cdp_lease::{CdpTargetLease, CdpUiDispatchGuard};
+use super::cdp_lease::{CdpTargetLease, CdpUiDispatchGuard, ManagedTabOrigin, managed_tab_origin, remember_managed_tab};
 use super::{DelegateError, DelegateErrorKind, GEMINI_APP_URL};
 
 const SESSION_REL_PATH: &str = ".mcp-trash/delegate-session.json";
@@ -389,21 +389,92 @@ fn check_gemini_tab_budget(live: &[CdpTarget]) -> Result<(), String> {
     Ok(())
 }
 
-fn finished_tab_is_safe_to_recycle(probe: &PageProbe, expected_url: &str, task_id: &str) -> bool {
+/// Only an explicitly dedicated browser may adopt idle existing Gemini pages.
+pub(super) fn dedicated_browser_pool() -> bool {
+    std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v| v == "1")
+}
+
+fn pool_idle(probe: &PageProbe) -> bool {
+    probe.logged_in && probe.input_ready && probe.input_empty && !probe.send_enabled
+        && !probe.generating && !probe.approval_card_visible && !probe.login_redirect
+        && !probe.captcha_required && !probe.rate_limited
+        && probe.connecting_to_app.as_deref().is_none_or(str::is_empty)
+}
+
+fn pool_fresh(probe: &PageProbe) -> bool {
+    is_fresh_gemini_app_url(&probe.url) && pool_idle(probe)
+        && probe.user_message_count == 0 && probe.reply_count == 0
+        && probe.last_user_task_id.is_none()
+}
+
+/// Preserve the account-selector segment when clearing the conversation.
+fn pool_landing_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://gemini.google.com/")?;
+    let path = rest.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+    let parts: Vec<_> = path.split('/').collect();
+    match parts.as_slice() {
+        ["app"] | ["app", _] => Some(GEMINI_APP_URL.to_owned()),
+        ["u", n, "app"] | ["u", n, "app", _] if !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit()) =>
+            Some(format!("https://gemini.google.com/u/{n}/app")),
+        _ => None,
+    }
+}
+
+fn finished_tab_is_safe_to_recycle(
+    probe: &PageProbe, expected_url: &str, task_id: &str, allow_unmarked_success: bool,
+) -> bool {
     is_specific_gemini_chat_url(expected_url)
         && gemini_tab_urls_match(&probe.url, expected_url)
-        && probe.last_user_task_id.as_deref() == Some(task_id)
-        && probe.logged_in
-        && !probe.login_redirect
-        && !probe.captcha_required
-        && !probe.rate_limited
-        && !probe.approval_card_visible
-        && !probe.generating
-        && probe.connecting_to_app.as_deref().is_none_or(str::is_empty)
-        && probe.input_ready
-        && probe.input_empty
-        && !probe.send_enabled
+        && (probe.last_user_task_id.as_deref() == Some(task_id)
+            || (allow_unmarked_success && probe.last_user_task_id.is_none()))
+        && pool_idle(probe)
 }
+
+/// Validate existing managed conversation against the prior exact successful
+/// task and persisted report. An unowned conversation in a dedicated browser
+/// is eligible only if it has no task marker (or that marker is independently
+/// proven completed). Never reclaim a task with an unsettled/unknown state.
+fn prior_report_matches(v: &Value, task_id: &str, target_id: &str, url: &str) -> bool {
+    let r = &v["delegate_report"];
+    v["task"]["task_id"].as_str() == Some(task_id)
+        && v["task"]["status"].as_str() == Some("completed")
+        && r["task_id"].as_str() == Some(task_id)
+        && r["status"].as_str() == Some("completed")
+        && r["target_id"].as_str() == Some(target_id)
+        && r["exit_code"].as_i64() == Some(0)
+        && r["action_required"].is_null()
+        && r["chat_url"].as_str().is_some_and(|u| gemini_tab_urls_match(url, u))
+}
+
+async fn prior_conversation_is_reusable(
+    gateway_port: u16, origin: Option<&ManagedTabOrigin>, candidate: &CdpTarget, probe: &PageProbe,
+) -> bool {
+    if !pool_idle(probe) || !is_specific_gemini_chat_url(&candidate.url)
+        || !gemini_tab_urls_match(&probe.url, &candidate.url) {
+        return false;
+    }
+    let recorded = origin.and_then(|o| o.task_id.as_deref());
+    let marker = probe.last_user_task_id.as_deref();
+    if recorded.is_some() && marker.is_some() && recorded != marker {
+        return false;
+    }
+    // Unowned after an explicit dedicated-browser opt-in: no task marker means
+    // this is an idle existing chat, not an unfinished managed conversation.
+    let Some(id) = recorded.or(marker) else { return true; };
+    if validate_task_id(id).is_err() { return false; }
+    let Ok(v) = get_json::<Value>(gateway_port, &format!("/local/tasks/{id}"), Duration::from_secs(5)).await
+        else { return false; };
+    prior_report_matches(&v, id, &candidate.id, &candidate.url)
+}
+
+fn pool_human_pause(probe: &PageProbe) -> Option<&'static str> {
+    if probe.captcha_required { Some("CAPTCHA requires human verification") }
+    else if probe.login_redirect { Some("sign-in requires human action") }
+    else if probe.approval_card_visible { Some("approval requires human action") }
+    else { None }
+}
+
 
 fn cleanup_selectors(selectors: &DomSelectors) -> DomSelectors {
     let mut strict = selectors.clone();
@@ -425,6 +496,7 @@ pub(super) async fn recycle_finished_owned_tab(
     expected_url: &str,
     task_id: &str,
     selectors: &DomSelectors,
+    allow_unmarked_success: bool,
 ) -> bool {
     let cleanup = async {
         let strict = cleanup_selectors(selectors);
@@ -445,15 +517,16 @@ pub(super) async fn recycle_finished_owned_tab(
                 || probe.approval_card_visible || !probe.input_empty {
                 return false;
             }
-            if finished_tab_is_safe_to_recycle(&probe, expected_url, task_id) {
-                let Ok(navigation) = cdp.navigate(GEMINI_APP_URL).await else { return false; };
+            if finished_tab_is_safe_to_recycle(&probe, expected_url, task_id, allow_unmarked_success) {
+                let Some(landing) = pool_landing_url(expected_url) else { return false; };
+                let Ok(navigation) = cdp.navigate(&landing).await else { return false; };
                 if navigation.get("errorText").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
                     return false;
                 }
                 for _ in 0..5 {
                     let Ok(live) = list_targets(cdp_port, Duration::from_secs(5)).await else { return false; };
                     if live.iter().any(|t| t.id == target_id && t.target_type == "page"
-                        && is_fresh_gemini_app_url(&t.url)) {
+                        && gemini_tab_urls_match(&t.url, &landing)) {
                         return true;
                     }
                     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -493,6 +566,35 @@ mod tab_lifecycle_tests {
     }
 
     #[test]
+    fn dedicated_pool_preserves_account_and_human_blocks() {
+        let url = "https://gemini.google.com/u/2/app/abc123?hl=en";
+        assert_eq!(pool_landing_url(url).as_deref(), Some("https://gemini.google.com/u/2/app"));
+        assert_eq!(pool_landing_url("https://gemini.google.com/app/abc").as_deref(), Some(GEMINI_APP_URL));
+        assert!(pool_landing_url("https://example.com/app/abc").is_none());
+        let probe = PageProbe { url: url.into(), logged_in: true, input_ready: true,
+            input_empty: true, ..Default::default() };
+        assert!(!finished_tab_is_safe_to_recycle(&probe, url, "t_owner", false));
+        assert!(finished_tab_is_safe_to_recycle(&probe, url, "t_owner", true));
+        let changed = PageProbe { last_user_task_id: Some("t_other".into()), ..probe.clone() };
+        assert!(!finished_tab_is_safe_to_recycle(&changed, url, "t_owner", true));
+        for blocked in [
+            PageProbe { captcha_required: true, ..probe.clone() },
+            PageProbe { approval_card_visible: true, ..probe.clone() },
+            PageProbe { generating: true, ..probe.clone() },
+            PageProbe { input_empty: false, ..probe.clone() },
+        ] {
+            assert!(!finished_tab_is_safe_to_recycle(&blocked, url, "t_owner", true));
+            assert!(!pool_idle(&blocked));
+        }
+        let record = json!({"task":{"task_id":"t_owner","status":"completed"},
+            "delegate_report":{"task_id":"t_owner","status":"completed","target_id":"tab",
+            "exit_code":0,"chat_url":url,"action_required":null}});
+        assert!(prior_report_matches(&record, "t_owner", "tab", url));
+        assert!(!prior_report_matches(&record, "t_owner", "different", url));
+        assert!(!prior_report_matches(&record, "t_owner", "tab", "https://gemini.google.com/app/another"));
+    }
+
+    #[test]
     fn cleanup_checks_approval_cards_even_if_dispatch_ignores_them() {
         let mut selectors = DomSelectors::default();
         selectors.ignore_approval_cards = true;
@@ -509,9 +611,9 @@ mod tab_lifecycle_tests {
         let probe = PageProbe { url: url.to_owned(), logged_in: true,
             input_ready: true, input_empty: true, last_user_task_id: Some("task1".into()),
             ..Default::default() };
-        assert!(finished_tab_is_safe_to_recycle(&probe, url, "task1"));
-        assert!(!finished_tab_is_safe_to_recycle(&probe, url, "task2"));
-        assert!(!finished_tab_is_safe_to_recycle(&probe, "https://gemini.google.com/app/other", "task1"));
+        assert!(finished_tab_is_safe_to_recycle(&probe, url, "task1", false));
+        assert!(!finished_tab_is_safe_to_recycle(&probe, url, "task2", false));
+        assert!(!finished_tab_is_safe_to_recycle(&probe, "https://gemini.google.com/app/other", "task1", false));
         for changed in [
             PageProbe { generating: true, ..probe.clone() },
             PageProbe { approval_card_visible: true, ..probe.clone() },
@@ -521,13 +623,14 @@ mod tab_lifecycle_tests {
             PageProbe { captcha_required: true, ..probe.clone() },
             PageProbe { rate_limited: true, ..probe.clone() },
         ] {
-            assert!(!finished_tab_is_safe_to_recycle(&changed, url, "task1"));
+            assert!(!finished_tab_is_safe_to_recycle(&changed, url, "task1", false));
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn select_or_open_leased_tab(
+    gateway_port: u16,
     cdp_port: u16,
     targets: &[CdpTarget],
     session: Option<&DelegateSession>,
@@ -619,27 +722,35 @@ pub(super) async fn select_or_open_leased_tab(
                 Ok(Some(lease)) => return Ok((tab, true, true, lease)),
                 Ok(None) => return Err("reopened conversation is leased by another worker".into()),
                 Err(err) => {
-                    let _ = close_tab(cdp_port, &tab.id, Duration::from_secs(8)).await;
+                    if !dedicated_browser_pool() {
+                        let _ = close_tab(cdp_port, &tab.id, Duration::from_secs(8)).await;
+                    }
                     return Err(format!("failed to lease reopened Gemini tab: {err}"));
                 }
             }
         }
         return Err("no saved Gemini session conversation found for --continue; start a fresh chat with --new-chat".into());
     }
-    // Reuse only managed landing pages. Re-read under the dispatch guard, and
-    // release it while waiting; a concurrent task can finish/recycle its page.
+    // Dedicated mode allows explicit adoption of verified idle existing
+    // Gemini chats. Always prefer a landing page, then a safe old conversation.
+    let dedicated = dedicated_browser_pool();
     let deadline = tokio::time::Instant::now() + slot_wait_timeout;
+    let hydration_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let guard = CdpUiDispatchGuard::acquire(cdp_port, ui_lock_timeout).await
             .map_err(|e| format!("failed to acquire CDP UI dispatch lock: {e}"))?;
         let live = list_targets(cdp_port, Duration::from_secs(5)).await
             .map_err(|e| format!("cannot refresh Gemini tabs: {e}"))?;
         let strict = cleanup_selectors(selectors);
-        for candidate in live.iter().filter(|t| t.target_type == "page"
-            && is_fresh_gemini_app_url(&t.url)) {
-            if super::cdp_lease::managed_tab_origin(cdp_port, &candidate.id).ok().flatten().is_none() {
-                continue;
-            }
+        let mut candidates: Vec<_> = live.iter().filter(|t| t.target_type == "page"
+            && (is_fresh_gemini_app_url(&t.url) || (dedicated && is_specific_gemini_chat_url(&t.url)))
+            && pool_landing_url(&t.url).is_some()).collect();
+        candidates.sort_by_key(|t| !is_fresh_gemini_app_url(&t.url));
+        let mut human_block = None;
+        let mut hydrating_landing = false;
+        for candidate in candidates {
+            let Ok(origin) = managed_tab_origin(cdp_port, &candidate.id) else { continue; };
+            if origin.is_none() && !dedicated { continue; }
             let Some(ws_url) = candidate.web_socket_debugger_url.as_deref() else { continue; };
             let lease = match CdpTargetLease::try_acquire(cdp_port, &candidate.id, task_id, batch_id, ttl_sec) {
                 Ok(Some(lease)) => lease,
@@ -649,16 +760,76 @@ pub(super) async fn select_or_open_leased_tab(
             let Ok(cdp) = CdpClient::connect(ws_url, Duration::from_secs(5)).await else { continue; };
             let Ok(Ok(probe)) = tokio::time::timeout(Duration::from_secs(5), probe_page(&cdp, &strict)).await
                 else { continue; };
-            if is_fresh_gemini_app_url(&probe.url) && probe.logged_in
-                && probe.input_ready && probe.input_empty && !probe.send_enabled
-                && probe.user_message_count == 0 && probe.reply_count == 0
-                && !probe.generating && !probe.approval_card_visible && !probe.login_redirect
-                && !probe.captcha_required && !probe.rate_limited
+            if let Some(block) = pool_human_pause(&probe) {
+                if dedicated { human_block = Some(block); }
+                continue;
+            }
+            if pool_fresh(&probe) && gemini_tab_urls_match(&probe.url, &candidate.url)
                 && idle_tab_input_is_empty(&cdp, &strict).await {
+                // Explicit dedicated opt-in is the only way to adopt a preexisting
+                // unowned page. The lease and strict live proof are held.
+                if origin.is_none() {
+                    remember_managed_tab(cdp_port, &candidate.id, Some(task_id), batch_id, true)
+                        .map_err(|e| format!("could not record dedicated pool adoption: {e}"))?;
+                }
                 return Ok((candidate.clone(), false, false, lease));
             }
+            if dedicated && is_fresh_gemini_app_url(&candidate.url) && !probe.input_ready {
+                hydrating_landing = true;
+            }
+            if !dedicated || !prior_conversation_is_reusable(gateway_port, origin.as_ref(), candidate, &probe).await {
+                continue;
+            }
+            let Some(landing) = pool_landing_url(&candidate.url) else { continue; };
+            let Ok(nav) = cdp.navigate(&landing).await else { continue; };
+            if nav.get("errorText").and_then(Value::as_str).is_some_and(|v| !v.is_empty()) { continue; }
+            // Do not send into a stale/old conversation. Wait for the same target
+            // to return to the correct account's landing and an empty composer.
+            for _ in 0..10 {
+                let Ok(refreshed) = list_targets(cdp_port, Duration::from_secs(5)).await else { break; };
+                let Some(tab) = refreshed.into_iter().find(|t| t.id == candidate.id
+                    && t.target_type == "page" && gemini_tab_urls_match(&t.url, &landing)) else {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                };
+                let Ok(Ok(live_probe)) = tokio::time::timeout(Duration::from_secs(5), probe_page(&cdp, &strict)).await
+                    else { break; };
+                if let Some(block) = pool_human_pause(&live_probe) { human_block=Some(block); break; }
+                if pool_fresh(&live_probe) && gemini_tab_urls_match(&live_probe.url, &landing)
+                    && idle_tab_input_is_empty(&cdp, &strict).await {
+                    remember_managed_tab(cdp_port, &tab.id, Some(task_id), batch_id, true)
+                        .map_err(|e| format!("could not record dedicated pool adoption: {e}"))?;
+                    return Ok((tab, false, false, lease));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
         }
-        match check_gemini_tab_budget(&live) {
+        // Never use a new window to get around a managed page's security challenge.
+        if dedicated && (human_block.is_some() || live.iter().any(|t| t.target_type=="page"
+            && managed_tab_origin(cdp_port, &t.id).ok().flatten().is_some()
+            && (t.url.contains("accounts.google.com/") || t.url.contains("/sorry/")))) {
+            return Err(format!("Gemini pool human action required: {}", human_block.unwrap_or("managed slot requires sign-in or verification")));
+        }
+
+        if hydrating_landing && tokio::time::Instant::now() < hydration_deadline {
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
+        let budget = if dedicated {
+            let mut counted = live.clone();
+            for t in &mut counted {
+                if t.target_type=="page" && !is_fresh_gemini_app_url(&t.url)
+                    && !is_specific_gemini_chat_url(&t.url)
+                    && managed_tab_origin(cdp_port, &t.id).ok().flatten().is_some() {
+                    // Budget only: count redirected managed slots, never treat
+                    // their real URL as a Gemini page for navigation or dispatch.
+                    t.url = GEMINI_APP_URL.to_owned();
+                }
+            }
+            check_gemini_tab_budget(&counted)
+        } else { check_gemini_tab_budget(&live) };
+        match budget {
             Ok(()) => {
                 let tab = open_tab(cdp_port, GEMINI_APP_URL, Duration::from_secs(5)).await
                     .map_err(|e| format!("failed to open Gemini tab via CDP: {e}"))?;
@@ -673,7 +844,7 @@ pub(super) async fn select_or_open_leased_tab(
                 // An existing managed landing may still be hydrating or another
                 // worker may be recycling its leased page. Do not open another.
                 let may_become_available = live.iter().any(|t| t.target_type == "page"
-                    && super::cdp_lease::managed_tab_origin(cdp_port, &t.id).ok().flatten().is_some()
+                    && (dedicated || super::cdp_lease::managed_tab_origin(cdp_port, &t.id).ok().flatten().is_some())
                     && (is_fresh_gemini_app_url(&t.url)
                         || super::cdp_lease::tab_lease_record_present(cdp_port, &t.id)));
                 if !may_become_available || tokio::time::Instant::now() >= deadline {

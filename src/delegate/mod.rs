@@ -72,6 +72,7 @@ pub enum DelegateErrorKind {
     WorkspaceConflict,
     CdpUnavailable,
     TabCapacity,
+    HumanRequired,
     GateMismatch,
 }
 
@@ -84,6 +85,7 @@ impl DelegateErrorKind {
             Self::WorkspaceConflict => EXIT_WORKSPACE_CONFLICT,
             Self::CdpUnavailable => EXIT_CDP_UNAVAILABLE,
             Self::TabCapacity => EXIT_TAB_CAPACITY,
+            Self::HumanRequired => EXIT_NEEDS_HUMAN,
             Self::GateMismatch => EXIT_GATE_MISMATCH,
         }
     }
@@ -96,6 +98,7 @@ impl DelegateErrorKind {
             Self::WorkspaceConflict => "workspace_conflict",
             Self::CdpUnavailable => "cdp_unavailable",
             Self::TabCapacity => "tab_capacity",
+            Self::HumanRequired => "needs_human",
             Self::GateMismatch => "gate_mismatch",
         }
     }

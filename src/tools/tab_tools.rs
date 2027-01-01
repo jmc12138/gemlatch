@@ -189,7 +189,7 @@ async fn list(port: u16, inspect_pages: bool, cancel: &CancellationToken) -> Res
         }));
     }
     Ok(json!({"tabs": items, "gemini_tab_count": items.len(), "max_tabs": max_tabs(),
-        "other_tabs_hidden": true, "note": "Only GemLatch-created pages may be closed; tab_close rechecks live state."}))
+        "other_tabs_hidden": true, "dedicated_browser_pool": std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v| v=="1"), "note": "Only GemLatch-created pages may be closed; tab_close rechecks live state."}))
 }
 
 async fn idle_gateway(port: u16) -> Result<(), String> {

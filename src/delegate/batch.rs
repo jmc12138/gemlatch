@@ -2261,7 +2261,7 @@ async fn reconcile_resume_checkpoint(
 
         let safe_to_requeue = matches!(
             cp_item.status.as_str(),
-            "queued" | "skipped" | "paused" | "preparing"
+            "queued" | "skipped" | "paused" | "preparing" | "needs_human"
         ) && cp_item.send_phase == "not_sent"
             && cp_item.task_id.is_none();
         if safe_to_requeue {

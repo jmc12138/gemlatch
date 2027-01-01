@@ -157,6 +157,7 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
 
     let (found, skip_mention, opened_new_tab, lease) = select_or_open_leased_tab(
         port,
+        port,
         &targets,
         None,
         true,
@@ -176,6 +177,7 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
     drop(lease);
 
     let Err(err) = select_or_open_leased_tab(
+        port,
         port,
         &targets,
         None,

@@ -25,7 +25,7 @@ fn candidate(item: &BatchCheckpointItem) -> bool {
         return false;
     }
     match item.task_id {
-        None => matches!(item.status.as_str(), "queued" | "skipped" | "paused" | "preparing"),
+        None => matches!(item.status.as_str(), "queued" | "skipped" | "paused" | "preparing" | "needs_human"),
         Some(_) => matches!(item.status.as_str(), "preparing" | "needs_human" | "rate_limited"),
     }
 }
@@ -175,6 +175,11 @@ mod tests {
         assert!(!candidate(&item));
         item.status = "needs_human".into();
         assert!(candidate(&item));
+        item.task_id = None;
+        assert!(candidate(&item));
+        item.send_phase = "sent".into();
+        assert!(!candidate(&item));
+        item.send_phase = "not_sent".into();
         item.status = "running".into();
         assert!(!candidate(&item));
     }

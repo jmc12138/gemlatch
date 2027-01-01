@@ -30,7 +30,7 @@ use super::report::{
 use super::review::run_cross_review;
 use super::session::{
     DelegateSession, FinalizeRemoteInput, HealthResponse, SubmitResponse, TaskEnvelope,
-    WebSessionMeta, cancel_remote, classify_dom_error, classify_http_error, recycle_finished_owned_tab, finalize_remote,
+    WebSessionMeta, cancel_remote, classify_dom_error, classify_http_error, dedicated_browser_pool, recycle_finished_owned_tab, finalize_remote,
     gemini_tab_urls_match, is_fresh_gemini_app_url, is_gemini_host_url,
     is_specific_gemini_chat_url, load_session, load_session_for_task,
     maybe_update_session_chat_url, save_session, save_session_for_task, select_or_open_leased_tab,
@@ -1029,6 +1029,7 @@ pub(super) async fn execute_prepared(
     };
     let dispatch_wait_started = Instant::now();
     let selection = select_or_open_leased_tab(
+        opts.port,
         opts.cdp_port,
         &targets,
         session.as_ref(),
@@ -1061,6 +1062,8 @@ pub(super) async fn execute_prepared(
             handle_dispatch_error(&opts, &task_id, true).await;
             let kind = if err.starts_with("Gemini chat tab limit reached") {
                 DelegateErrorKind::TabCapacity
+            } else if err.starts_with("Gemini pool human action required") {
+                DelegateErrorKind::HumanRequired
             } else { DelegateErrorKind::CdpUnavailable };
             return Err(DelegateError::new(kind, err).with_send_phase("not_sent"));
         }
@@ -1071,7 +1074,7 @@ pub(super) async fn execute_prepared(
         opts.cdp_port, &target.id, Some(&task_id), opts.batch_id.as_deref(), opened_new_tab,
     );
     let Some(ws_url) = target.web_socket_debugger_url.as_deref() else {
-        if opened_new_tab {
+        if opened_new_tab && !dedicated_browser_pool() {
             let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
         }
         handle_dispatch_error(&opts, &task_id, true).await;
@@ -1090,7 +1093,7 @@ pub(super) async fn execute_prepared(
                 biased;
                 _ = ct.cancelled() => None,
                 _ = pause.cancelled() => {
-                    if opened_new_tab {
+                    if opened_new_tab && !dedicated_browser_pool() {
                         let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
                     }
                     handle_dispatch_error(&opts, &task_id, false).await;
@@ -1105,7 +1108,7 @@ pub(super) async fn execute_prepared(
     let ui_lock_wait_ms = ui_lock_started.elapsed().as_millis() as u64;
     let ui_guard = match ui_guard_res {
         None => {
-            if opened_new_tab {
+            if opened_new_tab && !dedicated_browser_pool() {
                 let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
             }
             let _ = cancel_remote(opts.port, &task_id, true).await;
@@ -1140,7 +1143,7 @@ pub(super) async fn execute_prepared(
         }
         Some(Ok(guard)) => guard,
         Some(Err(err)) => {
-            if opened_new_tab {
+            if opened_new_tab && !dedicated_browser_pool() {
                 let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
             }
             handle_dispatch_error(&opts, &task_id, true).await;
@@ -1158,7 +1161,7 @@ pub(super) async fn execute_prepared(
         Ok(c) => c,
         Err(err) => {
             drop(ui_guard);
-            if opened_new_tab {
+            if opened_new_tab && !dedicated_browser_pool() {
                 let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
             }
             handle_dispatch_error(&opts, &task_id, true).await;
@@ -1207,7 +1210,7 @@ pub(super) async fn execute_prepared(
             let before_send = page.web_meta.send_phase.is_none();
             if before_send {
                 page.web_meta.send_phase = Some("not_sent".into());
-                if opened_new_tab {
+                if opened_new_tab && !dedicated_browser_pool() {
                     let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
                 }
             } else if page.web_meta.send_phase.as_deref() == Some("sending") {
@@ -1287,7 +1290,7 @@ pub(super) async fn execute_prepared(
                 pause.cancel();
             }
             drop(ui_guard);
-            if opened_new_tab
+            if opened_new_tab && !dedicated_browser_pool()
                 && !matches!(
                     err.send_phase.as_deref(),
                     Some("send_state_unknown" | "not_sent")
@@ -1373,6 +1376,8 @@ pub(super) async fn execute_prepared(
     {
         if !recycle_finished_owned_tab(
             opts.cdp_port, &session_state.target_id, chat_url, &task_id, &selectors,
+            std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v| v == "1")
+                && report.status == TaskStatus::Completed && report.exit_code == 0,
         ).await {
             eprintln!("gemlatch: retained task-owned tab {task_id}: cleanup could not verify safe recycling");
         }

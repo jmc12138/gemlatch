@@ -61,7 +61,67 @@ pub(super) fn parse_json<T:serde::de::DeserializeOwned>(text:&str)->Res<T>{
     let inner=if let Some(s)=trimmed.strip_prefix("\x60\x60\x60json").or_else(||trimmed.strip_prefix("\x60\x60\x60")){
         s.strip_suffix("\x60\x60\x60").ok_or("unterminated JSON fence")?.trim()
     }else{trimmed};
-    serde_json::from_str(inner).map_err(|e|format!("invalid structured Gemini response: {e}"))
+    match serde_json::from_str(inner) {
+        Ok(v) => Ok(v),
+        Err(original) => {
+            // Some rendered Gemini replies include literal LF/CR/tab inside
+            // otherwise intact JSON strings. Escape only these exact characters;
+            // do not infer missing content, alter verdicts or repair structure.
+            let (normalized, changed) = escape_literal_json_string_whitespace(inner);
+            if changed {
+                if let Ok(v) = serde_json::from_str(&normalized) { return Ok(v); }
+            }
+            Err(format!("invalid structured Gemini response: {original}"))
+        }
+    }
+}
+
+fn escape_literal_json_string_whitespace(input: &str) -> (String, bool) {
+    let mut out = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut changed = false;
+    for ch in input.chars() {
+        if !in_string {
+            if ch == '"' { in_string = true; }
+            out.push(ch);
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            out.push(ch);
+            continue;
+        }
+        match ch {
+            '\\' => { escaped = true; out.push(ch); }
+            '"' => { in_string = false; out.push(ch); }
+            '\n' => { out.push_str("\\n"); changed = true; }
+            '\r' => { out.push_str("\\r"); changed = true; }
+            '\t' => { out.push_str("\\t"); changed = true; }
+            _ => out.push(ch),
+        }
+    }
+    (out, changed)
+}
+
+#[cfg(test)]
+mod literal_json_whitespace_tests {
+    use super::*;
+    #[test]
+    fn preserves_review_text_and_verdict_without_repairing_structure() {
+        let raw = "{\"verdict\":\"pass\",\"summary\":\"line1\nline2\tcell\",\"write_paths\":[]}";
+        let original = parse_json::<Review>(raw).unwrap();
+        assert_eq!(original.verdict, "pass");
+        assert_eq!(original.summary, "line1\nline2\tcell");
+        assert!(validate_review(original, &[]).is_ok());
+        let bad = "{\"verdict\":\"pass\",\"summary\":\"line1\nline2\"";
+        assert!(parse_json::<Review>(bad).is_err());
+        let nul = "{\"verdict\":\"pass\",\"summary\":\"x\u{0}y\"}";
+        assert!(parse_json::<Review>(nul).is_err());
+        let revise = "{\"verdict\":\"revise\",\"summary\":\"x\ny\",\"repair_prompt\":\"fix\",\"write_paths\":[\"bad\npath\"]}";
+        let verdict = parse_json::<Review>(revise).unwrap();
+        assert!(validate_review(verdict, &["allowed".into()]).is_err());
+    }
 }
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
