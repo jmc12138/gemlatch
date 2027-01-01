@@ -783,8 +783,11 @@ pub(super) async fn persist_fixed_lane_chat(cdp_port:u16,target_id:&str,task_id:
     settle_lane_receipt(lane,task_id,&chat,report_path)?;
     save_fixed_lanes(&path,&p)
 }
-fn fixed_pool_block(p:&PageProbe)->Option<&'static str>{
-    pool_human_pause(p).or(if p.rate_limited{Some("rate limited; wait normally")}else if !p.logged_in{Some("sign-in requires human action")}else{None})
+fn pool_rate_limit(p: &PageProbe) -> String {
+    format!("rate limited; wait normally; retry_after_sec={}", p.retry_after_sec.unwrap_or(crate::runtime_state::DEFAULT_RETRY_AFTER_SEC))
+}
+fn fixed_pool_block(p: &PageProbe) -> Option<String> {
+    pool_human_pause(p).map(str::to_owned).or_else(|| if p.rate_limited { Some(pool_rate_limit(p)) } else if !p.logged_in { Some("sign-in requires human action".into()) } else { None })
 }
 fn fixed_app_target(t:&CdpTarget)->bool{t.target_type=="page"&&pool_landing_url(&t.url).is_some()}
 fn fixed_gate_url(url:&str)->bool{url.contains("accounts.google.com/")||url.contains("/sorry/")}
@@ -858,7 +861,7 @@ async fn ensure_fixed_pool_step(gateway_port:u16,cdp_port:u16,selectors:&DomSele
                 let route_ready=fixed_app_target(t)&&lane.chat.as_ref().is_none_or(|chat|fixed_chat_identity(&t.url).as_ref()==Some(chat));
                 if !route_ready{return Ok(None);}
                 let p=fixed_probe(t,selectors).await?;
-                if let Some(block)=pool_human_pause(&p).or(if p.rate_limited{Some("rate limited; wait normally")}else{None}){return Err(format!("Gemini pool human action required: {block}"));}
+                if let Some(block)=pool_human_pause(&p).map(str::to_owned).or_else(|| p.rate_limited.then(|| pool_rate_limit(&p))){return Err(format!("Gemini pool human action required: {block}"));}
                 if !pool_idle(&p){return Ok(None);}
                 lane.opening=false;changed=true;
             }
@@ -1033,6 +1036,15 @@ async fn select_fixed_lane(gateway_port:u16,cdp_port:u16,batch_id:Option<&str>,p
 }
 #[cfg(test)]
 mod fixed_lane_tests{
+    #[test]
+    fn pool_gate_retains_provider_retry_hint() {
+        let probe = super::PageProbe { rate_limited: true, retry_after_sec: Some(37), ..Default::default() };
+        assert_eq!(super::fixed_pool_block(&probe).as_deref(), Some("rate limited; wait normally; retry_after_sec=37"));
+        let unknown = super::PageProbe { retry_after_sec: None, ..probe };
+        let expected = format!("rate limited; wait normally; retry_after_sec={}", crate::runtime_state::DEFAULT_RETRY_AFTER_SEC);
+        assert_eq!(super::fixed_pool_block(&unknown).as_deref(), Some(expected.as_str()));
+    }
+
     use super::*;
     #[test]fn exact_managed_roles(){
         let j="j_0123456789abcdef0123";
@@ -1247,7 +1259,7 @@ pub(super) async fn select_or_open_leased_tab(
                 let page=tokio::time::timeout(Duration::from_secs(5),probe_page(&cdp,&strict)).await
                     .map_err(|_|"existing Gemini page inspection timed out")?.map_err(|_|"cannot verify existing Gemini page before continuation fallback")?;
                 if let Some(block)=pool_human_pause(&page){return Err(format!("Gemini pool human action required: {block}"));}
-                if page.rate_limited{return Err("Gemini pool human action required: existing page rate limited; wait normally".into());}
+                if page.rate_limited{return Err(format!("Gemini pool human action required: {}", pool_rate_limit(&page)));}
             }
         }
         let mut candidates: Vec<_> = live.iter().filter(|t| t.target_type == "page"

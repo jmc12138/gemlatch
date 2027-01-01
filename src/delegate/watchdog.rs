@@ -413,6 +413,20 @@ impl PreparedDelegate {
     }
 }
 
+fn pool_retry_after(message: &str) -> u64 {
+    message.rsplit_once("retry_after_sec=").and_then(|(_, retry)| retry.parse().ok()).unwrap_or(crate::runtime_state::DEFAULT_RETRY_AFTER_SEC)
+}
+fn preserve_prepare_send_phase(mut error: DelegateError, page_phase: Option<&str>) -> DelegateError {
+    if error.send_phase.is_none() {
+        error.send_phase = Some(match page_phase {
+            None | Some("not_sent") => "not_sent",
+            Some("sent") => "sent",
+            _ => "send_state_unknown",
+        }.into());
+    }
+    error
+}
+
 async fn handle_dispatch_error(opts: &DelegateOptions, task_id: &str, blocking: bool) {
     if blocking && let Some(pause) = &opts.dispatch_paused {
         pause.cancel();
@@ -1070,7 +1084,13 @@ pub(super) async fn execute_prepared(
             } else if err.starts_with("Gemini pool human action required") {
                 DelegateErrorKind::HumanRequired
             } else { DelegateErrorKind::CdpUnavailable };
-            return Err(DelegateError::new(kind, err).with_send_phase("not_sent"));
+            let mut error = DelegateError::new(kind, err).with_send_phase("not_sent");
+            if kind == DelegateErrorKind::RateLimited {
+                let retry = pool_retry_after(&error.message);
+                let _ = post_json::<Value>(opts.port, "/local/models/cooldowns", &json!({"model":"*", "retry_after_sec":retry}), Duration::from_secs(4)).await;
+                error.retry_after_sec = Some(retry);
+            }
+            return Err(error);
         }
     };
     if super::session::fixed_chat_lanes_enabled() {
@@ -1106,7 +1126,7 @@ pub(super) async fn execute_prepared(
         return Err(DelegateError::new(
             DelegateErrorKind::CdpUnavailable,
             "selected Chrome tab has no webSocketDebuggerUrl",
-        ));
+        ).with_send_phase("not_sent"));
     };
     let pause = opts.dispatch_paused.clone().unwrap_or_default();
     let ui_lock_started = Instant::now();
@@ -1175,7 +1195,7 @@ pub(super) async fn execute_prepared(
             return Err(DelegateError::new(
                 DelegateErrorKind::CdpUnavailable,
                 format!("failed to acquire CDP UI dispatch lock: {err}"),
-            ));
+            ).with_send_phase("not_sent"));
         }
     };
     let ui_hold_started = Instant::now();
@@ -1192,7 +1212,7 @@ pub(super) async fn execute_prepared(
             return Err(DelegateError::new(
                 DelegateErrorKind::CdpUnavailable,
                 format!("CDP connect failed: {err}"),
-            ));
+            ).with_send_phase("not_sent"));
         }
     };
     let connect_ms = connect_started.elapsed().as_millis() as u64;
@@ -1323,7 +1343,7 @@ pub(super) async fn execute_prepared(
                 let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
             }
             handle_dispatch_error(&opts, &task_id, false).await;
-            return Err(err);
+            return Err(preserve_prepare_send_phase(err, page.web_meta.send_phase.as_deref()));
         }
     };
     let ui_lock_held_ms = ui_hold_started.elapsed().as_millis() as u64;
@@ -3014,6 +3034,30 @@ async fn finish_with_fallback(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prepare_failure_seals_only_proven_send_phase() {
+        use super::{DelegateError, DelegateErrorKind, preserve_prepare_send_phase};
+        for (page, expected) in [
+            (None, "not_sent"), (Some("not_sent"), "not_sent"),
+            (Some("sent"), "sent"), (Some("sending"), "send_state_unknown"),
+            (Some("send_state_unknown"), "send_state_unknown"),
+        ] {
+            let error = DelegateError::new(DelegateErrorKind::CdpUnavailable, "fixture");
+            let error = preserve_prepare_send_phase(error, page);
+            assert_eq!(error.send_phase.as_deref(), Some(expected));
+            assert_eq!(error.kind, DelegateErrorKind::CdpUnavailable);
+        }
+        let error = DelegateError::new(DelegateErrorKind::CdpUnavailable, "fixture").with_send_phase("send_state_unknown");
+        assert_eq!(preserve_prepare_send_phase(error, None).send_phase.as_deref(), Some("send_state_unknown"));
+    }
+
+    #[test]
+    fn pool_retry_seconds_preserved_or_conservatively_defaulted() {
+        assert_eq!(super::pool_retry_after("Gemini pool human action required: rate limited; wait normally; retry_after_sec=37"), 37);
+        assert_eq!(super::pool_retry_after("rate limited; wait normally"), crate::runtime_state::DEFAULT_RETRY_AFTER_SEC);
+        assert_eq!(super::pool_retry_after("rate limited; wait normally; retry_after_sec=invalid"), crate::runtime_state::DEFAULT_RETRY_AFTER_SEC);
+    }
+
     use super::{
         AcceptanceDeadline, Duration, HumanBlock, Instant, McpHeartbeat, PageProbe, ReplyStability,
         desktop_notify_disabled,
