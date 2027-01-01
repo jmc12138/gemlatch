@@ -1135,6 +1135,12 @@ impl McpServer {
         let registered_count = self.task_tools.read().expect("task_tools lock").len();
         let explicit_required =
             bus.as_ref().is_some_and(|b| b.requires_explicit_task_id()) || registered_count > 1;
+        // Pin even the absence of a task. Revalidate after waiting for the mutation lock.
+        let implicit_id = if requested_task_id.is_none() {
+            bus.as_ref().and_then(|b| b.active_task_id())
+        } else {
+            None
+        };
         let (core, skip_heartbeat, lead_main_repo) = match role {
             RequestRole::Worker => {
                 let core = match requested_task_id.as_deref() {
@@ -1170,7 +1176,9 @@ impl McpServer {
                                             uses_json,
                                         );
                                         return Ok(out.into_result().into());
-                                    } else if snap.task.isolation_branch.is_some() {
+                                    } else if snap.task.isolation_branch
+                                        != default_core.isolation_branch
+                                    {
                                         let out = ToolOutput::failure(
                                             &format!(
                                                 "isolated workspace for task '{tid}' is not registered or no longer active"
@@ -1195,12 +1203,12 @@ impl McpServer {
                             );
                             return Ok(out.into_result().into());
                         } else if registered_count == 1
-                            && let Some(active_id) = bus.as_ref().and_then(|b| b.active_task_id())
+                            && let Some(active_id) = implicit_id.as_ref()
                             && let Some(bound) = self
                                 .task_tools
                                 .read()
                                 .expect("task_tools lock")
-                                .get(&active_id)
+                                .get(active_id)
                                 .cloned()
                         {
                             bound
@@ -1317,7 +1325,14 @@ impl McpServer {
                         }
                     }
                 } else if is_mutation && requested_task_id.is_none() {
-                    if default_core.isolation_branch().is_some() {
+                    if default_core.isolation_branch().is_some() && explicit_required {
+                        return Ok(ToolOutput::failure(
+                            "task_id is required while concurrent tasks are active",
+                            uses_json,
+                        )
+                        .into_result()
+                        .into());
+                    } else if default_core.isolation_branch().is_some() {
                         // Loopback callers (including legacy single-task tests) operating while
                         // default_core is swapped to a legacy isolated worktree follow the normal
                         // worker path so heartbeats and WriteFence remain enforced.
@@ -1373,7 +1388,9 @@ impl McpServer {
                                                 uses_json,
                                             );
                                             return Ok(out.into_result().into());
-                                        } else if snap.task.isolation_branch.is_some() {
+                                        } else if snap.task.isolation_branch
+                                            != default_core.isolation_branch
+                                        {
                                             let out = ToolOutput::failure(
                                                 &format!(
                                                     "isolated workspace for task '{tid}' is not registered or no longer active"
@@ -1406,13 +1423,35 @@ impl McpServer {
                 }
             }
         };
+        if is_mutation
+            && !lead_main_repo
+            && (requested_task_id.is_some() || implicit_id.is_some())
+            && core.task_bus().is_none()
+        {
+            return Ok(
+                ToolOutput::failure("task_id requires a delegated task bus", uses_json)
+                    .into_result()
+                    .into(),
+            );
+        }
+        let scope = if lead_main_repo {
+            MutationScope::Lead
+        } else if let Some(id) = requested_task_id.clone() {
+            MutationScope::Task(id)
+        } else {
+            MutationScope::Implicit(implicit_id.clone())
+        };
         let tool_bus = core.task_bus();
         let request_bytes = serde_json::to_vec(&request)
             .map(|encoded| encoded.len() as u64)
             .unwrap_or(0);
         let heartbeat = if !skip_heartbeat && let Some(bus) = tool_bus.clone() {
             let name = request.name.to_string();
-            let requested = requested_task_id.clone();
+            let requested = if is_mutation {
+                requested_task_id.clone().or(implicit_id)
+            } else {
+                requested_task_id.clone()
+            };
             Some(
                 tokio::task::spawn_blocking(move || HeartbeatGuard::start(bus, name, requested))
                     .await
@@ -1472,7 +1511,7 @@ impl McpServer {
                 output = async move {
                     if matches!(request.name.as_ref(),"shell_exec"|"scoped_exec") {
                         // Supervise async commands independently of the blocking filesystem pool.
-                        return tokio::spawn(dispatch_tool(core,request,worker_cancel,lead_main_repo)).await.map_err(|_|McpError::internal_error("command worker failed",None))?;
+                        return tokio::spawn(dispatch_tool(core,request,worker_cancel,scope)).await.map_err(|_|McpError::internal_error("command worker failed",None))?;
                     }
                     // Filesystem/AST work must not block the timer or /abort on
                     // a Tokio runtime thread. Blocking I/O cancellation remains
@@ -1482,7 +1521,7 @@ impl McpServer {
                         tokio::select! {
                             biased;
                             _ = worker_cancel.cancelled() => Ok(ToolOutput::failure("execution was cancelled", uses_json)),
-                            output = dispatch_tool(core, request, worker_cancel.clone(), lead_main_repo) => output,
+                            output = dispatch_tool(core, request, worker_cancel.clone(), scope) => output,
                         }
                     })).await.map_err(|_| McpError::internal_error("tool worker failed", None))?
                 } => output,
@@ -1643,11 +1682,29 @@ fn arguments<A: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<A, Mc
         .map_err(|error| McpError::invalid_params(error.to_string(), None))
 }
 
+// Per-call identity keeps same-root workers on the shared mutation lock,
+// snapshot manager, ledger and retirement flag.
+enum MutationScope {
+    Implicit(Option<String>),
+    Lead,
+    Task(String),
+}
+
+impl MutationScope {
+    fn task_id<'a>(&'a self, bound: Option<&'a str>) -> Option<&'a str> {
+        match self {
+            Self::Task(id) => Some(id),
+            Self::Implicit(id) => id.as_deref(),
+            _ => bound,
+        }
+    }
+}
+
 async fn dispatch_tool(
     core: Arc<AgentTools>,
     request: CallToolRequestParams,
     cancel: CancellationToken,
-    lead_main_repo: bool,
+    scope: MutationScope,
 ) -> Result<ToolOutput, McpError> {
     if request.name == "context_delta" {
         return Ok(context_delta::call(&core, request, cancel).await);
@@ -1676,25 +1733,23 @@ async fn dispatch_tool(
         "read_image" => ToolOutput::blocks(core.read_image_inner(arguments(args)?, &cancel)),
         "git_diff" => text_output(core.git_diff_inner(arguments(args)?, cancel).await),
         "shell_exec" => ToolOutput::json(
-            core.shell_exec_with_lead(arguments(args)?, cancel, lead_main_repo)
+            core.shell_exec_with_lead(arguments(args)?, cancel, scope)
                 .await,
         ),
-        "safe_patch" => text_output(
-            core.bounded_mutation_text(
-                core.safe_patch_inner(arguments(args)?, cancel, lead_main_repo)
-                    .await,
-            ),
-        ),
+        "safe_patch" => {
+            text_output(core.bounded_mutation_text(
+                core.safe_patch_inner(arguments(args)?, cancel, scope).await,
+            ))
+        }
         "scoped_exec" => text_output(
             core.bounded_mutation_text(
-                core.scoped_exec_inner(arguments(args)?, cancel, lead_main_repo)
+                core.scoped_exec_inner(arguments(args)?, cancel, scope)
                     .await,
             ),
         ),
-        "rollback_last" => ToolOutput::text(
-            core.rollback_last_with_lead(arguments(args)?, lead_main_repo)
-                .await,
-        ),
+        "rollback_last" => {
+            ToolOutput::text(core.rollback_last_with_lead(arguments(args)?, scope).await)
+        }
         "get_pending_task" => ToolOutput::json(core.get_pending_task(arguments(args)?)),
         "report_task_done" => {
             ToolOutput::json(core.report_task_done(arguments(args)?, cancel).await)
@@ -1932,29 +1987,39 @@ impl AgentTools {
         }
     }
 
-    fn check_mutation(&self) -> ToolResult<()> {
-        self.check_mutation_with_lead(false)
+    fn implicit_scope(&self) -> MutationScope {
+        MutationScope::Implicit(self.task_bus.as_ref().and_then(|bus| bus.active_task_id()))
     }
 
-    fn check_mutation_with_lead(&self, lead_main_repo: bool) -> ToolResult<()> {
-        self.check_mutation_for_restore_with_lead(lead_main_repo)?;
+    #[cfg(test)]
+    fn check_mutation(&self) -> ToolResult<()> {
+        self.check_mutation_with_lead(&self.implicit_scope())
+    }
+
+    fn check_mutation_with_lead(&self, scope: &MutationScope) -> ToolResult<()> {
+        self.check_mutation_for_restore_with_lead(scope)?;
         self.snapshots.ensure_no_pending_restore()?;
         Ok(())
     }
 
-    fn check_mutation_for_restore_with_lead(&self, lead_main_repo: bool) -> ToolResult<()> {
+    fn check_mutation_for_restore_with_lead(&self, scope: &MutationScope) -> ToolResult<()> {
         if self.retired.load(std::sync::atomic::Ordering::Acquire) {
             return Err(helpers::problem(
                 "workspace changed before the tool started",
             ));
         }
-        if lead_main_repo && self.isolation_branch.is_some() {
+        if matches!(scope, MutationScope::Lead) && self.isolation_branch.is_some() {
             return Err(helpers::problem(
                 "cannot mutate main workspace while a legacy isolated worktree is active",
             ));
         }
+        if self.task_bus.is_none()
+            && (self.bound_task_id().is_some() || scope.task_id(None).is_some())
+        {
+            return Err(helpers::problem("task_id requires a delegated task bus"));
+        }
         if let Some(bus) = &self.task_bus {
-            if lead_main_repo && self.bound_task_id.is_none() {
+            if matches!(scope, MutationScope::Lead) && self.bound_task_id.is_none() {
                 bus.check_mutation_for_lead_main().map_err(|conflicting| {
                     helpers::problem(format!(
                         "cannot mutate main workspace while non-isolated worker task(s) are active: {}",
@@ -1962,12 +2027,16 @@ impl AgentTools {
                     ))
                 })?;
             } else {
-                match self.bound_task_id.as_deref() {
-                    Some(task_id) => {
-                        bus.check_mutation_for_task(Some(task_id), self.isolation_branch.as_deref())
-                    }
-                    None => bus.check_mutation(self.isolation_branch.as_deref()),
+                let id = scope.task_id(self.bound_task_id());
+                if self.bound_task_id().is_some_and(|bound| Some(bound) != id) {
+                    return Err(helpers::problem("task_id does not match the bound workspace"));
                 }
+                bus.check_workspace_mutation(
+                    id,
+                    matches!(scope, MutationScope::Implicit(_)),
+                    self.root(),
+                    self.isolation_branch.as_deref(),
+                )
                 .map_err(helpers::problem)?;
             }
         }

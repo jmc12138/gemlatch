@@ -788,6 +788,9 @@ impl WorkspaceManager {
             if Self::is_legacy_lease(runtime, &lease.task_id)? {
                 let (root, isolation) =
                     if lease.active_root.is_dir() && !self.recovery_needed(&lease)? {
+                        if let Some(bus) = &bus {
+                            bus.bind_legacy_workspace(&lease);
+                        }
                         (&lease.active_root, lease.isolation.as_ref())
                     } else {
                         (&lease.original_root, None)
@@ -801,6 +804,9 @@ impl WorkspaceManager {
                 }
                 self.replace_tools(tools);
             } else if lease.active_root.is_dir() && !self.recovery_needed(&lease)? {
+                if let Some(bus) = &bus {
+                    bus.bind_legacy_workspace(&lease);
+                }
                 let mut tools = self
                     .build_tools(&lease.active_root)?
                     .with_bound_task(lease.task_id.clone());
@@ -1957,6 +1963,8 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             }
                         }
                     }
+                    let fixed_width = state.jobs.as_ref()
+                        .and_then(|jobs| jobs.fixed_width(&request.manifest, request.max_parallel));
                     let mut manifest: BatchManifest = serde_json::from_value(request.manifest)
                         .map_err(|err| {
                             error(
@@ -2153,7 +2161,10 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     checkpoint.adaptive_parallelism = adaptive_applied;
                     if adaptive_applied {
                         let cooldowns = runtime.cooldowns().map_err(internal)?;
-                        let policy = efficiency::adaptive_policy(&runtime, state.manager.max_global_workers);
+                        let policy = match fixed_width {
+                            Some(width) => AdvicePolicy::fixed_lanes(width.min(state.manager.max_global_workers)),
+                            None => efficiency::adaptive_policy(&runtime, state.manager.max_global_workers),
+                        };
                         let advice = advise(&prepared.manifest, Some(requested_parallel), &cooldowns, &policy)
                             .map_err(|msg| error(StatusCode::BAD_REQUEST, "invalid_batch_manifest", msg))?;
                         if advice.recommended_max_parallel == 0 || !advice.blocked_tasks.is_empty() {
@@ -3178,6 +3189,48 @@ mod recovery_tests {
             assert_eq!(status, StatusCode::BAD_REQUEST);
         }
         assert!(manager.all_managed_leases().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_binds_legacy_task_to_healthy_per_task_lease() {
+        let (temp, manager, root) = git_fixture();
+        let req = serde_json::from_value(json!({
+            "prompt": "write",
+            "allow_concurrent": true,
+            "managed": { "isolate": true }
+        }))
+        .unwrap();
+        let response = manager.submit_task(req).await.unwrap();
+        let id = response["task_id"].as_str().unwrap();
+        let lease = manager.runtime().unwrap().lease_for(id).unwrap().unwrap();
+        drop(manager);
+
+        let path = root.join(".mcp-trash/tasks.json");
+        let mut store: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let task = &mut store["tasks"][0];
+        assert_eq!(task["task_id"], id);
+        let key = task.as_object_mut().unwrap().remove("workspace_key").unwrap();
+        assert!(key.is_string());
+        std::fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+
+        let (_other_temp, mut restarted, _) = fixture();
+        restarted.runtime = Some(Arc::new(RuntimeState::open(temp.path(), 3011).unwrap()));
+        let tools = AgentTools::new_with_options(&root, &restarted.allowlist_path, false, vec![])
+            .unwrap()
+            .with_delegate(true)
+            .unwrap();
+        let bus = tools.task_bus().unwrap();
+        restarted.replace_tools(tools);
+        let snapshot = || serde_json::to_value(bus.get_task(id).unwrap()).unwrap();
+        assert!(snapshot()["task"].get("workspace_key").is_none());
+
+        restarted.resume_managed_workspace().await.unwrap();
+        let bound = restarted.task_tools.read().unwrap()[id].clone();
+        assert_eq!(bound.bound_task_id(), Some(id));
+        assert_eq!(bound.root(), std::fs::canonicalize(&lease.active_root).unwrap());
+        assert!(Arc::ptr_eq(&bound.task_bus().unwrap(), &bus));
+        assert_eq!(snapshot()["task"]["workspace_key"], key);
     }
 
     #[tokio::test]

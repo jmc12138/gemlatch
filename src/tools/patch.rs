@@ -18,18 +18,21 @@ use crate::write_fence::{WriteFence, normalize_relative};
 
 impl AgentTools {
     pub async fn safe_patch(&self, args: SafePatchArgs, cancel: CancellationToken) -> String {
-        self.bounded_mutation_text(self.safe_patch_inner(args, cancel, false).await)
-            .text
+        self.bounded_mutation_text(
+            self.safe_patch_inner(args, cancel, self.implicit_scope())
+                .await,
+        )
+        .text
     }
 
     pub(super) async fn safe_patch_inner(
         &self,
         args: SafePatchArgs,
         cancel: CancellationToken,
-        lead_main_repo: bool,
+        scope: super::MutationScope,
     ) -> ToolResult<ToolText> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation_with_lead(lead_main_repo)?;
+        self.check_mutation_with_lead(&scope)?;
         if cancel.is_cancelled() {
             return Err(problem("patch cancelled; no files changed"));
         }
@@ -38,17 +41,7 @@ impl AgentTools {
         }
         // No await inside preflight/commit: dropping a cancelled MCP future
         // cannot strand a partially applied batch between rename operations.
-        let task_fence = if lead_main_repo && self.bound_task_id.is_none() {
-            None
-        } else {
-            self.task_bus
-                .as_ref()
-                .map(|bus| match self.bound_task_id.as_deref() {
-                    Some(id) => bus.write_fence_for_task(id),
-                    None => bus.active_write_fence(),
-                })
-                .transpose()?
-        };
+        let task_fence = self.task_fence(&scope)?;
         let mut fences = vec![&self.fence];
         if let Some(fence) = &task_fence {
             fences.push(fence);
@@ -465,6 +458,20 @@ impl AgentTools {
         Ok((Some(snapshot_id), response))
     }
 
+    fn task_fence(&self, scope: &super::MutationScope) -> ToolResult<Option<WriteFence>> {
+        Ok(
+            if matches!(scope, super::MutationScope::Lead) && self.bound_task_id.is_none() {
+                None
+            } else {
+                self.task_bus
+                    .as_ref()
+                    .zip(scope.task_id(self.bound_task_id()))
+                    .map(|(bus, id)| bus.write_fence_for_task(id))
+                    .transpose()?
+            },
+        )
+    }
+
     fn check_write_fence(&self, path: &Path, fences: &[&WriteFence]) -> ToolResult<()> {
         if self.confine_writes_to_root && path.strip_prefix(self.sandbox.root()).is_err() {
             return Err(problem(
@@ -486,15 +493,16 @@ impl AgentTools {
     }
 
     pub async fn rollback_last(&self, args: RollbackLastArgs) -> String {
-        self.rollback_last_with_lead(args, false).await
+        self.rollback_last_with_lead(args, self.implicit_scope())
+            .await
     }
 
     pub(super) async fn rollback_last_with_lead(
         &self,
         args: RollbackLastArgs,
-        lead_main_repo: bool,
+        scope: super::MutationScope,
     ) -> String {
-        let output = self.rollback_last_inner(args, lead_main_repo).await;
+        let output = self.rollback_last_inner(args, scope).await;
         let output = output.map(|text| self.redactor.redact(TextKind::Source, &text));
         bounded(output)
     }
@@ -502,21 +510,33 @@ impl AgentTools {
     pub(super) async fn rollback_last_inner(
         &self,
         args: RollbackLastArgs,
-        lead_main_repo: bool,
+        scope: super::MutationScope,
     ) -> ToolResult<String> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation_for_restore_with_lead(lead_main_repo)?;
+        self.check_mutation_for_restore_with_lead(&scope)?;
         let id = match args.snapshot_id {
             Some(id) => id,
             None => self.snapshots.most_recent_id()?,
         };
-        // Persist invalidation before the first possible filesystem change. Even a
-        // compensated failure or interrupted operation must not leave a green check.
-        self.ledger
-            .lock()
-            .map_err(poisoned)?
-            .record_edits(&[], &id)?;
-        let report = self.snapshots.restore_snapshot_detailed(Some(&id))?;
+        let task_fence = self.task_fence(&scope)?;
+        let mut fences = vec![&self.fence];
+        fences.extend(task_fence.as_ref());
+        let report = self.snapshots.restore_checked(
+            Some(&id),
+            &mut |_, _| Ok(()),
+            |path| {
+                self.check_write_fence(path, &fences)
+                    .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))
+            },
+            || {
+                // A failed or interrupted recovery may still have changed files.
+                self.ledger
+                    .lock()
+                    .map_err(poisoned)?
+                    .record_edits(&[], &id)
+                    .map_err(io::Error::other)
+            },
+        )?;
         if report.status != "restored" {
             let mut receipt = serde_json::to_value(&report)?;
             let total_files = report.files.len();

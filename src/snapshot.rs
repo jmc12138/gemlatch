@@ -640,6 +640,16 @@ impl SnapshotManager {
         snapshot_id: Option<&str>,
         hook: &mut impl FnMut(&str, usize) -> io::Result<()>,
     ) -> Result<RestoreReport, SnapshotError> {
+        self.restore_checked(snapshot_id, hook, |_| Ok(()), || Ok(()))
+    }
+
+    pub(crate) fn restore_checked(
+        &self,
+        snapshot_id: Option<&str>,
+        hook: &mut impl FnMut(&str, usize) -> io::Result<()>,
+        authorize: impl Fn(&Path) -> io::Result<()>,
+        before_mutation: impl FnOnce() -> io::Result<()>,
+    ) -> Result<RestoreReport, SnapshotError> {
         let trash = self.trash_root(false)?;
         let _lock = self.operation_lock(&trash)?;
         let id = match snapshot_id {
@@ -656,6 +666,10 @@ impl SnapshotManager {
         if !dir.join(MANIFEST_FILE).try_exists()? && dir.join(PATCH).try_exists()? {
             let mut patch = self.read_journal(&dir.join(PATCH), &id)?;
             if patch.pending() {
+                for entry in &patch.entries {
+                    authorize(&entry.result.path)?;
+                }
+                before_mutation()?;
                 return self.recover_patch(&dir, &mut patch);
             }
             return Err(SnapshotError::InvalidSnapshotId(id));
@@ -666,6 +680,10 @@ impl SnapshotManager {
             if journal.pending() {
                 // First retry compensates an interrupted operation. A later explicit
                 // call starts a fresh restore, so externally edited files are not lost.
+                for entry in &journal.entries {
+                    authorize(&entry.result.path)?;
+                }
+                before_mutation()?;
                 return self.compensate(&dir, &mut journal, hook);
             }
         }
@@ -683,6 +701,7 @@ impl SnapshotManager {
         for (index, source) in manifest.files.into_iter().enumerate() {
             hook("preflight", index)?;
             let target = self.resolve_entry(&source)?;
+            authorize(&target)?;
             if !targets.insert(target.clone()) {
                 return Err(SnapshotError::InvalidManifestPath(target));
             }
@@ -755,6 +774,7 @@ impl SnapshotManager {
             entries,
             error: None,
         };
+        before_mutation()?;
         let mut progress = Progress::new(&dir, "restore.progress")?;
         self.save_journal(&journal_path, &journal)?;
         for index in 0..journal.entries.len() {
@@ -1159,6 +1179,21 @@ mod tests {
 
     use super::SnapshotManager;
 
+    fn reject_before_mutation(manager: &SnapshotManager, id: &str) {
+        let authorized = std::cell::Cell::new(0);
+        let result = manager.restore_checked(
+            Some(id),
+            &mut |_, _| Ok(()),
+            |_| {
+                authorized.set(authorized.get() + 1);
+                Ok(())
+            },
+            || Err(std::io::Error::other("ledger unavailable")),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "ledger unavailable");
+        assert_eq!(authorized.get(), 2);
+    }
+
     #[test]
     fn interrupted_patch_recovers_only_its_own_writes_and_preserves_latest() {
         for existed in [false, true] {
@@ -1194,6 +1229,8 @@ mod tests {
                 }
                 let manager = SnapshotManager::new(&root).unwrap();
                 assert_eq!(manager.most_recent_id().unwrap(), id);
+                reject_before_mutation(&manager, &id);
+                assert!(leftover.exists());
                 let report = manager.restore_snapshot_detailed(None).unwrap();
                 assert!(!leftover.exists());
                 assert_eq!(report.pending, conflict);
@@ -1311,7 +1348,16 @@ mod tests {
             } else {
                 fs::remove_file(backup).unwrap();
             }
-            assert!(manager.restore_snapshot(Some(&id)).is_err());
+            assert!(
+                manager
+                    .restore_checked(
+                        Some(&id),
+                        &mut |_, _| Ok(()),
+                        |_| Ok(()),
+                        || panic!("preflight failure must not invalidate verification"),
+                    )
+                    .is_err()
+            );
             assert_eq!(fs::read(temp.path().join("a")).unwrap(), b"new-a");
             assert_eq!(fs::read(temp.path().join("b")).unwrap(), b"new-b");
             assert!(manager.pending_restores().unwrap().is_empty());
@@ -1321,6 +1367,8 @@ mod tests {
     #[test]
     fn second_target_preflight_permission_error_changes_nothing() {
         let (temp, manager, id) = two_file_fixture();
+        reject_before_mutation(&manager, &id);
+        assert!(manager.pending_restores().unwrap().is_empty());
         let result = manager.restore_with_hook(Some(&id), &mut |phase, index| {
             if phase == "preflight" && index == 1 {
                 return Err(std::io::ErrorKind::PermissionDenied.into());
@@ -1431,6 +1479,8 @@ mod tests {
         assert!(manager.create_snapshot(&["a".into()]).is_err());
         let restarted = SnapshotManager::new(temp.path()).unwrap();
         assert_eq!(restarted.pending_restores().unwrap().len(), 1);
+        reject_before_mutation(&restarted, &id);
+        assert_eq!(fs::read(temp.path().join("a")).unwrap(), b"old-a");
         let compensated = restarted.restore_snapshot_detailed(Some(&id)).unwrap();
         assert_eq!(compensated.status, "compensated");
         assert_eq!(fs::read(temp.path().join("a")).unwrap(), b"new-a");

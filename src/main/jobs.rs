@@ -120,7 +120,14 @@ struct Job{
 impl Job{
  fn status(&self)->Value{json!({"job_id":self.job_id,"schema_version":self.schema_version,"mode":"gemini_lead","engine":"rust_native","dispatch_policy":if self.dispatch_policy==1{"whole_task_rolling_v1"}else{"legacy_wave_v0"},"status":self.status,"revision":self.revision,"workspace":self.request.workspace,"round":self.round,"wave":self.wave,"active_stage":self.active_stage,"progress":self.active_stage.as_ref().and_then(|s|self.stages.get(s)).map(|s|&s.progress),"cancel_requested":self.cancel_requested,"error":self.error,"artifacts_count":self.artifacts.len(),"completed_tasks_in_round":self.done_tasks.len(),"created_at":self.created_at,"updated_at":self.updated_at,"workspace_restore":self.workspace_restore})}
 }
-#[derive(Default)]struct Owner{job:Option<String>,batch:Option<String>}
+#[derive(Default)]struct Owner{job:Option<String>,batch:Option<String>,fixed_manifest:Option<Value>}
+impl Owner{
+ fn fixed_width(&self,manifest:&Value,requested:Option<usize>)->Option<usize>{
+  self.job.as_ref()?;
+  if self.batch.as_deref()?!=manifest["batch_id"].as_str()?||self.fixed_manifest.as_ref()?!=manifest{return None}
+  requested.filter(|&width|manifest["max_parallel"].as_u64()==Some(width as u64))
+ }
+}
 pub(super) struct JobEngine{
  manager:Arc<WorkspaceManager>,runtime:Arc<RuntimeState>,port:u16,store:PathBuf,
  lock:Mutex<()>,owner:Mutex<Owner>,change:watch::Sender<u64>,wake:Notify,shutdown:CancellationToken,
@@ -176,7 +183,13 @@ impl JobEngine{
  pub(super) fn permits_batch(&self,id:Option<&str>)->bool{
   let owner=self.owner.lock().expect("job owner lock");owner.job.is_none()||id.is_some()&&owner.batch.as_deref()==id
  }
- fn set_batch(&self,id:Option<String>){self.owner.lock().expect("job owner lock").batch=id;}
+ fn set_batch(&self,id:Option<String>){
+  let mut owner=self.owner.lock().expect("job owner lock");
+  owner.batch=id;owner.fixed_manifest=None;
+ }
+ pub(super) fn fixed_width(&self,manifest:&Value,requested:Option<usize>)->Option<usize>{
+  self.owner.lock().expect("job owner lock").fixed_width(manifest,requested)
+ }
  fn operator_allows(&self,root:&Path)->bool{
   let current=self.manager.current_tools().root().to_path_buf();
   if root==current{return true}
@@ -360,7 +373,7 @@ impl JobEngine{
      let _=self.save(&mut j);
     }
     self.restore(&mut j).await;
-    {let mut owner=self.owner.lock().expect("job owner lock");owner.job=None;owner.batch=None;}
+    *self.owner.lock().expect("job owner lock")=Owner::default();
     continue
    }
    tokio::select!{_ = self.wake.notified()=>{},_ = self.shutdown.cancelled()=>return}
@@ -450,8 +463,14 @@ impl JobEngine{
    // Independent deliverables continue on ordinary business failures. The
    // underlying scheduler still freezes all sends on human/security/ambiguous
    // dispatch blockers; no automatic retry of a sent task.
-   let stop_on_error=!(j.dispatch_policy==1&&name.contains("-w")&&!name.contains("-v")&&tasks.len()>1);
+   let whole_workers=j.dispatch_policy==1&&name.contains("-w")&&!name.contains("-v")&&tasks.len()>1;
+   let stop_on_error=!whole_workers;
    let manifest=json!({"batch_id":s.batch_id,"max_parallel":parallel.min(remaining.len()),"stop_on_error":stop_on_error,"workspace_root":workspace,"tasks":remaining});
+   // Bind the lane policy to the exact in-process worker submission. Public
+   // callers cannot select it via a flag, origin or batch naming convention.
+   if whole_workers&&std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){
+    self.owner.lock().expect("job owner lock").fixed_manifest=Some(manifest.clone());
+   }
    let req=json!({"manifest":manifest,"max_parallel":manifest["max_parallel"],"workspace_root":workspace,"idempotency_key":s.batch_id,"origin":"local_host","stop_on_error":stop_on_error,"adaptive_parallelism":true});
    // Persist that dispatch may have happened BEFORE crossing the admission boundary.
    s.admission=Some("attempted".into());j.stages.insert(name.into(),s.clone());self.save(j)?;
@@ -471,7 +490,7 @@ impl JobEngine{
    self.check_cancel(j)?;
    let cp=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?.ok_or("batch checkpoint disappeared")?;
    if cp.workspace_root.as_ref().is_some_and(|p|fs::canonicalize(p).ok().as_deref()!=Some(workspace)){return Err("batch workspace mismatch".into());}
-   let slim=json!({"batch_id":cp.batch_id,"status":cp.status,"items":cp.items.iter().map(|i|json!({"id":i.id,"status":i.status,"task_id":i.task_id,"send_phase":i.send_phase,"exit_reason":i.exit_reason,"target_id":i.target_id,"duration_ms":i.duration_ms})).collect::<Vec<_>>()});
+   let slim=json!({"batch_id":cp.batch_id,"status":cp.status,"max_parallel":cp.max_parallel,"items":cp.items.iter().map(|i|json!({"id":i.id,"status":i.status,"task_id":i.task_id,"send_phase":i.send_phase,"exit_reason":i.exit_reason,"target_id":i.target_id,"duration_ms":i.duration_ms})).collect::<Vec<_>>()});
    if slim!=observed{s.progress=slim.clone();j.stages.insert(name.into(),s.clone());self.save(j)?;observed=slim;}
    if batch_terminal(&cp.status)||cp.status=="paused"{
     if cp.status!="completed" {return Err(format!("child batch {}: {}; preserved for review/resume",cp.batch_id,cp.status))}
@@ -777,6 +796,19 @@ mod tests {
  use std::collections::HashMap;
  use std::sync::RwLock;
  use axum::extract::State;
+ #[test]
+ fn fixed_width_requires_the_active_native_manifest(){
+  let manifest=json!({"batch_id":"j_fixture-c0-w0","max_parallel":4,"tasks":[{"id":"a"}]});
+  let mut owner=Owner{job:Some("j_fixture".into()),batch:Some("j_fixture-c0-w0".into()),..Default::default()};
+  assert_eq!(owner.fixed_width(&manifest,Some(4)),None);
+  owner.fixed_manifest=Some(manifest.clone());
+  assert_eq!(owner.fixed_width(&manifest,Some(4)),Some(4));
+  assert_eq!(owner.fixed_width(&manifest,Some(2)),None);
+  let mut other=manifest.clone();other["tasks"][0]["id"]=json!("b");
+  assert_eq!(owner.fixed_width(&other,Some(4)),None);
+  owner.job=None;
+  assert_eq!(owner.fixed_width(&manifest,Some(4)),None);
+ }
  #[test]
  fn missing_child_checkpoint_is_never_evidence_of_unsent(){
   let mut stage=Stage::default();assert!(!missing_checkpoint_safe_to_admit(&stage));

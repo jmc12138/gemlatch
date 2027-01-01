@@ -32,20 +32,36 @@ impl AdvicePolicy {
     }
 
     pub fn from_environment(global_ceiling: usize) -> Self {
-        let mut policy = Self::conservative(global_ceiling);
+        Self::conservative(global_ceiling).with_operator_limits()
+    }
+
+    /// Dedicated execution lanes have known capacity even without model history.
+    pub fn fixed_lanes(workers: usize) -> Self {
+        Self::lane_defaults(workers).with_operator_limits()
+    }
+
+    fn lane_defaults(workers: usize) -> Self {
+        let width = workers.clamp(1, 4);
+        Self {
+            global_ceiling: width,
+            deep_ceiling: width,
+            standard_ceiling: width,
+            unknown_ceiling: width,
+            source: "fixed_lanes".into(),
+        }
+    }
+
+    fn with_operator_limits(mut self) -> Self {
         let mut overridden = false;
         for (name, slot) in [
             (
                 "GEMLATCH_CONCURRENCY_STANDARD_CEILING",
-                &mut policy.standard_ceiling,
+                &mut self.standard_ceiling,
             ),
-            (
-                "GEMLATCH_CONCURRENCY_DEEP_CEILING",
-                &mut policy.deep_ceiling,
-            ),
+            ("GEMLATCH_CONCURRENCY_DEEP_CEILING", &mut self.deep_ceiling),
             (
                 "GEMLATCH_CONCURRENCY_UNKNOWN_CEILING",
-                &mut policy.unknown_ceiling,
+                &mut self.unknown_ceiling,
             ),
         ] {
             if let Some(value) = std::env::var(name)
@@ -57,9 +73,9 @@ impl AdvicePolicy {
             }
         }
         if overridden {
-            policy.source = POLICY_SOURCE_ENV.into();
+            self.source = POLICY_SOURCE_ENV.into();
         }
-        policy
+        self
     }
 }
 
@@ -694,6 +710,59 @@ mod tests {
             tasks,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn fixed_lanes_use_available_width_and_honor_lower_limits_and_cooldowns() {
+        let mut work = manifest(
+            ["a", "b", "c", "d"]
+                .map(|id| {
+                    let mut item = task(id, &[]);
+                    item.web_model = Some(StringOrVec::One("Neon".into()));
+                    item.allow_write = vec![format!("{id}.txt")];
+                    item
+                })
+                .into(),
+        );
+        let policy = AdvicePolicy::lane_defaults(8);
+        let empty = BTreeMap::new();
+        let width = |policy: &AdvicePolicy, requested| {
+            advise(&work, Some(requested), &empty, policy)
+                .unwrap()
+                .recommended_max_parallel
+        };
+        assert_eq!(width(&AdvicePolicy::conservative(4), 4), 2);
+        assert_eq!(width(&policy, 4), 4);
+        assert_eq!(width(&policy, 2), 2);
+        assert_eq!(width(&AdvicePolicy::lane_defaults(3), 4), 3);
+        assert_eq!(
+            width(
+                &AdvicePolicy {
+                    deep_ceiling: 1,
+                    ..policy.clone()
+                },
+                4
+            ),
+            1
+        );
+        let blocked = advise(
+            &work,
+            Some(4),
+            &BTreeMap::from([("Neon".into(), 60)]),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(blocked.recommended_max_parallel, 0);
+        assert_eq!(blocked.blocked_tasks.len(), 4);
+        for item in &mut work.tasks {
+            item.exclusive_group = Some("shared".into());
+        }
+        assert_eq!(
+            advise(&work, Some(4), &empty, &policy)
+                .unwrap()
+                .recommended_max_parallel,
+            1
+        );
     }
 
     #[test]

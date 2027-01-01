@@ -483,7 +483,7 @@ impl AgentTools {
                         task.task_id, task.status
                     )));
                 }
-                self.check_mutation()?;
+                self.check_mutation_with_lead(&super::MutationScope::Task(args.task_id.clone()))?;
                 let cwd = if let Some(ref dir) = task.acceptance_cwd {
                     Some(crate::shell::resolve_cwd_with_sandbox(
                         &self.sandbox,
@@ -768,18 +768,21 @@ impl AgentTools {
     }
 
     pub async fn scoped_exec(&self, args: ScopedExecArgs, cancel: CancellationToken) -> String {
-        self.bounded_mutation_text(self.scoped_exec_inner(args, cancel, false).await)
-            .text
+        self.bounded_mutation_text(
+            self.scoped_exec_inner(args, cancel, self.implicit_scope())
+                .await,
+        )
+        .text
     }
 
     pub(super) async fn scoped_exec_inner(
         &self,
         args: ScopedExecArgs,
         cancel: CancellationToken,
-        lead_main_repo: bool,
+        scope: super::MutationScope,
     ) -> ToolResult<ToolText> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation_with_lead(lead_main_repo)?;
+        self.check_mutation_with_lead(&scope)?;
         // Validation failures are rejected calls, not a failed cargo check.
         self.executor
             .validate(&args.preset, args.args.as_deref().unwrap_or(&[]))?;
@@ -811,35 +814,33 @@ impl AgentTools {
     }
 
     pub async fn shell_exec(&self, args: ShellExecArgs, cancel: CancellationToken) -> String {
-        self.shell_exec_with_lead(args, cancel, false).await
+        self.shell_exec_with_lead(args, cancel, self.implicit_scope())
+            .await
     }
 
     pub(super) async fn shell_exec_with_lead(
         &self,
         args: ShellExecArgs,
         cancel: CancellationToken,
-        lead_main_repo: bool,
+        scope: super::MutationScope,
     ) -> String {
         if !self.allow_shell_exec {
             return "[ERROR] shell_exec is disabled in safe mode; restart with --enable-shell-exec or set allow_shell_exec = true".to_owned();
         }
-        self.json_response(
-            self.shell_exec_inner(args, cancel, lead_main_repo).await,
-            None,
-        )
+        self.json_response(self.shell_exec_inner(args, cancel, scope).await, None)
     }
 
     pub(super) async fn shell_exec_inner(
         &self,
         args: ShellExecArgs,
         cancel: CancellationToken,
-        lead_main_repo: bool,
+        scope: super::MutationScope,
     ) -> ToolResult<String> {
         let _operation = tokio::select! {
             _ = cancel.cancelled() => return Err(problem("execution was cancelled before starting")),
             operation = self.mutation.lock() => operation,
         };
-        self.check_mutation_with_lead(lead_main_repo)?;
+        self.check_mutation_with_lead(&scope)?;
         if self.confine_writes_to_root {
             let cwd =
                 crate::shell::resolve_cwd_with_sandbox(&self.sandbox, args.subpath.as_deref())?;

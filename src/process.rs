@@ -35,6 +35,9 @@ pub fn background_git() -> std::process::Command {
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
         let mut command = std::process::Command::new("git");
         command.creation_flags(CREATE_NO_WINDOW);
+        // Nested inputs can exceed MAX_PATH under a snapshot or linked worktree.
+        // Keep this process-local even when global and system config are disabled.
+        command.args(["-c", "core.longpaths=true"]);
         command
     }
     #[cfg(not(windows))]

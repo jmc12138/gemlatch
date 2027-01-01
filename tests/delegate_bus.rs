@@ -356,6 +356,123 @@ fn ignored_cargo_inputs_are_rechecked_through_patch_and_report() {
 }
 
 #[test]
+fn same_root_required_task_id_controls_mcp_mutations() {
+    let srv = TestServer::spawn(true, true);
+    let root = srv._dir.path().join("root");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let note = root.join("note.txt");
+    fs::write(&note, "before\n").unwrap();
+
+    let call = |name: &str, arguments: Value| {
+        let reply = srv.rpc(
+            "tools/call",
+            Some(json!({ "name": name, "arguments": arguments })),
+        );
+        assert!(
+            reply["result"]["content"][0]["text"].is_string(),
+            "{name}: {reply}"
+        );
+        reply["result"].clone()
+    };
+    let claim = |template: Option<&str>| {
+        let mut payload =
+            json!({"prompt":"Inspect the fixture", "template":template, "require_task_id":true});
+        if template.is_none() {
+            payload["allowed_write_globs"] = json!(["note.txt"]);
+        }
+        let (status, body) = http_request(
+            srv.port,
+            "POST",
+            "/local/tasks",
+            &[("Content-Type", "application/json")],
+            Some(&payload.to_string()),
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{body}");
+        let submitted: Value = serde_json::from_str(&body).unwrap();
+        let id = submitted["task_id"].as_str().unwrap();
+        let result = call("get_pending_task", json!({"task_id":id}));
+        assert_ne!(result["isError"], true, "{result}");
+        id.to_owned()
+    };
+    let mutations = |task_id: Option<&str>, allowed: bool| {
+        let old = fs::read_to_string(&note).unwrap();
+        let new = if allowed {
+            "after_patch"
+        } else {
+            "unauthorized"
+        };
+        for (name, mut args, marker) in [
+            (
+                "shell_exec",
+                json!({"command":"echo worker_ok"}),
+                "worker_ok",
+            ),
+            ("scoped_exec", json!({"preset":"git_readonly"}), "note.txt"),
+            (
+                "safe_patch",
+                json!({"edits":[{"path":"note.txt","old_str":old.trim(),"new_str":new}]}),
+                "",
+            ),
+        ] {
+            if let Some(id) = task_id {
+                args["task_id"] = json!(id);
+            }
+            let result = call(name, args);
+            if allowed {
+                assert_ne!(result["isError"], true, "{name}: {result}");
+                assert!(
+                    result["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains(marker),
+                    "{name}: {result}"
+                );
+            } else {
+                assert_eq!(result["isError"], true, "{name} {task_id:?}: {result}");
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(&note).unwrap(),
+            if allowed { "after_patch\n" } else { &old }
+        );
+    };
+
+    let writer = claim(None);
+    mutations(None, false);
+    mutations(Some("t_unknown"), false);
+    mutations(Some(&writer), true);
+    fs::write(root.join("other.txt"), "untouched").unwrap();
+    let denied = call(
+        "safe_patch",
+        json!({"task_id":writer,"edits":[{"path":"other.txt","old_str":"untouched","new_str":"changed"}]}),
+    );
+    assert_eq!(denied["isError"], true, "{denied}");
+    assert_eq!(
+        fs::read_to_string(root.join("other.txt")).unwrap(),
+        "untouched"
+    );
+    let restored = call("rollback_last", json!({"task_id":writer}));
+    assert_ne!(restored["isError"], true, "{restored}");
+    assert_eq!(fs::read_to_string(&note).unwrap(), "before\n");
+    let done = call(
+        "report_task_done",
+        json!({"task_id":writer,"status":"completed","summary":"Updated fixture"}),
+    );
+    assert_ne!(done["isError"], true, "{done}");
+    mutations(Some(&writer), false);
+    let reader = claim(Some("recon"));
+    mutations(Some(&reader), false);
+}
+
+#[test]
 fn delegate_flag_controls_tool_count_and_rejects_when_disabled() {
     let safe = TestServer::spawn(false, false);
     let (_, health_body) = http_request(safe.port, "GET", "/health", &[], None).unwrap();

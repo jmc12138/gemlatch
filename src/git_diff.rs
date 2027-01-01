@@ -36,7 +36,7 @@ pub struct GitDiffArgs {
 }
 
 pub(crate) fn git(root: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = Command::from(crate::process::background_git());
     command
         .current_dir(strip_verbatim_prefix(root))
         .args(["--no-pager", "-c", "core.quotePath=false"])

@@ -14,7 +14,7 @@ use tempfile::NamedTempFile;
     pub path:String,pub source:PathBuf,pub prior:Option<String>,pub sha256:String,pub bytes:u64,
 }
 fn git_cmd(root:&Path)->Command{
-    let mut c=Command::new("git");c.arg("-C").arg(gemlatch::sandbox::strip_verbatim_prefix(root))
+    let mut c=gemlatch::process::background_git();c.arg("-C").arg(gemlatch::sandbox::strip_verbatim_prefix(root))
         .env("GIT_CONFIG_NOSYSTEM","1")
         .env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"})
         .env("GIT_TERMINAL_PROMPT","0")
@@ -89,6 +89,7 @@ pub(super) fn snapshot(root:&Path,stage:&Path,tasks:&[Task])->Res<Snapshot>{
     }
     git(&stage,&["init","-q"])?;
     let hook=stage.join(".git").join("empty-hooks");fs::create_dir_all(&hook).map_err(|e|e.to_string())?;
+    let hook=gemlatch::sandbox::strip_verbatim_prefix(hook);
     git(&stage,&["config","core.hooksPath",hook.to_str().ok_or("non UTF8 stage")?])?;
     git(&stage,&["config","user.name","GemLatch Managed Stage"])?;
     git(&stage,&["config","user.email","gemlatch-stage@local.invalid"])?;
@@ -195,6 +196,51 @@ mod tests{
     assert_eq!(fs::read_to_string(protected).unwrap(),"synthetic protected data");
  }
  fn task()->Task{Task{id:"x".into(),prompt:"write".into(),read_paths:vec!["input.txt".into()],write_paths:vec!["out.txt".into()],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None}}
+ #[cfg(windows)]
+ #[tokio::test]
+ async fn snapshot_and_managed_worktree_preserve_long_nested_input() {
+    use gemlatch::delegate::worktree;
+    use gemlatch::runtime_state::{Isolation, ManagedTaskRequest, RuntimeState};
+    use gemlatch::sandbox::strip_verbatim_prefix;
+    use std::os::windows::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let relative = format!("source/{}input.txt", "nested-directory/".repeat(16));
+    let input = root.join(&relative);
+    fs::create_dir_all(input.parent().unwrap()).unwrap();
+    fs::write(&input, b"synthetic").unwrap();
+    let mut t = task();
+    t.read_paths = vec!["source".into()];
+    let snap = snapshot(&root, &root.join(".mcp-trash/wave"), &[t]).unwrap();
+    let checkout = root.join("checkout");
+    for base in [&snap.path, &checkout] {
+        assert!(strip_verbatim_prefix(base.join(&relative)).as_os_str().encode_wide().count() > 260);
+    }
+    assert_eq!(git(&snap.path, &["show", &format!("HEAD:{relative}")]).unwrap(), b"synthetic");
+
+    // Pin the checkout to the fixture instead of using the user's worktree cache.
+    let runtime = RuntimeState::open(&root, 0).unwrap();
+    let mut lease = worktree::prepare(&snap.path, "t_abc", &ManagedTaskRequest::default()).await.unwrap();
+    lease.active_root = checkout.clone();
+    lease.isolation = Some(Isolation {
+        repo_root: snap.path,
+        worktree_path: checkout.clone(),
+        branch: "gemlatch/t_abc".into(),
+        base: snap.base,
+        export_patch_only: false,
+        cargo_target_dir: None,
+        private_cargo_target: false,
+        pooled_cargo_target: false,
+        cargo_target_lock: None,
+        worktree_prepare_ms: 0,
+    });
+    worktree::create(&lease, &runtime).await.unwrap();
+    worktree::validate_checkout(&lease).unwrap();
+    assert_eq!(fs::read(checkout.join(relative)).unwrap(), b"synthetic");
+    worktree::remove(&lease, &runtime).await.unwrap();
+    assert!(!checkout.exists());
+ }
  #[test]
  fn snapshot_declared_tree_context_without_credentials_or_build_cache(){
   let d=tempfile::tempdir().unwrap();let r=fs::canonicalize(d.path()).unwrap();

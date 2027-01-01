@@ -252,6 +252,9 @@ pub struct TaskRecord {
     pub isolation_branch: Option<String>,
     #[serde(default)]
     pub managed: bool,
+    // Identify the submitting sandbox across lease restoration without storing its path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_key: Option<String>,
     pub review_feedback: Option<String>,
     pub base_head: Option<String>,
     #[serde(default)]
@@ -475,6 +478,7 @@ impl TaskBus {
             Err(error) => return Err(error.into()),
         };
         trim_history(&mut data);
+        // A copied or hardlinked store cannot establish legacy workspace ownership.
         let initial_seq = data.tasks.iter().map(|task| task.seq).max().unwrap_or(0);
         let (notify_tx, _) = watch::channel(initial_seq);
         Ok(Self {
@@ -502,6 +506,43 @@ impl TaskBus {
         }
         self.global_storage = Some(path);
         Ok(self)
+    }
+
+    /// Called at startup with the validated durable lease for the default workspace.
+    /// This binding is saved on the next normal store write.
+    pub fn bind_legacy_workspace(&self, lease: &crate::runtime_state::Lease) {
+        if crate::runtime_state::validate_lease(lease).is_err()
+            || (lease.isolation.is_none() && lease.active_root != lease.original_root)
+        {
+            return;
+        }
+        let Ok(root) = lease.active_root.canonicalize() else {
+            return;
+        };
+        if crate::sandbox::strip_verbatim_prefix(&root)
+            != crate::sandbox::strip_verbatim_prefix(&lease.active_root)
+        {
+            return;
+        }
+        let _writer = self.writer.lock().expect("task writer lock poisoned");
+        let mut state = self.state.lock().expect("task bus mutex poisoned");
+        let mut matches = state
+            .data
+            .tasks
+            .iter_mut()
+            .filter(|t| t.task_id == lease.task_id);
+        if let Some(task) = matches.next()
+            && matches.next().is_none()
+            && task.managed
+            && !task.status.is_terminal()
+            && task.workspace_key.is_none()
+            && task.isolation_branch.as_deref()
+                == lease.isolation.as_ref().map(|i| i.branch.as_str())
+        {
+            task.workspace_key = Some(crate::read_output::sha256_hex(
+                root.as_os_str().as_encoded_bytes(),
+            ));
+        }
     }
 
     pub fn with_unrestricted(mut self, enabled: bool) -> Self {
@@ -561,56 +602,57 @@ impl TaskBus {
         task_id: Option<&str>,
         isolation_branch: Option<&str>,
     ) -> Result<(), &'static str> {
+        let implicit = task_id.is_none();
+        let active = if implicit {
+            self.active_task_id()
+        } else {
+            None
+        };
+        self.check_workspace_mutation(
+            task_id.or(active.as_deref()),
+            implicit,
+            self.sandbox.root(),
+            isolation_branch,
+        )
+    }
+
+    pub(crate) fn check_workspace_mutation(
+        &self,
+        task_id: Option<&str>,
+        implicit: bool,
+        root: &Path,
+        isolation_branch: Option<&str>,
+    ) -> Result<(), &'static str> {
         let guard = self.state.lock().expect("task bus mutex poisoned");
-        if let Some(id) = task_id {
-            let active = guard
-                .data
-                .tasks
-                .iter()
-                .rev()
-                .find(|task| task.task_id == id && !task.status.is_terminal());
-            if let Some(branch) = isolation_branch {
-                return match active {
-                    Some(task)
-                        if task.isolation_branch.as_deref() == Some(branch)
-                            && !task.template.is_some_and(TaskTemplate::is_read_only) =>
-                    {
-                        Ok(())
-                    }
-                    _ => Err("isolated workspace is awaiting review or cleanup"),
-                };
-            }
-            let Some(task) = active else {
-                return Err("task is no longer active");
-            };
-            if task.template.is_some_and(TaskTemplate::is_read_only) {
-                return Err(
-                    "read-only delegated tasks cannot mutate the workspace or run mutating commands",
-                );
-            }
-            return Ok(());
-        }
-        if active_tasks_require_explicit_id(&guard.data) {
+        if implicit && active_tasks_require_explicit_id(&guard.data) {
             return Err("task_id is required while concurrent tasks are active");
         }
-        let active = guard
-            .data
-            .tasks
-            .iter()
-            .rev()
-            .find(|task| !task.status.is_terminal());
-        if let Some(branch) = isolation_branch {
-            return match active {
-                Some(task)
-                    if task.isolation_branch.as_deref() == Some(branch)
-                        && !task.template.is_some_and(TaskTemplate::is_read_only) =>
-                {
-                    Ok(())
-                }
-                _ => Err("isolated workspace is awaiting review or cleanup"),
-            };
+        let active = guard.data.tasks.iter().rev().find(|task| {
+            !task.status.is_terminal() && (implicit || Some(task.task_id.as_str()) == task_id)
+        });
+        if implicit && active.map(|task| task.task_id.as_str()) != task_id {
+            return Err("active task changed before the tool started");
         }
-        if active.is_some_and(|task| task.template.is_some_and(TaskTemplate::is_read_only)) {
+        let Some(task) = active else {
+            return if isolation_branch.is_some() {
+                Err("isolated workspace is awaiting review or cleanup")
+            } else if implicit && task_id.is_none() {
+                Ok(())
+            } else {
+                Err("task is no longer active")
+            };
+        };
+        let Some(owner) = &task.workspace_key else {
+            return Err(
+                "legacy task workspace ownership cannot be verified: no saved workspace key or matching validated managed lease. Cancel this task and submit a new task with a distinct task ID",
+            );
+        };
+        if *owner != crate::read_output::sha256_hex(root.as_os_str().as_encoded_bytes())
+            || task.isolation_branch.as_deref() != isolation_branch
+        {
+            return Err("task_id does not match the active workspace");
+        }
+        if task.template.is_some_and(TaskTemplate::is_read_only) {
             return Err(
                 "read-only delegated tasks cannot mutate the workspace or run mutating commands",
             );
@@ -618,6 +660,7 @@ impl TaskBus {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn check_mutation(
         &self,
         isolation_branch: Option<&str>,
@@ -937,6 +980,9 @@ impl TaskBus {
             forbidden_paths: req.forbidden_paths,
             isolation_branch,
             managed: req.managed.is_some(),
+            workspace_key: Some(crate::read_output::sha256_hex(
+                sandbox.root().as_os_str().as_encoded_bytes(),
+            )),
             review_feedback: req.review_feedback,
             base_head: req.base_head,
             batch_id: req.batch_id,

@@ -398,6 +398,276 @@ mod mcp_tests {
     }
 
     #[tokio::test]
+    async fn worker_mutation_pins_the_submitting_workspace_across_global_store_restarts() {
+        async fn patch(server: &McpServer, id: Option<&str>, path: &str) -> serde_json::Value {
+            let mut args = serde_json::json!({
+                "edits": [{"path": path, "old_str": "before", "new_str": "after"}]
+            });
+            if let Some(id) = id {
+                args["task_id"] = serde_json::json!(id);
+            }
+            let request = CallToolRequestParams::new("safe_patch")
+                .with_arguments(args.as_object().unwrap().clone());
+            let result = server
+                .guarded_call(request, CancellationToken::new())
+                .await
+                .unwrap();
+            serde_json::to_value(ServerResult::from(result)).unwrap()
+        }
+
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        for root in [&a, &b] {
+            fs::create_dir(root).unwrap();
+            fs::write(root.join("note.txt"), "before").unwrap();
+            fs::write(root.join("blocked.txt"), "before").unwrap();
+        }
+        let allowlist = dir.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let global = dir.path().join("global.json");
+        let load = |root: &std::path::Path| {
+            TaskBus::load(root)
+                .unwrap()
+                .with_global_storage(global.clone())
+                .unwrap()
+        };
+        let restart = |root: &std::path::Path| {
+            let core = AgentTools::new(root, &allowlist)
+                .unwrap()
+                .with_task_bus(std::sync::Arc::new(load(root)));
+            McpServer::new(core, ExecutionGuard::new())
+        };
+        let request = serde_json::from_value(serde_json::json!({
+            "prompt": "Edit note", "require_task_id": false, "allowed_write_globs": ["note.txt"]
+        }))
+        .unwrap();
+        let id = load(&a).submit_task(request).unwrap().task_id;
+        let server = restart(&a);
+        assert_eq!(patch(&server, None, "blocked.txt").await["isError"], true);
+        assert_eq!(fs::read_to_string(a.join("blocked.txt")).unwrap(), "before");
+        let result = patch(&server, None, "note.txt").await;
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(fs::read_to_string(a.join("note.txt")).unwrap(), "after");
+        drop(server);
+
+        let server = restart(&b);
+        for requested in [None, Some(id.as_str())] {
+            let result = patch(&server, requested, "note.txt").await;
+            assert_eq!(result["isError"], true, "{result}");
+            assert!(
+                result
+                    .to_string()
+                    .contains("does not match the active workspace"),
+                "{result}"
+            );
+        }
+        assert_eq!(fs::read_to_string(b.join("note.txt")).unwrap(), "before");
+        let core = server.core();
+        assert!(core.check_mutation().is_err());
+        let queued = core.implicit_scope();
+        core.task_bus().unwrap().cancel_task(&id).unwrap();
+        assert!(core.check_mutation_with_lead(&queued).is_err());
+        let free = core.implicit_scope();
+        let result = patch(&server, None, "note.txt").await;
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(fs::read_to_string(b.join("note.txt")).unwrap(), "after");
+        let request = serde_json::from_value(serde_json::json!({"prompt": "New task"})).unwrap();
+        core.task_bus().unwrap().submit_task(request).unwrap();
+        assert!(core.check_mutation_with_lead(&free).is_err());
+    }
+
+    #[test]
+    fn legacy_task_scope_requires_a_matching_managed_lease() {
+        use crate::tools::MutationScope;
+        use std::sync::Arc;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("root");
+        let other = dir.path().join("other");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&other).unwrap();
+        let allowlist = dir.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "prompt":"Write the fixture", "require_task_id":false
+        }))
+        .unwrap();
+        let id = TaskBus::load(&root)
+            .unwrap()
+            .submit_task(request)
+            .unwrap()
+            .task_id;
+        let local = root.join(".mcp-trash/tasks.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&local).unwrap()).unwrap();
+        data["tasks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("workspace_key");
+        fs::write(&local, serde_json::to_vec(&data).unwrap()).unwrap();
+        let check = |bus: &Arc<TaskBus>, path: &std::path::Path, id: &str| {
+            AgentTools::new(path, &allowlist)
+                .unwrap()
+                .with_task_bus(bus.clone())
+                .check_mutation_with_lead(&MutationScope::Task(id.to_owned()))
+        };
+        let bus = Arc::new(TaskBus::load(&root).unwrap());
+        assert!(bus.get_task(&id).unwrap().task.workspace_key.is_none());
+        assert!(
+            bus.check_mutation_for_task(None, None)
+                .unwrap_err()
+                .contains("ownership")
+        );
+        let error = check(&bus, &root, &id).unwrap_err().to_string();
+        assert!(error.contains("Cancel this task"), "{error}");
+        assert!(check(&bus, &other, &id).is_err());
+        let copy = other.join(".mcp-trash/tasks.json");
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::copy(&local, &copy).unwrap();
+        let copied = Arc::new(TaskBus::load(&other).unwrap());
+        assert!(check(&copied, &other, &id).is_err());
+        let linked = dir.path().join("linked");
+        fs::create_dir_all(linked.join(".mcp-trash")).unwrap();
+        if fs::hard_link(&local, linked.join(".mcp-trash/tasks.json")).is_ok() {
+            let linked_bus = Arc::new(TaskBus::load(&linked).unwrap());
+            assert!(check(&linked_bus, &linked, &id).is_err());
+        }
+        assert!(check(&bus, &root, "t_unknown").is_err());
+        bus.cancel_task(&id).unwrap();
+        assert!(bus.get_task(&id).unwrap().task.status.is_terminal());
+        assert!(check(&bus, &root, &id).is_err());
+
+        let global = dir.path().join("global.json");
+        let reload = |data: &serde_json::Value| {
+            fs::write(&global, serde_json::to_vec(data).unwrap()).unwrap();
+            Arc::new(
+                TaskBus::load(&root)
+                    .unwrap()
+                    .with_global_storage(global.clone())
+                    .unwrap(),
+            )
+        };
+        let bus = reload(&data);
+        assert!(
+            check(&bus, &root, &id)
+                .unwrap_err()
+                .to_string()
+                .contains("ownership cannot be verified")
+        );
+        data["tasks"][0]["managed"] = serde_json::json!(true);
+        let bus = reload(&data);
+        let mut lease = crate::runtime_state::Lease {
+            task_id: "t_abc".into(),
+            original_root: other.canonicalize().unwrap(),
+            active_root: other.canonicalize().unwrap(),
+            worker_pid: None,
+            expires_at: crate::clock::Utc::now() + crate::clock::TimeDelta::seconds(600),
+            isolation: None,
+        };
+        bus.bind_legacy_workspace(&lease);
+        assert!(check(&bus, &other, &id).is_err());
+        lease.task_id = id.clone();
+        bus.bind_legacy_workspace(&lease);
+        check(&bus, &other, &id).unwrap();
+        assert!(check(&bus, &root, &id).is_err());
+    }
+
+    #[tokio::test]
+    async fn worker_rollback_invalidates_verification_only_after_fence_approval() {
+        use crate::tools::{MutationScope, RollbackLastArgs};
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let allowlist = dir.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
+        let core = AgentTools::new(&root, allowlist)
+            .unwrap()
+            .with_task_bus(bus.clone());
+        let request = serde_json::from_value(serde_json::json!({
+            "prompt":"Write the fixture", "require_task_id":true, "allowed_write_globs":["note.txt"]
+        }))
+        .unwrap();
+        let id = bus.submit_task(request).unwrap().task_id;
+        let note = core.root().join("note.txt");
+        let other = core.root().join("other.txt");
+        fs::write(&note, "before").unwrap();
+        fs::write(&other, "outside").unwrap();
+        let allowed = core
+            .snapshots
+            .create_snapshot(std::slice::from_ref(&note))
+            .unwrap();
+        let denied = core
+            .snapshots
+            .create_snapshot(&[note.clone(), other.clone()])
+            .unwrap();
+        fs::write(&note, "after").unwrap();
+        fs::write(&other, "untouched").unwrap();
+        {
+            let mut ledger = core.ledger.lock().unwrap();
+            ledger.record_check(true, "").unwrap();
+            ledger.record_verification("cargo_test", true, "").unwrap();
+        }
+        for (snapshot_id, stale) in [(denied, false), (allowed, true)] {
+            let result = core
+                .rollback_last_inner(
+                    RollbackLastArgs {
+                        snapshot_id: Some(snapshot_id),
+                    },
+                    MutationScope::Task(id.clone()),
+                )
+                .await;
+            if stale {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains("other.txt"));
+            }
+            assert_eq!(
+                fs::read_to_string(&note).unwrap(),
+                if stale { "before" } else { "after" }
+            );
+            assert_eq!(fs::read_to_string(&other).unwrap(), "untouched");
+            let ledger = core.ledger.lock().unwrap();
+            assert_eq!(ledger.data().last_check.as_ref().unwrap().stale, stale);
+            assert_eq!(
+                ledger
+                    .data()
+                    .last_verification
+                    .as_ref()
+                    .unwrap()
+                    .result
+                    .stale,
+                stale
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_task_scope_rejects_a_different_or_retired_default_workspace() {
+        use crate::tools::MutationScope;
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("root");
+        let other = dir.path().join("other");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&other).unwrap();
+        let allowlist = dir.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
+        let request = serde_json::from_value(serde_json::json!({
+            "prompt":"Write the fixture", "require_task_id":true
+        })).unwrap();
+        let scope = MutationScope::Task(bus.submit_task(request).unwrap().task_id);
+        let tools = |path| AgentTools::new(path, &allowlist).unwrap().with_task_bus(bus.clone());
+        let active = tools(&root);
+        assert!(active.check_mutation().is_err());
+        assert!(active.check_mutation_with_lead(&scope).is_ok());
+        assert!(tools(&other).check_mutation_with_lead(&scope).is_err());
+        active.retire();
+        assert!(active.check_mutation_with_lead(&scope).is_err());
+    }
+
+    #[tokio::test]
     async fn non_isolated_readonly_task_blocks_mutation_tools_but_keeps_reads_available() {
         use crate::task_bus::{FinalizeTaskRequest, TaskStatus};
         use crate::tools::{
@@ -1243,8 +1513,12 @@ mod mcp_tests {
             "require_task_id": true
         }))
         .unwrap();
-        let rec_a = bus.submit_task(req_a).unwrap();
-        let rec_b = bus.submit_task(req_b).unwrap();
+        let submit = |req, root: &std::path::Path| {
+            let sandbox = crate::sandbox::SandboxPath::new(root).unwrap();
+            bus.submit_task_at(req, &sandbox, None, None).unwrap()
+        };
+        let rec_a = submit(req_a, &wt_a);
+        let rec_b = submit(req_b, &wt_b);
 
         let tools_a = AgentTools::new(&wt_a, &allowlist)
             .unwrap()
@@ -1702,7 +1976,7 @@ mod mcp_tests {
         let iso_task = bus
             .submit_task_at(
                 iso_req,
-                &main_sandbox,
+                &SandboxPath::new(&wt_iso).unwrap(),
                 Some("t_iso_worker".into()),
                 Some("gemlatch/t_iso_worker".into()),
             )
