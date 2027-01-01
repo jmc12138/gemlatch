@@ -23,6 +23,8 @@ mod auth;
 mod cli;
 #[path = "main/managed.rs"]
 mod managed;
+#[path = "main/jobs.rs"]
+mod jobs;
 #[path = "main/server.rs"]
 mod server;
 #[cfg(test)]
@@ -308,6 +310,7 @@ async fn run(cli: Cli) -> AppResult<()> {
 async fn main() {
     let cli = Cli::parse();
     match cli.command {
+        Some(Commands::JobMcp { port }) => { if let Err(e)=jobs::stdio(port).await { eprintln!("gemlatch job-mcp: {e}"); std::process::exit(1); } }
         Some(Commands::Wait {
             task_id,
             port,

@@ -305,6 +305,7 @@ impl WorkspaceManager {
 
 #[derive(Clone)]
 pub(super) struct LocalAppState {
+    pub(super) jobs: Option<Arc<super::jobs::JobEngine>>,
     pub(super) server: McpServer,
     pub(super) manager: Arc<WorkspaceManager>,
     pub(super) port: u16,
@@ -361,7 +362,9 @@ pub(super) fn app_with_max_mcp_body(
             .enforce_origin_validation()
     };
     let guard = server.execution_guard();
+    let jobs = if enable_delegate && manager.runtime.is_some() { match super::jobs::JobEngine::new(manager.clone(), port, shutdown.clone()) { Ok(engine)=>Some(engine), Err(error)=>{eprintln!("native Managed Lead unavailable: {error}");None} } } else {None};
     let local_state = LocalAppState {
+        jobs,
         server: server.clone(),
         manager,
         port,
@@ -463,6 +466,8 @@ pub(super) fn app_with_max_mcp_body(
                     "delegate": enable_delegate,
                     "ignore_approval_cards": state.manager.ignore_approval_cards,
                     "web_lead": state.manager.enable_web_lead,
+                    "managed_lead": state.jobs.is_some(),
+                    "managed_lead_engine": state.jobs.as_ref().map(|_| "rust_native"),
                     "max_global_workers": state.manager.max_global_workers,
                     "read_image": allow_read_image,
                     "redaction": tools.redactor().is_enabled(),
@@ -523,6 +528,7 @@ pub(super) fn app_with_max_mcp_body(
             })
             .post(
                 |State(state): State<LocalAppState>, Json(req): Json<SwitchWorkspaceRequest>| async move {
+                    if state.jobs.as_ref().is_some_and(|j|j.active()) {return Err(super::managed::workspace_conflict("Managed Lead owns the shared workspace; use job_cancel or wait"));}
                     match state.manager.switch_root(Path::new(&req.root)).await {
                         Ok(payload) => Ok(Json(payload)),
                         Err(err) => Err(err),
@@ -634,6 +640,7 @@ pub(super) fn app_with_max_mcp_body(
             }),
         )
         .merge(super::managed::routes())
+        .merge(super::jobs::routes())
         .with_state(local_state)
         .route_layer(middleware::from_fn(local_only));
     Router::new()

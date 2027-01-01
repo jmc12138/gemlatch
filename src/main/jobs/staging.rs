@@ -1,0 +1,182 @@
+//! Per-wave Git snapshots independent of the user's repository and working tree.
+//! Only explicitly declared inputs are cloned; only verified exact output files are published.
+use super::model::{self, Artifact, Res, Task};
+use gemlatch::runtime_state::BatchCheckpointItem;
+use serde::{Deserialize, Serialize};
+use std::{collections::{BTreeMap,BTreeSet}, fs, io::{Read,Write}, path::{Path,PathBuf}, process::{Command,Stdio}};
+use tempfile::NamedTempFile;
+
+#[derive(Debug,Clone,Serialize,Deserialize)] pub(super) struct Snapshot{
+    pub path:PathBuf, pub base:String,
+    pub before:BTreeMap<String,Option<String>>,
+}
+#[derive(Debug,Clone,Serialize,Deserialize)] pub(super) struct Delivery{
+    pub path:String,pub source:PathBuf,pub prior:Option<String>,pub sha256:String,pub bytes:u64,
+}
+fn git_cmd(root:&Path)->Command{
+    let mut c=Command::new("git");c.arg("-C").arg(gemlatch::sandbox::strip_verbatim_prefix(root))
+        .env("GIT_CONFIG_NOSYSTEM","1")
+        .env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"})
+        .env("GIT_TERMINAL_PROMPT","0")
+        .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE")
+        .arg("-c").arg("core.autocrlf=false")
+        .arg("-c").arg("core.quotepath=false");
+    c
+}
+fn git(root:&Path,args:&[&str])->Res<Vec<u8>>{
+    let out=git_cmd(root).args(args).output().map_err(|e|format!("git start: {e}"))?;
+    if !out.status.success(){return Err(format!("git {} failed: {}",args.first().unwrap_or(&""),String::from_utf8_lossy(&out.stderr).chars().take(500).collect::<String>()));}
+    Ok(out.stdout)
+}
+fn text(root:&Path,args:&[&str])->Res<String>{String::from_utf8(git(root,args)?).map(|v|v.trim().to_owned()).map_err(|e|e.to_string())}
+pub(super) fn snapshot(root:&Path,stage:&Path,tasks:&[Task])->Res<Snapshot>{
+    if stage.exists(){return Err("staging directory already exists without a confirmed snapshot; preserve it for recovery".into());}
+    if !stage.starts_with(root){return Err("stage outside authorized root".into());}
+    let mut parent=stage.parent().ok_or("invalid stage directory")?.to_owned();
+    while !parent.exists(){parent=parent.parent().ok_or("invalid stage ancestor")?.to_owned();}
+    if !fs::canonicalize(&parent).map_err(|e|e.to_string())?.starts_with(root){return Err("stage ancestor escapes root".into());}
+    fs::create_dir_all(stage).map_err(|e|e.to_string())?;
+    let stage=fs::canonicalize(stage).map_err(|e|e.to_string())?;
+    let writes:BTreeSet<String>=tasks.iter().flat_map(|t|t.write_paths.iter().cloned()).collect();
+    let reads:BTreeSet<String>=tasks.iter().flat_map(|t|t.read_paths.iter().cloned()).collect();
+    let files:BTreeSet<String>=writes.union(&reads).cloned().collect();
+    let mut before=BTreeMap::new();let mut total=0u64;let mut copied=vec![];
+    for path in files{
+        let from=model::target(root,&path)?;
+        let to=model::target(&stage,&path)?;
+        if from.exists(){
+            if !from.is_file(){return Err(format!("snapshot input not a regular file: {path}"));}
+            let meta=fs::metadata(&from).map_err(|e|e.to_string())?;
+            total=total.checked_add(meta.len()).ok_or("snapshot size overflow")?;
+            if meta.len()>model::MAX_FILE_BYTES||total>2*1024*1024*1024 {return Err("wave snapshot exceeds bounded storage budget".into());}
+            let hash=model::hash_file(&from)?;
+            fs::create_dir_all(to.parent().ok_or("missing parent")?).map_err(|e|e.to_string())?;
+            fs::copy(&from,&to).map_err(|e|e.to_string())?;
+            if model::hash_file(&to)?!=hash||model::hash_file(&from)?!=hash{return Err(format!("input changed during snapshot: {path}"));}
+            if writes.contains(&path){before.insert(path.clone(),Some(hash));}
+            copied.push(path);
+        }else if reads.contains(&path){return Err(format!("declared input missing: {path}"));}
+        else{before.insert(path,None);}
+    }
+    git(&stage,&["init","-q"])?;
+    let hook=stage.join(".git").join("empty-hooks");fs::create_dir_all(&hook).map_err(|e|e.to_string())?;
+    git(&stage,&["config","core.hooksPath",hook.to_str().ok_or("non UTF8 stage")?])?;
+    git(&stage,&["config","user.name","GemLatch Managed Stage"])?;
+    git(&stage,&["config","user.email","gemlatch-stage@local.invalid"])?;
+    fs::write(stage.join(".git/info/exclude"),b".mcp-trash/\n.runtime/\n").map_err(|e|e.to_string())?;
+    for path in copied{git(&stage,&["add","-f","--",&path])?;}
+    git(&stage,&["commit","-q","--allow-empty","-m","Managed Lead wave snapshot"])?;
+    let base=text(&stage,&["rev-parse","HEAD"])?;
+    Ok(Snapshot{path:stage,base,before})
+}
+fn safe_files(bytes:Vec<u8>)->Res<BTreeSet<String>>{
+    let s=String::from_utf8(bytes).map_err(|e|e.to_string())?;
+    let mut out=BTreeSet::new();for f in s.split('\0').filter(|x|!x.is_empty()){
+        model::rel(f)?;out.insert(f.to_owned());
+    }Ok(out)
+}
+fn blob(root:&Path,sha:&str,path:&str,dest:&Path)->Res<()>{
+    let spec=format!("{sha}:{path}");
+    let mode=text(root,&["ls-tree",sha,"--",path])?;
+    if !(mode.starts_with("100644 blob ")||mode.starts_with("100755 blob ")){return Err(format!("delivery must be a regular blob: {path}"));}
+    let count=text(root,&["cat-file","-s",&spec])?.parse::<u64>().map_err(|e|e.to_string())?;
+    if count>model::MAX_FILE_BYTES{return Err("blob exceeds 512 MiB".into());}
+    let mut child=git_cmd(root).args(["cat-file","blob",&spec]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
+    let mut file=fs::File::create(dest).map_err(|e|e.to_string())?;
+    let mut stdout=child.stdout.take().ok_or("missing git output")?.take(count+1);
+    let n=std::io::copy(&mut stdout,&mut file).map_err(|e|e.to_string())?;
+    if n!=count{let _=child.kill();let _=child.wait();return Err("git blob size mismatch".into());}
+    if !child.wait().map_err(|e|e.to_string())?.success(){return Err("git blob retrieval failed".into());}
+    file.sync_all().map_err(|e|e.to_string())
+}
+pub(super) fn collect(s:&Snapshot,tasks:&[Task],items:&[BatchCheckpointItem],isolated:bool)->Res<Vec<Delivery>>{
+    let delivery_root=s.path.join(".git/managed-deliveries");fs::create_dir_all(&delivery_root).map_err(|e|e.to_string())?;
+    let delivery_root=fs::canonicalize(delivery_root).map_err(|e|e.to_string())?;
+    let mut deliveries=vec![];
+    let all_allowed:BTreeSet<String>=tasks.iter().flat_map(|t|t.write_paths.iter().cloned()).collect();
+    if !isolated{
+        let mut changed=safe_files(git(&s.path,&["diff","--name-only","-z","HEAD"])?)?;
+        changed.extend(safe_files(git(&s.path,&["ls-files","--others","--exclude-standard","-z"])?)?);
+        if !changed.is_subset(&all_allowed){return Err(format!("out-of-scope files in stage: {:?}",changed.difference(&all_allowed).collect::<Vec<_>>()));}
+    }
+    for t in tasks{
+        let item=items.iter().find(|x|x.id==t.id).ok_or("missing delivery item")?;
+        let permitted:BTreeSet<String>=t.write_paths.iter().cloned().collect();
+        let sha=if isolated{
+            let sha=item.commit_sha.as_deref().ok_or("missing isolated delivery commit")?;
+            if !sha.bytes().all(|x|x.is_ascii_hexdigit())||sha.len()!=40||item.base_head.as_deref()!=Some(&s.base)||item.artifact_status.as_deref()!=Some("verified")||text(&s.path,&["rev-parse",&format!("{sha}^")])?!=s.base{return Err("unverified delivery commit or ancestry".into());}
+            let changed=safe_files(git(&s.path,&["diff","--name-only","-z",&s.base,sha])?)?;
+            if !changed.is_subset(&permitted){return Err("worker changed paths outside its fence".into());}
+            Some(sha)
+        }else{None};
+        for p in &t.write_paths{
+            let dest=model::target(&delivery_root,p)?;
+            fs::create_dir_all(dest.parent().ok_or("missing delivery parent")?).map_err(|e|e.to_string())?;
+            if let Some(sha)=sha{blob(&s.path,sha,p,&dest)?;}else{
+                let orig=model::target(&s.path,p)?;
+                if !orig.is_file(){return Err(format!("missing stage output {p}"));}
+                if fs::metadata(&orig).map_err(|e|e.to_string())?.len()>model::MAX_FILE_BYTES{return Err("output too large".into());}
+                fs::copy(&orig,&dest).map_err(|e|e.to_string())?;
+            }
+            let verified=model::artifact(&delivery_root,p)?;
+            deliveries.push(Delivery{path:p.clone(),source:dest,prior:s.before.get(p).ok_or("missing output precondition")?.clone(),sha256:verified.sha256,bytes:verified.bytes});
+        }
+    }
+    Ok(deliveries)
+}
+fn existing(path:&Path)->Res<Option<String>>{
+    if path.exists(){if !path.is_file(){return Err("output conflicts with non-file".into());}Ok(Some(model::hash_file(path)?))}else{Ok(None)}
+}
+/// Replay-safe: a crash halfway through a publication can be resumed only if each
+/// destination is exactly its preimage or exactly the verified delivery bytes.
+pub(super) fn publish(root:&Path,files:&[Delivery])->Res<Vec<Artifact>>{
+    let mut names=BTreeSet::new();
+    for d in files{
+        if !names.insert(d.path.to_lowercase()){return Err("duplicate delivery path".into());}
+        let dest=model::target(root,&d.path)?;
+        let actual=existing(&dest)?;
+        if actual!=d.prior&&actual.as_deref()!=Some(d.sha256.as_str()){return Err(format!("concurrent user edit preserved: {}",d.path));}
+        if model::hash_file(&d.source)?!=d.sha256{return Err("delivery blob changed after verification".into());}
+    }
+    for d in files{
+        let dest=model::target(root,&d.path)?;
+        if existing(&dest)?.as_deref()==Some(d.sha256.as_str()){continue;}
+        if existing(&dest)?!=d.prior{return Err(format!("concurrent user edit preserved: {}",d.path));}
+        let parent=dest.parent().ok_or("missing output parent")?;
+        fs::create_dir_all(parent).map_err(|e|e.to_string())?;
+        let mut temp=NamedTempFile::new_in(parent).map_err(|e|e.to_string())?;
+        let mut src=fs::File::open(&d.source).map_err(|e|e.to_string())?;
+        std::io::copy(&mut src,&mut temp).map_err(|e|e.to_string())?;
+        temp.flush().map_err(|e|e.to_string())?;temp.as_file().sync_all().map_err(|e|e.to_string())?;
+        if model::hash_file(temp.path())?!=d.sha256{return Err("file copy checksum mismatch".into());}
+        if existing(&dest)?!=d.prior{return Err(format!("concurrent user edit preserved: {}",d.path));}
+        temp.persist(&dest).map_err(|e|e.error.to_string())?;
+    }
+    files.iter().map(|d|model::artifact(root,&d.path)).collect()
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ fn task()->Task{Task{id:"x".into(),prompt:"write".into(),read_paths:vec!["input.txt".into()],write_paths:vec!["out.txt".into()],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None}}
+ #[test]
+ fn snapshot_non_git_and_dirty_workspace_independent(){let d=tempfile::tempdir().unwrap();let r=fs::canonicalize(d.path()).unwrap();fs::write(r.join("input.txt"),"one").unwrap();fs::write(r.join("unrelated.txt"),"leave me").unwrap();let s=snapshot(&r,&r.join(".mcp-trash/w1"),&[task()]).unwrap();assert!(s.path.join(".git").exists());assert!(!s.path.join("unrelated.txt").exists());assert!(!r.join(".git").exists());fs::write(s.path.join("out.txt"),"done").unwrap();let i=BatchCheckpointItem{id:"x".into(),..Default::default()};let ds=collect(&s,&[task()],&[i],false).unwrap();assert_eq!(publish(&r,&ds).unwrap().len(),1);assert_eq!(fs::read_to_string(r.join("out.txt")).unwrap(),"done");assert!(snapshot(&r,&r.join(".mcp-trash/w2"),&[task()]).is_ok());assert_eq!(fs::read_to_string(r.join("unrelated.txt")).unwrap(),"leave me");}
+ #[test]
+ fn two_parallel_commits_publish_without_changing_dirty_user_head(){
+  let d=tempfile::tempdir().unwrap();let r=d.path().join("project");fs::create_dir(&r).unwrap();let r=fs::canonicalize(r).unwrap();
+  git(&r,&["init","-q"]).unwrap();git(&r,&["config","user.name","fixture"]).unwrap();git(&r,&["config","user.email","fixture@invalid"]).unwrap();fs::write(r.join("input.txt"),"original").unwrap();git(&r,&["add","input.txt"]).unwrap();git(&r,&["commit","-qm","base"]).unwrap();let before=text(&r,&["rev-parse","HEAD"]).unwrap();fs::write(r.join("input.txt"),"dirty change").unwrap();
+  let mut a=task();a.id="one".into();a.write_paths=vec!["one.txt".into()];let mut b=task();b.id="two".into();b.write_paths=vec!["two.txt".into()];let tasks=vec![a,b];
+  let snap=snapshot(&r,&r.join(".mcp-trash/parallel"),&tasks).unwrap();let mut items=vec![];
+  for t in &tasks{
+   let wd=d.path().join(&t.id);let wds=wd.to_str().unwrap();
+   git(&snap.path,&["worktree","add","--detach",wds,&snap.base]).unwrap();
+   fs::write(wd.join(&t.write_paths[0]),format!("{} output",t.id)).unwrap();git(&wd,&["add","--",&t.write_paths[0]]).unwrap();git(&wd,&["commit","-qm","delivery"]).unwrap();
+   let sha=text(&wd,&["rev-parse","HEAD"]).unwrap();
+   items.push(BatchCheckpointItem{id:t.id.clone(),commit_sha:Some(sha),base_head:Some(snap.base.clone()),artifact_status:Some("verified".into()),..Default::default()});
+  }
+  let ds=collect(&snap,&tasks,&items,true).unwrap();assert_eq!(publish(&r,&ds).unwrap().len(),2);
+  assert_eq!(text(&r,&["rev-parse","HEAD"]).unwrap(),before);assert_eq!(fs::read_to_string(r.join("input.txt")).unwrap(),"dirty change");
+  assert!(snapshot(&r,&r.join(".mcp-trash/next-wave"),&tasks).is_ok());
+ }
+ #[test]
+ fn publish_conflict_and_replay(){let d=tempfile::tempdir().unwrap();let r=fs::canonicalize(d.path()).unwrap();let src=r.join("deliver");fs::write(&src,"new").unwrap();let ds=[Delivery{path:"out.txt".into(),source:src,prior:None,sha256:model::hash(b"new"),bytes:3}];assert!(publish(&r,&ds).is_ok());assert!(publish(&r,&ds).is_ok());fs::write(r.join("out.txt"),"user edit").unwrap();assert!(publish(&r,&ds).is_err());}
+}

@@ -1,0 +1,178 @@
+//! Validated Managed Lead plans and immutable output metadata.
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, path::{Path, PathBuf}, fs, io::{Read, Seek, SeekFrom}};
+use sha2::{Digest, Sha256};
+
+pub(super) type Res<T> = Result<T, String>;
+pub(super) const MAX_ROUNDS: u32 = 128;
+pub(super) const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub(super) const MAX_PLAN_BYTES: usize = 24 * 1024;
+pub(super) const MAX_PROMPT_BYTES: usize = 24 * 1024;
+
+pub(super) fn hash(bytes: &[u8]) -> String { Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect() }
+pub(super) fn hash_file(path: &Path) -> Res<String> {
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e|e.to_string())?.len() > MAX_FILE_BYTES { return Err("artifact exceeds 512 MiB".into()); }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 128 * 1024]; let mut bytes = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(|e|e.to_string())?;
+        if n == 0 { break; }
+        bytes += n as u64;
+        if bytes > MAX_FILE_BYTES { return Err("artifact exceeds 512 MiB".into()); }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b|format!("{b:02x}")).collect())
+}
+pub(super) fn valid_id(s:&str)->bool { !s.is_empty() && s.len()<=64 && s.bytes().all(|c| c.is_ascii_alphanumeric()||c==b'_'||c==b'-') }
+pub(super) fn rel(path:&str)->Res<PathBuf>{
+    if path.is_empty()||path.len()>512||path.starts_with('/')||path.contains('\\')||path.contains(':')||
+        path.chars().any(|c|c.is_control()||"*?[]{}<>|\"".contains(c)) { return Err(format!("invalid exact relative file path: {path}")); }
+    for piece in path.split('/') {
+        let lower=piece.to_ascii_lowercase();
+        let base=lower.split('.').next().unwrap_or("");
+        if piece.is_empty()||piece=="."||piece==".."||piece.ends_with(['.',' '])||
+          matches!(lower.as_str(),".git"|".mcp-trash"|".runtime"|"secret.key"|"lead.key"|"allowlist.toml"|"current-mcp-url.txt"|"current-lead-mcp-url.txt")||
+          matches!(base,"con"|"prn"|"aux"|"nul"|"com1"|"com2"|"com3"|"com4"|"com5"|"com6"|"com7"|"com8"|"com9"|"lpt1"|"lpt2"|"lpt3"|"lpt4"|"lpt5"|"lpt6"|"lpt7"|"lpt8"|"lpt9") {return Err(format!("protected or invalid component in {path}"));}
+    }
+    Ok(PathBuf::from(path))
+}
+pub(super) fn target(root:&Path, path:&str)->Res<PathBuf>{
+    let relative=rel(path)?;
+    let mut cur=root.to_owned();
+    for part in relative.components(){
+        cur.push(part);
+        match fs::symlink_metadata(&cur){
+            Ok(m)=>{
+                if m.file_type().is_symlink(){return Err("symlink path refused".into());}
+                let c=fs::canonicalize(&cur).map_err(|e|e.to_string())?;
+                if !c.starts_with(root){return Err("path escapes workspace".into());}
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.to_string())
+        }
+    }
+    Ok(cur)
+}
+pub(super) fn parse_json<T:serde::de::DeserializeOwned>(text:&str)->Res<T>{
+    let trimmed=text.trim();
+    let inner=if let Some(s)=trimmed.strip_prefix("\x60\x60\x60json").or_else(||trimmed.strip_prefix("\x60\x60\x60")){
+        s.strip_suffix("\x60\x60\x60").ok_or("unterminated JSON fence")?.trim()
+    }else{trimmed};
+    serde_json::from_str(inner).map_err(|e|format!("invalid structured Gemini response: {e}"))
+}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Task {
+    pub id:String,
+    pub prompt:String,
+    #[serde(default)] pub read_paths:Vec<String>,
+    #[serde(default)] pub write_paths:Vec<String>,
+    #[serde(default)] pub depends_on:Vec<String>,
+    #[serde(default)] pub acceptance_note:String,
+    #[serde(default)] pub acceptance_presets:Vec<String>,
+    #[serde(default)] pub timeout_sec:Option<u64>,
+}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Plan {
+    pub summary:String,
+    pub tasks:Vec<Task>,
+    pub campaign_complete:bool,
+    #[serde(default)] pub continuation:String,
+}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Review{
+    pub verdict:String,
+    pub summary:String,
+    #[serde(default)] pub repair_prompt:String,
+    #[serde(default)] pub write_paths:Vec<String>,
+}
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+pub(super) struct Artifact { pub path:String, pub sha256:String, pub bytes:u64 }
+pub(super) fn validate_plan(p:Plan,root:&Path)->Res<Plan>{
+    if serde_json::to_vec(&p).map_err(|e|e.to_string())?.len()>MAX_PLAN_BYTES{return Err("plan exceeds 24 KiB; use more campaign waves".into());}
+    if p.tasks.len()>12 || (p.tasks.is_empty()&&!p.campaign_complete) {return Err("a planning wave must have 1..12 tasks, or explicitly finish the campaign".into());}
+    if !p.campaign_complete&&p.continuation.trim().is_empty(){return Err("unfinished campaign requires a continuation".into());}
+    let mut ids=BTreeSet::new();
+    for t in &p.tasks{
+        if !valid_id(&t.id)||!ids.insert(t.id.clone())||t.prompt.trim().is_empty()||t.prompt.len()>12000||t.read_paths.len()>256||t.write_paths.len()>64{return Err("invalid task id, prompt, or file count".into());}
+        if t.timeout_sec.is_some_and(|v|!(60..=7200).contains(&v)){return Err("task timeout must be 60..7200 seconds".into());}
+        for paths in [&t.read_paths,&t.write_paths]{
+            let mut names=BTreeSet::new();
+            for path in paths{
+                target(root,path)?;
+                if !names.insert(path.to_lowercase()){return Err("duplicate exact paths".into());}
+            }
+        }
+        if t.acceptance_presets.len()>4||t.acceptance_presets.iter().any(|s|!s.strip_prefix("preset:").is_some_and(valid_id)) {return Err("only existing named operator presets are allowed".into());}
+    }
+    let mut done=BTreeSet::new();
+    while done.len()<p.tasks.len(){
+        let before=done.len();
+        for t in &p.tasks {if t.depends_on.iter().all(|d|done.contains(d)){done.insert(t.id.clone());}}
+        if done.len()==before{return Err("plan dependency cycle or missing dependency".into());}
+    }
+    Ok(p)
+}
+pub(super) fn wave(p:&Plan,done:&BTreeSet<String>,cap:usize)->Vec<Task>{
+    let mut out:Vec<Task>=vec![];let mut used=BTreeSet::new();
+    for t in &p.tasks{
+        if done.contains(&t.id)||!t.depends_on.iter().all(|d|done.contains(d)){continue;}
+        if let Some(first)=out.first(){if first.write_paths.is_empty()!=t.write_paths.is_empty(){continue;}}
+        let paths:BTreeSet<String>=t.write_paths.iter().map(|p|p.to_lowercase()).collect();
+        let reads:BTreeSet<String>=t.read_paths.iter().map(|p|p.to_lowercase()).collect();
+        if !paths.is_disjoint(&used) || !reads.is_disjoint(&used) || out.iter().any(|a| a.read_paths.iter().any(|r|paths.contains(&r.to_lowercase()))) {continue;}
+        used.extend(paths);out.push(t.clone());if out.len()==cap{break;}
+    }
+    out
+}
+pub(super) fn validate_review(r:Review,allowed:&[String])->Res<Review>{
+    if !matches!(r.verdict.as_str(),"pass"|"revise"|"blocked")||r.summary.trim().is_empty(){return Err("invalid independent review verdict".into());}
+    if r.verdict=="revise"&&(r.repair_prompt.trim().is_empty()||r.write_paths.is_empty()||r.write_paths.iter().any(|p|!allowed.contains(p))){return Err("repair exceeds task's original file scope or lacks clear instruction".into());}
+    Ok(r)
+}
+pub(super) fn artifact(root:&Path,path:&str)->Res<Artifact>{
+    let f=target(root,path)?;
+    let m=fs::metadata(&f).map_err(|e|e.to_string())?;
+    if !m.is_file(){return Err(format!("missing output {path}"))}
+    if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")){
+        let mut reader=fs::File::open(&f).map_err(|e|e.to_string())?;
+        let mut head=[0u8;5];reader.read_exact(&mut head).map_err(|_|"invalid PDF header".to_string())?;
+        if &head!=b"%PDF-"{return Err(format!("not a valid PDF: {path}"));}
+        let tail_len=m.len().min(4096);reader.seek(SeekFrom::End(-(tail_len as i64))).map_err(|e|e.to_string())?;
+        let mut tail=vec![];reader.read_to_end(&mut tail).map_err(|e|e.to_string())?;
+        if !tail.windows(5).any(|w|w==b"%%EOF"){return Err(format!("PDF EOF missing: {path}"));}
+        // pdfinfo performs an independent parser check if installed. Fail closed if unavailable.
+        let mut output=tempfile::tempfile().map_err(|e|e.to_string())?;
+        let mut cmd=std::process::Command::new("pdfinfo");
+        cmd.arg(gemlatch::sandbox::strip_verbatim_prefix(&f)).stdout(output.try_clone().map_err(|e|e.to_string())?).stderr(std::process::Stdio::null());
+        #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
+        let mut child=cmd.spawn().map_err(|_|"PDF parser pdfinfo not available; cannot certify PDF output".to_string())?;
+        let start=std::time::Instant::now();let status=loop{
+          if let Some(st)=child.try_wait().map_err(|e|e.to_string())?{break st;}
+          if start.elapsed()>std::time::Duration::from_secs(20){let _=child.kill();let _=child.wait();return Err("PDF parser timed out".into());}
+          std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        output.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;let mut bytes=vec![];output.take(65536).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+        if !status.success()||!String::from_utf8_lossy(&bytes).lines().any(|l|l.starts_with("Pages:")&&l.split(':').nth(1).and_then(|v|v.trim().parse::<u64>().ok()).is_some_and(|n|n>0)) {return Err(format!("PDF parser rejected {path}"));}
+    }
+    Ok(Artifact{path:path.into(),sha256:hash_file(&f)?,bytes:m.len()})
+}
+pub(super) const PLANNER:&str="You are Gemini Lead. Inspect ORIGINAL workspace using read-only MCP. The host merely forwards the user request. Plan up to 12 coarse-grained tasks for the NEXT campaign round. A campaign may have many rounds. Return ONLY JSON inside the required nonce: {\"summary\":\"round goal\",\"tasks\":[{\"id\":\"unique\",\"prompt\":\"worker instruction\",\"read_paths\":[\"exact existing input file\"],\"write_paths\":[\"exact output file\"],\"depends_on\":[],\"acceptance_note\":\"objective verification\",\"timeout_sec\":1800}],\"campaign_complete\":false,\"continuation\":\"remaining scope, follow-up next round\"}. Mark campaign_complete true only if this round will finish the ENTIRE user request; if no remaining work, tasks may be empty. Include all EXACT existing input files a writer requires: its isolated snapshot contains ONLY those files and existing declared output files. No absolute paths/globs, no protected files. Independent tasks use disjoint write scopes; dependent tasks explicitly list dependencies. Use document/chapters, never page-at-a-time. Large binary rendering can be a separate task; do not fabricate PDFs. Respect previous verified deliveries; do not redo them. User request:";
+pub(super) const REVIEWER:&str="You are an independent Gemini Reviewer. Inspect actual delivered files in original workspace and compare the input, assigned task, and user requirements. Do not edit. Return ONLY JSON inside required nonce: {\"verdict\":\"pass|revise|blocked\",\"summary\":\"specific verified facts\",\"repair_prompt\":\"if revise, exact correction\",\"write_paths\":[\"original exact paths only\"]}. Do not pass based solely on worker claims.";
+pub(super) fn task_json(t:&Task,prompt:String,isolate:bool,default_timeout:u64)->Value{
+    let write=!t.write_paths.is_empty();
+    let mut v=json!({"id":t.id,"prompt":prompt,"template":if write{"build"}else{"recon"},"access":if write{"write"}else{"read_only"},"isolate":isolate&&write,"timeout_sec":t.timeout_sec.unwrap_or(default_timeout),"acceptance_note":if t.acceptance_note.is_empty(){vec![]}else{vec![t.acceptance_note.clone()]}});
+    if write {v["allow_write"]=json!(t.write_paths);if !t.acceptance_presets.is_empty(){v["acceptance"]=json!(t.acceptance_presets);}}
+    v
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test]fn paths_and_invalid_pdf(){let d=tempfile::tempdir().unwrap();let r=fs::canonicalize(d.path()).unwrap();assert!(target(&r,"../x").is_err());assert!(rel("C:/x").is_err());assert!(rel("x/.git/y").is_err());fs::write(r.join("x.pdf"),"not a pdf").unwrap();assert!(artifact(&r,"x.pdf").is_err());}
+ #[test]fn invalid_review_scope(){let r=Review{verdict:"revise".into(),summary:"bad".into(),repair_prompt:"fix".into(),write_paths:vec!["secret".into()]};assert!(validate_review(r,&["output".into()]).is_err());}
+ #[test]fn wave_respects_write_read_conflicts(){let t=|id:&str,r:&str,w:&str|Task{id:id.into(),prompt:"x".into(),read_paths:vec![r.into()],write_paths:vec![w.into()],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};let p=Plan{summary:"p".into(),tasks:vec![t("a","r","a"),t("b","a","b"),t("c","r","c")],campaign_complete:true,continuation:String::new()};assert_eq!(wave(&p,&BTreeSet::new(),4).iter().map(|x|x.id.as_str()).collect::<Vec<_>>(),vec!["a","c"]);}
+}

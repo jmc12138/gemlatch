@@ -102,6 +102,8 @@ pub(super) fn parse_read_root_arg(raw: &str) -> Result<gemlatch::sandbox::ReadRo
 
 #[derive(Subcommand)]
 pub(super) enum Commands {
+    /// Native managed Gemini Lead MCP stdio client. Gateway owns Job and Campaign state.
+    JobMcp { #[arg(long, default_value_t = 3006)] port: u16 },
     /// Delegate a task to Gemini Web via local Chrome CDP and block until completion.
     Delegate(Box<DelegateArgs>),
     /// Wait for a delegated task and print its compact report.
@@ -151,7 +153,7 @@ pub(super) struct InstallRuleArgs {
     pub(super) scope: Option<RuleScope>,
     /// `hybrid` (default) installs a concise resident rule plus the full on-demand SKILL.md.
     /// `always_on` keeps the legacy full rule; `skill` installs only the on-demand skill.
-    #[arg(long, value_enum, default_value_t = RuleMode::Hybrid)]
+    #[arg(long, value_enum, default_value_t = RuleMode::ManagedLead)]
     pub(super) mode: RuleMode,
     /// Project directory for project scope (defaults to the working directory).
     #[arg(long)]

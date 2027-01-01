@@ -1,0 +1,554 @@
+//! Native Rust managed Gemini Lead: one gateway, one durable queue, existing batch engine.
+#[path = "jobs/model.rs"]
+mod model;
+#[path = "jobs/staging.rs"]
+mod staging;
+use super::server::{LocalAppState, WorkspaceManager};
+use axum::{Router, Json, extract::State, routing::post, http::StatusCode, response::{IntoResponse,Response}};
+use gemlatch::{runtime_state::{RuntimeState,BatchCheckpoint,BatchCheckpointItem},local_http::post_json};
+use model::{Artifact,Plan,Task,Review,Res};
+use serde::{Serialize,Deserialize};
+use serde_json::{Value,json};
+use staging::{Snapshot,Delivery};
+use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},sync::{Arc,Mutex},fs,io::{Read,Write},time::{Duration,SystemTime,UNIX_EPOCH}};
+use tokio::sync::{watch,Notify};
+use tokio_util::sync::CancellationToken;
+
+fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()}
+fn terminal(s:&str)->bool{matches!(s,"completed"|"cancelled"|"failed"|"paused")}
+fn batch_terminal(s:&str)->bool{matches!(s,"completed"|"partial"|"failed"|"aborted"|"cancelled")}
+fn confirmed_complete(i:&BatchCheckpointItem)->bool{i.status=="completed"&&i.exit_code==Some(0)}
+fn retryable_unsent(i:&BatchCheckpointItem)->bool{
+ i.send_phase=="not_sent"&&!matches!(i.exit_reason.as_deref(),Some("needs_human"|"rate_limited"|"needs_input"|"gate_mismatch"|"approval_required"))
+}
+fn safe_partial(cp:&BatchCheckpoint)->bool{
+ !cp.items.is_empty()&&cp.items.iter().any(|i|!confirmed_complete(i))&&cp.items.iter().all(|i|confirmed_complete(i)||retryable_unsent(i))&&
+ !cp.paused_reason.as_deref().is_some_and(|p|["captcha","approval","cooldown","rate limit","human input"].iter().any(|word|p.to_lowercase().contains(word)))
+}
+fn combine(stage:&Stage,mut cp:BatchCheckpoint)->Res<BatchCheckpoint>{
+ let mut found=BTreeSet::new();
+ let mut combined=stage.preserved.clone();
+ combined.extend(cp.items);
+ if combined.iter().any(|i|!found.insert(i.id.clone())){return Err("duplicate child identity in recovered stage".into());}
+ cp.items=combined;Ok(cp)
+}
+fn valid_job(id:&str)->bool{id.len()==22&&id.starts_with("j_")&&id[2..].bytes().all(|c|c.is_ascii_hexdigit())}
+fn bounded(s:&str,n:usize)->String{if s.len()<=n{s.into()}else{s[..s.floor_char_boundary(n)].into()}}
+fn read_json<T:serde::de::DeserializeOwned>(p:&Path)->Res<T>{
+ let mut f=fs::File::open(p).map_err(|e|e.to_string())?;let mut b=vec![];Read::by_ref(&mut f).take(16*1024*1024+1).read_to_end(&mut b).map_err(|e|e.to_string())?;
+ if b.len()>16*1024*1024{return Err("job state/report too large".into());}serde_json::from_slice(&b).map_err(|e|e.to_string())
+}
+fn atomic(p:&Path,v:&impl Serialize)->Res<()>{
+ let parent=p.parent().ok_or("missing state parent")?;let parent=gemlatch::runtime_state::make_directory(parent).map_err(|e|e.to_string())?;
+ let b=serde_json::to_vec(v).map_err(|e|e.to_string())?;if b.len()>16*1024*1024{return Err("job state budget exceeded".into());}
+ let mut f=tempfile::NamedTempFile::new_in(&parent).map_err(|e|e.to_string())?;f.write_all(&b).map_err(|e|e.to_string())?;f.as_file().sync_all().map_err(|e|e.to_string())?;f.persist(p).map_err(|e|e.error.to_string())?;Ok(())
+}
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitArgs{
+ prompt:String,workspace:Option<PathBuf>,idempotency_key:Option<String>,
+ #[serde(default="parallel_default")]max_parallel:usize,
+ #[serde(default="round_default")]max_rounds:u32,
+ #[serde(default="timeout_default")]task_timeout_sec:u64,
+ #[serde(default)]expected_outputs:Vec<String>,
+}
+fn parallel_default()->usize{4}fn round_default()->u32{64}fn timeout_default()->u64{1800}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+struct Request{prompt:String,workspace:PathBuf,max_parallel:usize,max_rounds:u32,task_timeout_sec:u64,expected_outputs:Vec<String>}
+#[derive(Clone,Debug,Default,Serialize,Deserialize)]
+struct Stage{batch_id:String,request_hash:String,workspace:PathBuf,attempt:u32,done:bool,reports:Vec<Report>,progress:Value,#[serde(default)]preserved:Vec<BatchCheckpointItem>}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+struct Report{id:String,task_id:String,report_path:PathBuf,summary:String,web_model:Option<String>}
+#[derive(Clone,Debug,Default,Serialize,Deserialize)]
+struct Work{snapshot:Option<Snapshot>,deliveries:Option<Vec<Delivery>>,published:bool,reports:Vec<Report>}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+struct Job{
+ schema_version:u32,job_id:String,request:Request,status:String,revision:u64,created_at:u64,updated_at:u64,
+ #[serde(default)]cancel_requested:bool,
+ #[serde(default)]retry_unsent:bool,
+ #[serde(default)]prior_root:Option<PathBuf>,
+ #[serde(default)]workspace_restore:Option<String>,
+ #[serde(default)]active_stage:Option<String>,#[serde(default)]error:Option<String>,
+ #[serde(default)]round:u32,#[serde(default)]wave:u32,#[serde(default)]plan:Option<Plan>,
+ #[serde(default)]done_tasks:BTreeSet<String>,#[serde(default)]stages:BTreeMap<String,Stage>,
+ #[serde(default)]works:BTreeMap<String,Work>,#[serde(default)]artifacts:BTreeMap<String,Artifact>,
+ #[serde(default)]round_history:Vec<String>,#[serde(default)]reviews:BTreeMap<String,Review>,
+ #[serde(default)]final_review:Option<Review>,
+}
+impl Job{
+ fn status(&self)->Value{json!({"job_id":self.job_id,"schema_version":self.schema_version,"mode":"gemini_lead","engine":"rust_native","status":self.status,"revision":self.revision,"workspace":self.request.workspace,"round":self.round,"wave":self.wave,"active_stage":self.active_stage,"progress":self.active_stage.as_ref().and_then(|s|self.stages.get(s)).map(|s|&s.progress),"cancel_requested":self.cancel_requested,"error":self.error,"artifacts_count":self.artifacts.len(),"completed_tasks_in_round":self.done_tasks.len(),"created_at":self.created_at,"updated_at":self.updated_at,"workspace_restore":self.workspace_restore})}
+}
+#[derive(Default)]struct Owner{job:Option<String>,batch:Option<String>}
+pub(super) struct JobEngine{
+ manager:Arc<WorkspaceManager>,runtime:Arc<RuntimeState>,port:u16,store:PathBuf,
+ lock:Mutex<()>,owner:Mutex<Owner>,change:watch::Sender<u64>,wake:Notify,shutdown:CancellationToken,
+}
+impl JobEngine{
+ pub(super) fn new(manager:Arc<WorkspaceManager>,port:u16,shutdown:CancellationToken)->Res<Arc<Self>>{
+  let runtime=manager.runtime.clone().ok_or("managed runtime unavailable")?;
+  let store=runtime.reports().parent().ok_or("runtime parent missing")?.join("jobs");
+  let store=gemlatch::runtime_state::make_directory(&store).map_err(|e|e.to_string())?;
+  let e=Arc::new(Self{manager,runtime,port,store,lock:Mutex::new(()),owner:Mutex::new(Owner::default()),change:watch::channel(0).0,wake:Notify::new(),shutdown});
+  let runner=e.clone();tokio::spawn(async move{runner.run_loop().await;});Ok(e)
+ }
+ fn path(&self,id:&str)->Res<PathBuf>{
+  if !valid_job(id){return Err("invalid job id".into());}
+  let dir=self.store.join(id);
+  if dir.exists()&&!fs::canonicalize(&dir).map_err(|e|e.to_string())?.starts_with(&self.store){return Err("job path escapes store".into());}
+  Ok(dir.join("state.json"))
+ }
+ fn read(&self,id:&str)->Res<Job>{let p=self.path(id)?;let v:Value=read_json(&p)?;if v.get("schema_version").and_then(Value::as_u64)!=Some(2){return Err("legacy Python job history is read-only; use job_result".into())};let j:Job=serde_json::from_value(v).map_err(|e|e.to_string())?;if j.job_id!=id{return Err("job identity mismatch".into());}Ok(j)}
+ fn save(&self,j:&mut Job)->Res<()>{
+  let _lock=self.lock.lock().map_err(|_|"job store lock poisoned")?;
+  let p=self.path(&j.job_id)?;
+  if p.exists(){let disk=self.read(&j.job_id)?;j.cancel_requested|=disk.cancel_requested;j.revision=j.revision.max(disk.revision);if disk.status=="cancelled"&&j.status!="cancelled"{return Err("job cancelled".into());}}
+  j.revision=j.revision.saturating_add(1);j.updated_at=now();atomic(&p,j)?;
+  self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(())
+ }
+ fn status_value(&self,id:&str)->Res<Value>{
+  let raw:Value=read_json(&self.path(id)?)?;
+  if raw.get("schema_version").and_then(Value::as_u64)==Some(2){Ok(self.read(id)?.status())}
+  else{Ok(json!({"job_id":raw.get("job_id"),"status":raw.get("status"),"mode":"gemini_lead","engine":"legacy_python_history","read_only":true,"review":raw.get("review"),"artifacts":raw.get("artifacts")}))}
+ }
+ fn list(&self)->Res<Vec<Value>>{
+  let mut v=vec![];
+  for e in fs::read_dir(&self.store).map_err(|e|e.to_string())?{
+   let e=e.map_err(|e|e.to_string())?;let id=e.file_name().to_string_lossy().to_string();
+   if valid_job(&id)&&e.file_type().map_err(|e|e.to_string())?.is_dir(){
+    if let Ok(s)=self.status_value(&id){v.push(s);}
+   }
+  }
+  v.sort_by_key(|x|x["created_at"].as_u64().unwrap_or(0));Ok(v)
+ }
+ pub(super) fn active(&self)->bool{self.owner.lock().expect("job owner lock").job.is_some()}
+ pub(super) fn permits_batch(&self,id:Option<&str>)->bool{
+  let owner=self.owner.lock().expect("job owner lock");owner.job.is_none()||id.is_some()&&owner.batch.as_deref()==id
+ }
+ fn set_batch(&self,id:Option<String>){self.owner.lock().expect("job owner lock").batch=id;}
+ fn operator_allows(&self,root:&Path)->bool{
+  let current=self.manager.current_tools().root().to_path_buf();
+  if root==current{return true}
+  let policy=self.runtime.reports().parent().and_then(Path::parent).map(|p|p.join("managed-lead-settings.json"));
+  let Some(p)=policy else{return false};let Ok(v)=read_json::<Value>(&p)else{return false};
+  v.get("allowed_workspace_roots").and_then(Value::as_array).is_some_and(|a|a.iter().filter_map(Value::as_str).filter_map(|p|fs::canonicalize(p).ok()).any(|p|root.starts_with(p)))
+ }
+ fn submit(&self,args:SubmitArgs)->Res<Value>{
+  if args.prompt.trim().is_empty()||args.prompt.len()>model::MAX_PROMPT_BYTES||!(1..=4).contains(&args.max_parallel)||!(1..=model::MAX_ROUNDS).contains(&args.max_rounds)||!(60..=7200).contains(&args.task_timeout_sec){return Err("invalid prompt, concurrency, campaign round budget, or task timeout".into());}
+  if args.idempotency_key.as_ref().is_some_and(|s|s.is_empty()||s.len()>180||s.chars().any(char::is_control)){return Err("invalid idempotency key".into());}
+  let id=if let Some(k)=&args.idempotency_key{format!("j_{}",&model::hash(k.as_bytes())[..20])}else{format!("j_{}",&model::hash(format!("{}-{}-{:?}",args.prompt,now(),SystemTime::now()).as_bytes())[..20])};
+  let _lock=self.lock.lock().map_err(|_|"job store lock poisoned")?;
+  let path=self.path(&id)?;
+  let old=if path.exists(){Some(self.read(&id)?)}else{None};
+  let workspace=if let Some(ws)=args.workspace {fs::canonicalize(ws).map_err(|e|e.to_string())?}else if let Some(o)=&old{o.request.workspace.clone()}else if self.active()||self.manager.current_tools().task_bus().is_some_and(|b|b.active_task_count()>0){return Err("explicit workspace required while gateway is busy".into())}else{self.manager.current_tools().root().to_path_buf()};
+  if !workspace.is_dir()||(!self.operator_allows(&workspace)&&old.is_none()){return Err("workspace not in operator-authorized job roots".into());}
+  for p in &args.expected_outputs{model::target(&workspace,p)?;}
+  let req=Request{prompt:args.prompt,workspace,max_parallel:args.max_parallel,max_rounds:args.max_rounds,task_timeout_sec:args.task_timeout_sec,expected_outputs:args.expected_outputs};
+  if let Some(o)=old{if o.request!=req{return Err("idempotency key reused with different request".into());}if !terminal(&o.status){self.wake.notify_one();}return Ok(o.status())}
+  let j=Job{schema_version:2,job_id:id,request:req,status:"queued".into(),revision:1,created_at:now(),updated_at:now(),cancel_requested:false,retry_unsent:false,prior_root:None,workspace_restore:None,active_stage:None,error:None,round:0,wave:0,plan:None,done_tasks:BTreeSet::new(),stages:BTreeMap::new(),works:BTreeMap::new(),artifacts:BTreeMap::new(),round_history:vec![],reviews:BTreeMap::new(),final_review:None};
+  atomic(&path,&j)?;self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
+ }
+ fn cancel(&self,id:&str)->Res<Value>{
+  let _lock=self.lock.lock().map_err(|_|"job store lock poisoned")?;let mut j=self.read(id)?;
+  if matches!(j.status.as_str(),"completed"|"cancelled"){return Ok(j.status());}
+  j.cancel_requested=true;
+  // A queued job cannot own any gateway child; cancel immediately. For a paused/running job reconcile exact child first.
+  if j.active_stage.is_none()&&j.status=="queued"{j.status="cancelled".into();}else{j.status="cancelling".into();}
+  j.revision+=1;j.updated_at=now();atomic(&self.path(id)?,&j)?;self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
+ }
+ fn resume_preview(&self,j:&Job)->Res<(bool,String)>{
+  if j.cancel_requested||!matches!(j.status.as_str(),"paused"|"failed"){return Ok((false,"only paused/failed, non-cancelled native jobs can resume".into()));}
+  if let Some(s)=j.active_stage.as_ref().and_then(|name|j.stages.get(name)){
+   if let Some(cp)=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?{
+    if cp.status=="completed"||matches!(cp.status.as_str(),"queued"|"running"){return Ok((true,"reattach the same batch; never resend delivered work".into()));}
+    if safe_partial(&cp){return Ok((true,"preserve successful items and retry only provably unsent items after verified cancellation".into()));}
+    return Ok((false,"child batch contains sent/completed/ambiguous items; recover exact existing batch first, no replay".into()));
+   }
+  }
+  Ok((true,"no submitted child requiring replay; continue from persisted checkpoint".into()))
+ }
+ fn resume(&self,id:&str,dry_run:bool,revision:Option<u64>)->Res<Value>{
+  let _lock=self.lock.lock().map_err(|_|"job store lock poisoned")?;let mut j=self.read(id)?;
+  if self.owner.lock().expect("job owner lock").job.as_deref()==Some(id){return Err("job runner is still reconciling; wait before resuming".into());}
+  let (allowed,reason)=self.resume_preview(&j)?;
+  if dry_run{return Ok(json!({"job_id":id,"revision":j.revision,"dry_run":true,"allowed":allowed,"reason":reason}));}
+  if !allowed||revision!=Some(j.revision){return Err(format!("resume refused: {reason}; obtain current dry-run revision"));}
+  // A terminal child with unsent tasks is handled by run_stage after the old child has been cancelled.
+  j.status="queued".into();j.error=None;j.retry_unsent=true;j.revision+=1;j.updated_at=now();atomic(&self.path(id)?,&j)?;
+  self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
+ }
+ async fn wait(&self,id:&str,after:Option<u64>,timeout_ms:u64)->Res<Value>{
+  let mut change=self.change.subscribe();let first=self.status_value(id)?;let baseline=after.or(first["revision"].as_u64());
+  let deadline=tokio::time::Instant::now()+Duration::from_millis(timeout_ms.min(90_000));
+  loop{
+   let s=self.status_value(id)?;
+   if s["status"].as_str().is_some_and(terminal)||s["revision"].as_u64()!=baseline||tokio::time::Instant::now()>=deadline{return Ok(s);}
+   if tokio::time::timeout_at(deadline,change.changed()).await.is_err(){return self.status_value(id);}
+  }
+ }
+ fn result(&self,id:&str)->Res<Value>{
+  let raw:Value=read_json(&self.path(id)?)?;
+  if raw.get("schema_version").and_then(Value::as_u64)!=Some(2){return self.status_value(id);}
+  let j=self.read(id)?;let mut s=j.status();
+  s["artifacts"]=json!(j.artifacts.values().collect::<Vec<_>>());
+  s["round_history"]=json!(j.round_history);
+  s["review"]=json!(j.final_review);
+  s["reports"]=json!(j.stages.values().flat_map(|v|v.reports.iter()).map(|r|json!({"id":r.id,"task_id":r.task_id,"report_path":r.report_path,"web_model":r.web_model,"summary":bounded(&r.summary,1000)})).collect::<Vec<_>>());
+  Ok(s)
+ }
+ async fn run_loop(self:Arc<Self>){
+  // The listener starts serving immediately after app construction.
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  loop{
+   if self.shutdown.is_cancelled(){return;}
+   let next=self.list().ok().and_then(|v|v.into_iter().find(|s|s["engine"]=="rust_native"&&!s["status"].as_str().is_some_and(terminal))).and_then(|s|s["job_id"].as_str().map(str::to_owned));
+   if let Some(id)=next{
+    let Ok(mut j)=self.read(&id)else{continue};
+    {let mut owner=self.owner.lock().expect("job owner lock");owner.job=Some(id.clone());owner.batch=None;}
+    let res=self.run_job(&mut j).await;
+    if self.shutdown.is_cancelled(){return;}
+    if let Err(e)=res{
+     if self.read(&id).is_ok_and(|d|d.cancel_requested){
+      match self.cancel_child(&mut j).await{Ok(())=>{j.status="cancelled".into();j.error=None;},Err(err)=>{j.status="paused".into();j.error=Some(format!("cancellation unconfirmed: {err}"));}}
+     }else{j.status="paused".into();j.error=Some(bounded(&e,1200));}
+     let _=self.save(&mut j);
+    }
+    self.restore(&mut j).await;
+    {let mut owner=self.owner.lock().expect("job owner lock");owner.job=None;owner.batch=None;}
+    continue
+   }
+   tokio::select!{_ = self.wake.notified()=>{},_ = self.shutdown.cancelled()=>return}
+  }
+ }
+ fn check_cancel(&self,j:&Job)->Res<()>{
+  if self.shutdown.is_cancelled(){return Err("gateway shutting down".into());}
+  if self.read(&j.job_id)?.cancel_requested{return Err("job cancellation requested".into());}Ok(())
+ }
+ fn active_batches(&self,exclude:Option<&str>)->Res<bool>{
+  let v=self.runtime.list_batch_summaries().map_err(|e|e.to_string())?;
+  Ok(v.iter().filter_map(|cp|serde_json::to_value(cp).ok()).any(|cp|cp["batch_id"].as_str()!=exclude&&matches!(cp["status"].as_str(),Some("queued"|"running"|"resuming"))))
+ }
+ async fn ensure_workspace(&self,j:&mut Job,root:&Path)->Res<()>{
+  self.check_cancel(j)?;
+  if j.prior_root.is_none(){j.prior_root=Some(self.manager.current_tools().root().to_path_buf());self.save(j)?;}
+  let mut rx=self.runtime.subscribe_batch_changes();
+  let deadline=tokio::time::Instant::now()+Duration::from_secs(120);
+  loop{
+   self.check_cancel(j)?;
+   let active=j.active_stage.as_ref().and_then(|x|j.stages.get(x)).map(|s|s.batch_id.as_str());
+   let tools=self.manager.current_tools();let idle=tools.task_bus().is_none_or(|b|b.active_task_count()==0&&b.in_flight_calls()==0);
+   if idle&&!self.active_batches(active)?{
+    if tools.root()==root{return Ok(())}
+    if let Ok(_)=self.manager.switch_root(root).await{return Ok(())}
+   }
+   if tokio::time::Instant::now()>=deadline{return Err("shared gateway busy; other tasks were preserved".into())}
+   tokio::select!{_ = self.shutdown.cancelled()=>return Err("gateway shutting down".into()),_ = tokio::time::timeout(Duration::from_secs(3),rx.changed())=>{}}
+  }
+ }
+ async fn restore(&self,j:&mut Job){
+  let Some(prior)=j.prior_root.clone()else{return};
+  if self.manager.current_tools().root()==prior{return;}
+  let current=self.manager.current_tools();let idle=current.task_bus().is_none_or(|b|b.active_task_count()==0&&b.in_flight_calls()==0);
+  let result=if idle&&self.active_batches(None).ok()==Some(false){self.manager.switch_root(&prior).await.is_ok()}else{false};
+  j.workspace_restore=Some(if result{"restored"}else{"left unchanged: active work or workspace switch rejected"}.into());let _=self.save(j);
+ }
+ async fn cancel_child(&self,j:&mut Job)->Res<()>{
+  if let Some(name)=&j.active_stage{if let Some(s)=j.stages.get(name){let id=s.batch_id.clone();if let Some(cp)=self.runtime.batch_progress(&id).map_err(|e|e.to_string())?{if !batch_terminal(&cp.status){let _:Value=post_json(self.port,&format!("/local/batches/{id}/cancel"),&json!({"abort_inflight":true,"cancelled_by":"local_host"}),Duration::from_secs(20)).await.map_err(|e|e.to_string())?;let mut rx=self.runtime.subscribe_batch_changes();let deadline=tokio::time::Instant::now()+Duration::from_secs(60);loop{let actual=self.runtime.batch_progress(&id).map_err(|e|e.to_string())?.ok_or("missing cancelled checkpoint")?;if batch_terminal(&actual.status){let ids:BTreeSet<_>=actual.items.iter().filter_map(|i|i.task_id.clone()).collect();let active=self.manager.current_tools().task_bus().map(|b|b.active_task_ids()).unwrap_or_default();let leases=self.runtime.all_leases().map_err(|e|e.to_string())?;if !active.iter().any(|id|ids.contains(id))&&!leases.iter().any(|l|ids.contains(&l.task_id)){break}}if tokio::time::Instant::now()>=deadline{return Err("child cancellation not terminal".into())}let _=tokio::time::timeout(Duration::from_secs(3),rx.changed()).await;}}}}}
+  Ok(())
+ }
+ fn report(&self,cp:&BatchCheckpoint,workspace:&Path)->Res<Vec<Report>>{
+  let mut out=vec![];
+  for i in &cp.items{
+   if i.status!="completed"||i.exit_code!=Some(0){return Err(format!("child {} not successful",i.id));}
+   let p=fs::canonicalize(i.report_path.as_ref().ok_or("missing full report path")?).map_err(|e|e.to_string())?;
+   let repo_reports=workspace.join(".mcp-trash/reports");let repo_reports=fs::canonicalize(repo_reports).unwrap_or_else(|_|workspace.join(".mcp-trash/reports"));
+   if !p.starts_with(self.runtime.reports())&&!p.starts_with(repo_reports){return Err("report outside managed report roots".into());}
+   let v:Value=read_json(&p)?;let tid=i.task_id.clone().ok_or("missing child ID")?;
+   if v["task_id"].as_str()!=Some(&tid)||v["exit_code"].as_i64()!=Some(0){return Err("child report identity/exit mismatch".into());}
+   out.push(Report{id:i.id.clone(),task_id:tid,report_path:p,summary:v["summary"].as_str().unwrap_or("").to_string(),web_model:v["web_model"].as_str().map(str::to_owned)});
+  }
+  Ok(out)
+ }
+ async fn stage(&self,j:&mut Job,name:&str,workspace:&Path,tasks:Vec<Value>,parallel:usize)->Res<(Vec<Report>,BatchCheckpoint)>{
+  self.check_cancel(j)?;
+  let request_hash=model::hash(&serde_json::to_vec(&tasks).map_err(|e|e.to_string())?);
+  let mut s=if let Some(s)=j.stages.get(name){if s.request_hash!=request_hash||s.workspace!=workspace{return Err("stage replay identity mismatch".into())}s.clone()}else{Stage{batch_id:format!("{}-{name}",j.job_id),request_hash,workspace:workspace.to_path_buf(),..Default::default()}};
+  if !model::valid_id(&s.batch_id){return Err("invalid child batch id".into())}
+  if s.done{let cp=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?.ok_or("completed stage checkpoint missing")?;return Ok((s.reports.clone(),combine(&s,cp)?));}
+  j.active_stage=Some(name.into());j.status=if name.contains("review"){"reviewing"}else if name.contains("plan"){"planning"}else{"executing"}.into();j.stages.insert(name.into(),s.clone());self.save(j)?;
+  self.set_batch(Some(s.batch_id.clone()));
+  let mut prior=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?;
+  if let Some(cp)=&prior{
+   if (cp.status=="paused"||batch_terminal(&cp.status))&&cp.status!="completed"&&safe_partial(cp)&&j.retry_unsent{
+    // Only explicit resume or the confirmed original unsent checkpoint may create another child.
+    let old=s.batch_id.clone();
+    if cp.status=="paused"{let _:Value=post_json(self.port,&format!("/local/batches/{old}/cancel"),&json!({"abort_inflight":true,"cancelled_by":"local_host"}),Duration::from_secs(20)).await.map_err(|e|e.to_string())?;}
+    let cancelled=self.runtime.batch_progress(&old).map_err(|e|e.to_string())?.ok_or("missing old batch")?;
+    if !batch_terminal(&cancelled.status)||!safe_partial(&cancelled){return Err("old child not safely cancelled; do not re-dispatch".into());}
+    s.preserved.extend(cancelled.items.into_iter().filter(confirmed_complete));
+    s.attempt+=1;if s.attempt>3{return Err("safe child retry budget exhausted".into())}
+    s.batch_id=format!("{}-{name}-r{}",j.job_id,s.attempt);
+    if !model::valid_id(&s.batch_id){return Err("retry batch id too long".into());}
+    j.retry_unsent=false;self.set_batch(Some(s.batch_id.clone()));j.stages.insert(name.into(),s.clone());self.save(j)?;prior=None;
+   }
+  }
+  if prior.is_none()||prior.as_ref().is_some_and(|p|p.status=="queued"&&p.scheduler_pid.is_none()&&p.items.iter().all(|i|i.send_phase=="not_sent")){
+   self.ensure_workspace(j,workspace).await?;
+   self.check_cancel(j)?;
+   let already:BTreeSet<&str>=s.preserved.iter().map(|i|i.id.as_str()).collect();let remaining:Vec<_>=tasks.iter().filter(|t|t["id"].as_str().is_some_and(|id|!already.contains(id))).cloned().collect();
+   if remaining.is_empty(){return Err("resume has no unexecuted task; inspect prior checkpoint".into());}
+   let manifest=json!({"batch_id":s.batch_id,"max_parallel":parallel.min(remaining.len()),"stop_on_error":true,"workspace_root":workspace,"tasks":remaining});
+   let req=json!({"manifest":manifest,"max_parallel":manifest["max_parallel"],"workspace_root":workspace,"idempotency_key":s.batch_id,"origin":"local_host","stop_on_error":true});
+   match post_json::<Value>(self.port,"/local/batches:submit",&req,Duration::from_secs(30)).await{
+    Ok(v)=>{if v["batch_id"].as_str()!=Some(s.batch_id.as_str()){return Err("gateway returned unrelated duplicate batch; no adoption".into());}},
+    Err(e)=>{if self.runtime.batch_progress(&s.batch_id).map_err(|err|err.to_string())?.is_none(){return Err(format!("batch admission unconfirmed: {e}"));}}
+   }
+  }
+  let mut changes=self.runtime.subscribe_batch_changes();let mut jchanges=self.change.subscribe();
+  let deadline=tokio::time::Instant::now()+Duration::from_secs(86400);
+  let mut observed=Value::Null;
+  loop{
+   self.check_cancel(j)?;
+   let cp=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?.ok_or("batch checkpoint disappeared")?;
+   if cp.workspace_root.as_ref().is_some_and(|p|fs::canonicalize(p).ok().as_deref()!=Some(workspace)){return Err("batch workspace mismatch".into());}
+   let slim=json!({"batch_id":cp.batch_id,"status":cp.status,"items":cp.items.iter().map(|i|json!({"id":i.id,"status":i.status,"task_id":i.task_id,"send_phase":i.send_phase,"exit_reason":i.exit_reason})).collect::<Vec<_>>()});
+   if slim!=observed{s.progress=slim.clone();j.stages.insert(name.into(),s.clone());self.save(j)?;observed=slim;}
+   if batch_terminal(&cp.status)||cp.status=="paused"{
+    if cp.status!="completed" {return Err(format!("child batch {}: {}; preserved for review/resume",cp.batch_id,cp.status))}
+    let combined=combine(&s,cp)?;let reports=self.report(&combined,workspace)?;
+    s.done=true;s.reports=reports.clone();j.stages.insert(name.into(),s);j.active_stage=None;self.save(j)?;self.set_batch(None);return Ok((reports,combined))
+   }
+   if cp.status=="running"&&cp.scheduler_pid.is_some_and(|pid|!gemlatch::runtime_state::worker_may_be_alive(pid,cp.scheduler_identity.as_deref())){return Err("batch scheduler no longer alive; no automatic replay of sent items".into());}
+   if tokio::time::Instant::now()>=deadline{return Err("campaign stage deadline reached; original child is retained".into());}
+   // Native RuntimeState watch, not a polling full-checkpoint rewrite. Deadline only protects a lost notification.
+   tokio::select!{_ = self.shutdown.cancelled()=>return Err("gateway shutting down".into()),_ = changes.changed()=>{},_ = jchanges.changed()=>{},_ = tokio::time::sleep(Duration::from_secs(60))=>{}}
+  }
+ }
+ async fn work(&self,j:&mut Job,name:&str,tasks:&[Task])->Res<Vec<Report>>{
+  let source=j.request.workspace.clone();
+  if tasks.iter().all(|t|t.write_paths.is_empty()){
+   let specs=tasks.iter().map(|t|model::task_json(t,format!("Original user request:\n{}\nAssigned read-only work:\n{}",j.request.prompt,t.prompt),false,j.request.task_timeout_sec)).collect();
+   return Ok(self.stage(j,name,&source,specs,tasks.len()).await?.0)
+  }
+  let mut state=j.works.get(name).cloned().unwrap_or_default();
+  if state.published{return Ok(state.reports)}
+  if state.snapshot.is_none(){
+   self.ensure_workspace(j,&source).await?;
+   let path=source.join(".mcp-trash/managed-lead-staging").join(&j.job_id).join(name);
+   let source_copy=source.clone();let tasks_copy=tasks.to_vec();
+   let s=tokio::task::spawn_blocking(move||staging::snapshot(&source_copy,&path,&tasks_copy)).await.map_err(|e|e.to_string())??;
+   state.snapshot=Some(s);j.works.insert(name.into(),state.clone());self.save(j)?;
+  }
+  let snap=state.snapshot.clone().ok_or("missing stage snapshot")?;
+  let isolate=tasks.len()>1;
+  if state.deliveries.is_none(){
+   let specs=tasks.iter().map(|t|model::task_json(t,format!("Use only the exact copied inputs and output paths in your isolated staging workspace. Original user request:\n{}\nAssigned work:\n{}\nInput paths: {}\nWrite paths: {}",j.request.prompt,t.prompt,t.read_paths.join(", "),t.write_paths.join(", ")),isolate,j.request.task_timeout_sec)).collect();
+   let (reports,cp)=self.stage(j,name,&snap.path,specs,tasks.len()).await?;
+   let snapshot=snap.clone();let ts=tasks.to_vec();let items=cp.items;
+   let ds=tokio::task::spawn_blocking(move||staging::collect(&snapshot,&ts,&items,isolate)).await.map_err(|e|e.to_string())??;
+   state.reports=reports;state.deliveries=Some(ds);j.works.insert(name.into(),state.clone());self.save(j)?;
+  }
+  self.ensure_workspace(j,&source).await?;self.check_cancel(j)?;
+  j.status="publishing".into();self.save(j)?;
+  let ds=state.deliveries.clone().ok_or("missing verified deliveries")?;
+  let artifacts=tokio::task::spawn_blocking(move||staging::publish(&source,&ds)).await.map_err(|e|e.to_string())??;
+  for a in artifacts{j.artifacts.insert(a.path.clone(),a);}
+  state.published=true;j.works.insert(name.into(),state.clone());self.save(j)?;Ok(state.reports)
+ }
+ async fn review_wave(&self,j:&mut Job,label:&str,tasks:&[Task],reports:&[Report])->Res<()>{
+  let root=j.request.workspace.clone();let mut pending:Vec<Task>=tasks.to_vec();
+  for attempt in 0..=2{
+   let review_name=format!("{label}-v{attempt}");
+   let specs:Vec<Value>=pending.iter().enumerate().map(|(idx,t)|{
+    let summary=reports.iter().find(|r|r.id==t.id).map(|r|bounded(&r.summary,1800)).unwrap_or_default();
+    let prompt=format!("{}\nUSER REQUEST:\n{}\nASSIGNED TASK:\n{}\nExpected files: {:?}\nInput paths: {:?}\nWorker claims: {}",model::REVIEWER,j.request.prompt,t.prompt,t.write_paths,t.read_paths,summary);
+    model::task_json(&Task{id:format!("review{idx}"),prompt:prompt.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None},prompt,false,j.request.task_timeout_sec)
+   }).collect();
+   let (rs,_)=self.stage(j,&review_name,&root,specs,pending.len()).await?;
+   let mut fixes=vec![];let mut next=vec![];
+   for(idx,t)in pending.iter().enumerate(){
+    let r=rs.iter().find(|x|x.id==format!("review{idx}")).ok_or("missing per-task review")?;
+    let verdict=model::validate_review(model::parse_json::<Review>(&r.summary)?,&t.write_paths)?;
+    j.reviews.insert(format!("{label}-{}-v{attempt}",t.id),verdict.clone());self.save(j)?;
+    match verdict.verdict.as_str(){"pass"=>{},"revise" if attempt<2=>{let mut correction=t.clone();correction.prompt=format!("Repair independent review: {}. {}",verdict.summary,verdict.repair_prompt);correction.write_paths=verdict.write_paths;fixes.push(correction);next.push(t.clone());},_=>return Err(format!("independent review did not pass: {}",bounded(&verdict.summary,500)))}
+   }
+   if fixes.is_empty(){return Ok(())}
+   // A review can request a subset of original disjoint writes. Retain the same input scope.
+   self.work(j,&format!("{label}-repair{attempt}"),&fixes).await?;
+   pending=next;
+  }
+  Err("review retry exhausted".into())
+ }
+ async fn run_job(&self,j:&mut Job)->Res<()>{
+  self.check_cancel(j)?;
+  let root=j.request.workspace.clone();
+  while j.round<j.request.max_rounds{
+   self.check_cancel(j)?;
+   if j.plan.is_none(){
+    self.ensure_workspace(j,&root).await?;
+    let evidence=bounded(&j.round_history.join("\n"),10000);
+    let delivered=bounded(&j.artifacts.keys().cloned().collect::<Vec<_>>().join("\n"),10000);
+    let prompt=format!("{}\n{}\nVERIFIED PREVIOUS ROUNDS:\n{}\nDELIVERED FILES (do not repeat unless fixing):\n{}",model::PLANNER,j.request.prompt,evidence,delivered);
+    let task=Task{id:"lead".into(),prompt:prompt.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};
+    let (reports,_)=self.stage(j,&format!("c{}-plan",j.round),&root,vec![model::task_json(&task,prompt,false,j.request.task_timeout_sec)],1).await?;
+    let plan=model::validate_plan(model::parse_json::<Plan>(&reports[0].summary)?,&root)?;
+    j.plan=Some(plan);j.done_tasks.clear();j.wave=0;self.save(j)?;
+   }
+   let plan=j.plan.clone().ok_or("missing plan")?;
+   while j.done_tasks.len()<plan.tasks.len(){
+    let selected=model::wave(&plan,&j.done_tasks,j.request.max_parallel.min(self.manager.max_global_workers));
+    if selected.is_empty(){return Err("campaign dependency deadlock".into())}
+    let label=format!("c{}-w{}",j.round,j.wave);
+    let reports=self.work(j,&label,&selected).await?;
+    self.review_wave(j,&label,&selected,&reports).await?;
+    j.done_tasks.extend(selected.iter().map(|t|t.id.clone()));j.wave+=1;self.save(j)?;
+   }
+   let mut summary=format!("round {}: {}",j.round,plan.summary);
+   if !plan.campaign_complete{summary.push_str(&format!("; remaining: {}",plan.continuation));}
+   for t in &plan.tasks{summary.push_str(&format!("; verified {}: {}",t.id,t.write_paths.join(", ")))}
+   if plan.campaign_complete{
+    self.ensure_workspace(j,&root).await?;
+    let prompt=format!("{}\nFINAL CAMPAIGN AUDIT: inspect the user's complete requirements, inventory and actual outputs, not just prior claims. Is EVERY required unit complete?\nREQUEST:\n{}\nPREVIOUS ROUNDS:\n{}\nTHIS ROUND:\n{}\nArtifacts:\n{}",model::REVIEWER,j.request.prompt,bounded(&j.round_history.join("\n"),10000),bounded(&summary,5000),bounded(&j.artifacts.keys().cloned().collect::<Vec<_>>().join("\n"),12000));
+    let task=Task{id:"finalreview".into(),prompt:prompt.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};
+    let (rs,_)=self.stage(j,&format!("c{}-final",j.round),&root,vec![model::task_json(&task,prompt,false,j.request.task_timeout_sec)],1).await?;
+    let final_review=model::parse_json::<Review>(&rs[0].summary)?;
+    if !matches!(final_review.verdict.as_str(),"pass"|"revise"|"blocked")||final_review.summary.trim().is_empty(){return Err("invalid final review".into());}
+    j.final_review=Some(final_review.clone());self.save(j)?;
+    if final_review.verdict=="pass"{
+     for expected in &j.request.expected_outputs{if !j.artifacts.contains_key(expected){return Err(format!("required artifact not delivered: {expected}"));}}
+     let low=j.request.prompt.to_lowercase();if low.contains("pdf")&&(low.contains("translate")||low.contains("generate")||low.contains("翻译")||low.contains("生成"))&&!j.artifacts.keys().any(|p|p.to_ascii_lowercase().ends_with(".pdf")){return Err("requested PDF output missing".into());}
+     let artifacts=j.artifacts.clone();let root_for_check=root.clone();tokio::task::spawn_blocking(move||{for(p,a)in artifacts{if model::artifact(&root_for_check,&p)?.sha256!=a.sha256{return Err(format!("artifact changed after review: {p}"));}}Ok::<(),String>(())}).await.map_err(|e|e.to_string())??;
+     self.check_cancel(j)?;j.round_history.push(summary);j.status="completed".into();j.active_stage=None;self.save(j)?;return Ok(())
+    }else if final_review.verdict=="blocked"{return Err(format!("final review blocked: {}",bounded(&final_review.summary,500)))}
+    else{summary.push_str(&format!("; final reviewer requests another planning round: {}",bounded(&final_review.summary,2000)));}
+   }
+   j.round_history.push(bounded(&summary,4500));j.round+=1;j.plan=None;j.done_tasks.clear();self.save(j)?;
+  }
+  Err("campaign round budget exhausted; verified outputs preserved".into())
+ }
+}
+fn tool_schema(name:&str,description:&str,properties:Value,required:&[&str])->Value{json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})}
+fn tools()->Vec<Value>{let id=json!({"job_id":{"type":"string"}});vec![
+ tool_schema("job_submit","Default: send original user prompt to native Gemini Lead campaign. Returns persistent j_ job ID; Gemini plans each wave, executes and independently reviews; no host orchestration.",json!({"prompt":{"type":"string"},"workspace":{"type":"string"},"idempotency_key":{"type":"string"},"max_parallel":{"type":"integer","minimum":1,"maximum":4},"max_rounds":{"type":"integer","minimum":1,"maximum":128},"task_timeout_sec":{"type":"integer","minimum":60,"maximum":7200},"expected_outputs":{"type":"array","items":{"type":"string"}}}),&["prompt"]),
+ tool_schema("job_status","Read durable Job progress, revision and child status.",id.clone(),&["job_id"]),
+ tool_schema("job_wait","Native event-driven wait; pass last revision, up to 90s.",json!({"job_id":{"type":"string"},"after_revision":{"type":"integer"},"timeout_ms":{"type":"integer","maximum":90000}}),&["job_id"]),
+ tool_schema("job_cancel","Cancel exact queued, running or paused Job safely; retain output.",id.clone(),&["job_id"]),
+ tool_schema("job_result","Read verified artifact/report handles and review outcome.",id.clone(),&["job_id"]),
+ tool_schema("job_list","List native jobs and legacy read-only history; bounded pages.",json!({"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),&[]),
+ tool_schema("job_health","Read gateway, Job engine and active/pending job health; no shell or browser operations.",json!({}),&[]),
+ tool_schema("job_resume","Safe recovery. dry_run first; actual resume requires exact returned revision, never replays sent/ambiguous stages.",json!({"job_id":{"type":"string"},"dry_run":{"type":"boolean"},"expected_revision":{"type":"integer"}}),&["job_id"])
+]}
+fn rpc_result(id:Value,v:Value)->Value{json!({"jsonrpc":"2.0","id":id,"result":v})}
+fn rpc_error(id:Value,code:i32,message:&str)->Value{json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})}
+async fn dispatch(engine:&Arc<JobEngine>,name:&str,a:Value)->Res<Value>{
+ let jid=||a["job_id"].as_str().ok_or("job_id required".to_string());
+ match name{
+  "job_submit"=>engine.submit(serde_json::from_value(a).map_err(|e|e.to_string())?),
+  "job_status"=>engine.status_value(jid()?),
+  "job_wait"=>engine.wait(jid()?,a["after_revision"].as_u64(),a["timeout_ms"].as_u64().unwrap_or(30000)).await,
+  "job_cancel"=>engine.cancel(jid()?),"job_result"=>engine.result(jid()?),
+  "job_list"=>{let all=engine.list()?;let total=all.len();let offset=a["offset"].as_u64().unwrap_or(0).min(total as u64)as usize;let limit=a["limit"].as_u64().unwrap_or(100).clamp(1,200)as usize;Ok(json!({"jobs":all.into_iter().rev().skip(offset).take(limit).collect::<Vec<_>>(),"total":total,"next_offset":(offset+limit<total).then_some(offset+limit)}))},
+  "job_health"=>{let t=engine.manager.current_tools();Ok(json!({"status":"ok","engine":"rust_native","workspace":t.root(),"active_job":engine.active(),"worker_cap":engine.manager.max_global_workers,"shell_exec":engine.manager.allow_shell_exec,"active_tasks":t.task_bus().map(|b|b.active_task_ids()).unwrap_or_default(),"legacy_active_batches":engine.active_batches(engine.owner.lock().expect("job owner lock").batch.as_deref())?}))},
+  "job_resume"=>engine.resume(jid()?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64()),
+  _=>Err("unknown job tool".into())
+ }
+}
+async fn rpc(State(state):State<LocalAppState>,Json(req):Json<Value>)->Response{
+ let Some(id)=req.get("id").cloned()else{return StatusCode::ACCEPTED.into_response()};
+ let Some(engine)=state.jobs.as_ref()else{return Json(rpc_error(id,-32603,"native jobs require delegate-enabled runtime")).into_response()};
+ let p=&req["params"];let method=req["method"].as_str().unwrap_or("");
+ let response=match method{
+  "initialize"=>rpc_result(id,json!({"protocolVersion":p["protocolVersion"].as_str().unwrap_or("2025-03-26"),"capabilities":{"tools":{}},"serverInfo":{"name":"gemlatch-native-lead","version":concat!(env!("CARGO_PKG_VERSION"),"+native-lead")},"instructions":"Native Rust Gemini Lead campaign. Only submit original prompt, status or result; do not use legacy dispatch."})),
+  "tools/list"=>rpc_result(id,json!({"tools":tools()})),
+  "ping"=>rpc_result(id,json!({})),
+  "tools/call"=>{let name=p["name"].as_str().unwrap_or("");let args=p["arguments"].as_object().map(|x|Value::Object(x.clone())).unwrap_or(json!({}));match dispatch(engine,name,args).await{Ok(v)=>rpc_result(id,json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v})),Err(e)=>rpc_result(id,json!({"isError":true,"content":[{"type":"text","text":e}]}))}},
+  _=>rpc_error(id,-32601,"method not found")
+ };
+ Json(response).into_response()
+}
+pub(super) fn routes()->Router<LocalAppState>{Router::new().route("/local/jobs/mcp",post(rpc))}
+/// Native stdio transport only; the gateway owns every Job/Campaign state and runner.
+pub(super) async fn stdio(port:u16)->super::AppResult<()>{
+ use tokio::io::{AsyncBufReadExt,AsyncWriteExt,BufReader};
+ let mut lines=BufReader::new(tokio::io::stdin()).lines();
+ let stdout=Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+ let sem=Arc::new(tokio::sync::Semaphore::new(24));
+ let mut inflight=tokio::task::JoinSet::new();
+ while let Some(line)=lines.next_line().await?{
+  while inflight.try_join_next().is_some(){}
+  if line.len()>1024*1024{continue;}
+  let req:Value=match serde_json::from_str(&line){Ok(v)=>v,Err(_)=>continue};
+  if req.get("id").is_none(){continue;}
+  let permit=match sem.clone().try_acquire_owned(){Ok(p)=>p,Err(_)=>{let mut out=stdout.lock().await;let response=rpc_error(req["id"].clone(),-32603,"too many outstanding native MCP requests");out.write_all(response.to_string().as_bytes()).await?;out.write_all(b"\n").await?;out.flush().await?;continue;}};
+  let out=stdout.clone();
+  inflight.spawn(async move{
+   let _permit=permit;
+   let response=match post_json::<Value>(port,"/local/jobs/mcp",&req,Duration::from_secs(110)).await{Ok(v)=>v,Err(e)=>rpc_error(req["id"].clone(),-32603,&format!("native gateway unavailable: {e}"))};
+   let mut stdout=out.lock().await;
+   let _=stdout.write_all(response.to_string().as_bytes()).await;let _=stdout.write_all(b"\n").await;let _=stdout.flush().await;
+  });
+ }
+ // Dropping the transport never cancels a persisted Job in the gateway.
+ inflight.abort_all();
+ Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+ use super::*;
+ use gemlatch::tools::AgentTools;
+ use gemlatch::runtime_state::{BatchCheckpointItem,BATCH_CHECKPOINT_SCHEMA_VERSION};
+ use std::collections::HashMap;
+ use std::sync::RwLock;
+ use axum::extract::State;
+ #[test]
+ fn no_replay_of_ambiguous_or_human_blocked(){
+   let completed=BatchCheckpointItem{status:"completed".into(),exit_code:Some(0),send_phase:"sent".into(),id:"done".into(),..Default::default()};
+   let unsent=BatchCheckpointItem{status:"failed".into(),exit_code:Some(1),send_phase:"not_sent".into(),id:"next".into(),exit_reason:Some("cdp_unavailable".into()),..Default::default()};
+   let mut cp=BatchCheckpoint{status:"partial".into(),items:vec![completed.clone(),unsent.clone()],..Default::default()};
+   assert!(safe_partial(&cp));
+   cp.items[1].send_phase="sent".into();assert!(!safe_partial(&cp));
+   cp.items[1]=unsent;cp.items[1].exit_reason=Some("needs_human".into());assert!(!safe_partial(&cp));
+   let s=Stage{preserved:vec![completed],..Default::default()};
+   let merged=combine(&s,BatchCheckpoint{items:vec![BatchCheckpointItem{id:"next".into(),..Default::default()}],..Default::default()}).unwrap();assert_eq!(merged.items.len(),2);
+ }
+ fn manager(temp:&Path,port:u16)->Arc<WorkspaceManager>{
+  let root=temp.join("project");fs::create_dir_all(&root).unwrap();let allow=temp.join("allowlist.toml");fs::write(&allow,include_str!("../../allowlist.toml")).unwrap();
+  let tools=AgentTools::new(&root,&allow).unwrap().with_delegate(true).unwrap();
+  Arc::new(WorkspaceManager{workspace_lock:Mutex::new(HashMap::new()),current:Arc::new(RwLock::new(Arc::new(tools))),task_tools:Arc::new(RwLock::new(HashMap::new())),switch_lock:tokio::sync::Mutex::new(()),allowlist_path:allow.clone(),key_file_path:temp.join("secret.key"),lead_key_file_path:temp.join("lead.key"),allow_shell_exec:false,enable_delegate:true,ignore_approval_cards:false,enable_web_lead:false,max_global_workers:4,allow_read_image:false,unrestricted_fs:false,protected_paths:vec![allow],cli_read_roots:vec![],allow_broad_read_root:false,no_redact:false,runtime:Some(Arc::new(RuntimeState::open(temp,port).unwrap())),redaction_keys:vec![]})
+ }
+ fn args(key:&str)->SubmitArgs{SubmitArgs{prompt:"analyze sample".into(),workspace:None,idempotency_key:Some(key.into()),max_parallel:4,max_rounds:4,task_timeout_sec:60,expected_outputs:vec![]}}
+ #[tokio::test]
+ async fn queued_cancel_and_stable_idempotency(){
+  let temp=tempfile::tempdir().unwrap();let shut=CancellationToken::new();let e=JobEngine::new(manager(temp.path(),41983),41983,shut.clone()).unwrap();
+  let a=e.submit(args("key")).unwrap();let id=a["job_id"].as_str().unwrap();assert_eq!(e.submit(args("key")).unwrap()["job_id"],id);
+  assert_eq!(e.cancel(id).unwrap()["status"],"cancelled");let b=e.submit(args("key")).unwrap();assert_eq!(b["status"],"cancelled");shut.cancel();
+ }
+ #[tokio::test]
+ async fn native_campaign_advances_multiple_rounds_without_host_polling(){
+  let temp=tempfile::tempdir().unwrap();let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let port=listener.local_addr().unwrap().port();
+  let manager=manager(temp.path(),port);let shutdown=CancellationToken::new();let e=JobEngine::new(manager,port,shutdown.clone()).unwrap();
+  let rt=e.runtime.clone();
+  let router=Router::new().route("/local/batches:submit",post(|State(rt):State<Arc<RuntimeState>>,Json(req):Json<Value>|async move{
+   let m=&req["manifest"];let bid=m["batch_id"].as_str().unwrap();
+   let mut items=vec![];
+   for (idx,t) in m["tasks"].as_array().unwrap().iter().enumerate(){
+    let task_id=format!("task_{}_{}",bid,idx);
+    let summary=if bid.contains("-plan"){
+     let round0=bid.contains("c0-plan");json!({"summary":if round0{"first wave"}else{"second wave"},"campaign_complete":!round0,"continuation":if round0{"one more unit"}else{""},"tasks":[{"id":"inspect","prompt":"analyze sample","read_paths":[],"write_paths":[],"depends_on":[]}]}).to_string()
+    }else if bid.contains("-v")||bid.contains("-final"){json!({"verdict":"pass","summary":"independent review completed","write_paths":[]}).to_string()}
+    else{"analysis complete".into()};
+    let path=rt.reports().join(format!("{}.json",task_id));atomic(&path,&json!({"task_id":task_id,"exit_code":0,"summary":summary,"web_model":"mock"})).unwrap();
+    items.push(BatchCheckpointItem{id:t["id"].as_str().unwrap().into(),index:idx,task_id:Some(task_id),status:"completed".into(),send_phase:"sent".into(),exit_code:Some(0),report_path:Some(path.to_string_lossy().into_owned()),..Default::default()});
+   }
+   let cp=BatchCheckpoint{schema_version:BATCH_CHECKPOINT_SCHEMA_VERSION,batch_id:bid.into(),status:"completed".into(),workspace_root:Some(PathBuf::from(m["workspace_root"].as_str().unwrap())),revision:1,items,..Default::default()};
+   rt.set_batch_checkpoint(&cp).unwrap();Json(json!({"batch_id":bid}))
+  })).with_state(rt);
+  let server=tokio::spawn(async move{let _=axum::serve(listener,router).await;});
+  let s=e.submit(args("campaign")).unwrap();let id=s["job_id"].as_str().unwrap().to_owned();
+  // No host status polling: use gateway-owned native watch until terminal.
+  let mut rx=e.change.subscribe();let until=tokio::time::Instant::now()+Duration::from_secs(15);
+  loop{let j=e.read(&id).unwrap();if terminal(&j.status){assert_eq!(j.status,"completed","{}",j.error.unwrap_or_default());assert_eq!(j.round_history.len(),2);assert!(j.stages.contains_key("c0-plan"));assert!(j.stages.contains_key("c1-final"));break;}assert!(tokio::time::timeout_at(until,rx.changed()).await.is_ok());}
+  shutdown.cancel();server.abort();
+ }
+}

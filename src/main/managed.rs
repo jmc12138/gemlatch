@@ -1885,6 +1885,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
             post(
                 |State(state): State<LocalAppState>,
                  Json(request): Json<BatchSubmitRequest>| async move {
+                    if state.jobs.as_ref().is_some_and(|jobs| !jobs.permits_batch(request.manifest.get("batch_id").and_then(Value::as_str))) {return Err(workspace_conflict("Managed Lead owns this gateway; legacy batch submission is blocked until the job finishes"));}
                     let runtime = state.manager.runtime()?.clone();
                     let current_tools = state.manager.current_tools();
                     let root = current_tools.root().to_path_buf();
