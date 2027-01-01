@@ -198,7 +198,7 @@ async fn monitor_worker(port: u16, id: &str) -> DelegateError {
 async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateError> {
     let port = prepared.opts.port;
     let id = prepared.submitted.task_id.clone();
-    let override_path = prepared.opts.report_path.clone();
+    let override_path = prepared.opts.report_path.clone();let cdp_port=prepared.opts.cdp_port;
     refresh_worker(port, &id).await?;
     let mut execution = Box::pin(execute_prepared(prepared));
     let outcome = tokio::select! {
@@ -233,6 +233,15 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
                     }))
             }
         }
+    }
+    // Only the authoritative gateway-finalized report may release this managed lane.
+    // Until then the persisted pending task fence prevents another dispatch.
+    if report.send_phase.as_deref()==Some("sent") && report.report_copy_pending_since.is_none() {
+        if let (Some(target),Some(chat),Some(path))=(report.target_id.as_deref(),report.chat_url.as_deref(),report.report_path.as_deref()) {
+            if let Err(e)=super::session::persist_fixed_lane_chat(cdp_port,target,&id,chat,path).await {eprintln!("gemlatch: finalized fixed lane receipt failed: {e}");}
+        }
+    } else if report.send_phase.as_deref()==Some("not_sent") {
+        if let Err(e)=super::session::release_fixed_unsent(cdp_port,&id).await {eprintln!("gemlatch: fixed lane unsent settlement failed: {e}");}
     }
     Ok(report)
 }

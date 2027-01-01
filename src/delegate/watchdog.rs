@@ -517,7 +517,12 @@ pub(super) async fn execute_delegate_internal(
     opts: DelegateOptions,
 ) -> Result<DelegateReport, DelegateError> {
     let prepared = Box::pin(prepare_delegate(opts)).await?;
-    Box::pin(execute_prepared(prepared)).await
+    let task_id=prepared.submitted.task_id.clone();let cdp_port=prepared.opts.cdp_port;
+    let result=Box::pin(execute_prepared(prepared)).await;
+    if result.as_ref().err().is_some_and(|e|e.send_phase.as_deref()==Some("not_sent")){
+        if let Err(e)=super::session::release_fixed_unsent(cdp_port,&task_id).await{eprintln!("gemlatch: fixed lane unsent dispatch settlement failed: {e}");}
+    }
+    result
 }
 
 // Apply installation defaults only after item/CLI/defaults/environment resolution.
@@ -1393,7 +1398,7 @@ pub(super) async fn execute_prepared(
         update_persisted_full_report(&mut report);
     }
 
-    if super::session::fixed_chat_lanes_enabled()&&report.send_phase.as_deref()==Some("sent")
+    if opts.managed.is_none()&&super::session::fixed_chat_lanes_enabled()&&report.send_phase.as_deref()==Some("sent")
         && let Some(chat_url)=report.chat_url.as_deref()
         && is_specific_gemini_chat_url(chat_url)
         && gemini_tab_urls_match(chat_url,&session_state.chat_url)
@@ -1405,6 +1410,7 @@ pub(super) async fn execute_prepared(
             eprintln!("gemlatch: fixed lane receipt persistence failed: {e}");
         }
     }
+    if opts.managed.is_none()&&report.send_phase.as_deref()==Some("not_sent"){if let Err(e)=super::session::release_fixed_unsent(opts.cdp_port,&task_id).await{eprintln!("gemlatch: fixed lane unsent settlement failed: {e}");}}
     // Only the current recorded managed task may recycle, including a reused
     // managed landing. Never navigate a user-owned or explicitly supplied tab.
     let origin = super::cdp_lease::managed_tab_origin(opts.cdp_port, &session_state.target_id)

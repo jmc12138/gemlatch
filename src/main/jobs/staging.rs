@@ -34,6 +34,7 @@ fn protected_tree_component(name:&str)->bool{
     matches!(lower.as_str(),".git"|".mcp-trash"|".runtime"|".ssh"|".aws"|".cache"|".venv"|"node_modules"|"target"|"__pycache__"|"secret.key"|"lead.key"|"allowlist.toml"|"current-mcp-url.txt"|"current-lead-mcp-url.txt")||lower==".env"||lower.starts_with(".env.")
 }
 fn expand_input_tree(root:&Path,relative:&str,out:&mut BTreeSet<String>)->Res<()>{
+    let rel=model::rel(relative)?;if rel.components().any(|c|protected_tree_component(&c.as_os_str().to_string_lossy())){return Err("explicit protected input scope refused".into());}
     let path=model::target(root,relative)?;
     let meta=fs::symlink_metadata(&path).map_err(|_|format!("declared input missing: {relative}"))?;
     if meta.file_type().is_symlink(){return Err("input tree symlink refused".into());}
@@ -177,6 +178,7 @@ pub(super) fn publish(root:&Path,files:&[Delivery])->Res<Vec<Artifact>>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn explicitly_rooted_protected_inputs_rejected(){let dir=tempfile::tempdir().unwrap();let canonical=fs::canonicalize(dir.path()).unwrap();let root=canonical.as_path();fs::create_dir_all(root.join("project/.aws")).unwrap();fs::write(root.join("project/.aws/ordinary"),"synthetic").unwrap();fs::write(root.join("project/.env"),"synthetic").unwrap();let mut out=BTreeSet::new();assert!(expand_input_tree(root,"project/.aws",&mut out).is_err());assert!(expand_input_tree(root,"project/.aws/ordinary",&mut out).is_err());assert!(expand_input_tree(root,"project/.env",&mut out).is_err());assert!(expand_input_tree(root,"project",&mut out).is_ok());assert!(out.is_empty());}
  fn task()->Task{Task{id:"x".into(),prompt:"write".into(),read_paths:vec!["input.txt".into()],write_paths:vec!["out.txt".into()],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None}}
  #[test]
  fn snapshot_declared_tree_context_without_credentials_or_build_cache(){
