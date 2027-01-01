@@ -1499,6 +1499,83 @@ fn valid_batch_token(token: &str) -> bool {
     token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn terminal_lane_index_matches(task_index: Option<usize>, checkpoint_index: usize) -> bool {
+    task_index == Some(checkpoint_index)
+}
+fn terminal_lane_tuple(status: TaskStatus, code: i32, reason: &str, checkpoint_status: &str) -> bool {
+    matches!((status, code, reason, checkpoint_status),
+        (TaskStatus::Completed, 0, "completed", "completed")
+        | (TaskStatus::TimedOut, 5, "timed_out", "timed_out")
+        | (TaskStatus::Failed, 10, "gateway_unreachable", "gateway_unreachable"))
+}
+#[cfg(test)]
+#[test]
+fn terminal_lane_tuple_never_accepts_uncertain_or_human_state() {
+    assert!(terminal_lane_index_matches(Some(1),1));
+    assert!(!terminal_lane_index_matches(Some(0),1));
+    assert!(!terminal_lane_index_matches(None,1));
+    assert!(terminal_lane_tuple(TaskStatus::Completed, 0, "completed", "completed"));
+    assert!(terminal_lane_tuple(TaskStatus::TimedOut, 5, "timed_out", "timed_out"));
+    assert!(terminal_lane_tuple(TaskStatus::Failed, 10, "gateway_unreachable", "gateway_unreachable"));
+    for (state,code,reason) in [(TaskStatus::NeedsHuman,12,"needs_human"),(TaskStatus::NeedsInput,3,"needs_input"),
+        (TaskStatus::RateLimited,9,"rate_limited"),(TaskStatus::Failed,10,"finalization_unconfirmed"),
+        (TaskStatus::Running,0,"completed")] {
+        assert!(!terminal_lane_tuple(state,code,reason,reason));
+    }
+    assert!(!terminal_lane_tuple(TaskStatus::Completed,0,"completed","timed_out"));
+}
+fn terminal_lane_evidence(manager: &WorkspaceManager, id: &str) -> HttpResult<Value> {
+    use sha2::{Digest, Sha256};
+    let conflict = || workspace_conflict("terminal lane evidence incomplete");
+    let runtime = manager.runtime()?;
+    let tools = manager.current_tools();
+    let bus = tools.task_bus().ok_or_else(conflict)?;
+    let snapshot = bus.get_task(id).map_err(|_| conflict())?;
+    if snapshot.task.task_id != id || !snapshot.task.managed ||
+        snapshot.mcp_heartbeat.in_flight_calls != 0 || snapshot.mcp_heartbeat.acceptance_in_flight != 0 ||
+        runtime.lease_for(id).map_err(internal)?.is_some() {
+        return Err(conflict());
+    }
+    let batch_id = snapshot.task.batch_id.as_deref().ok_or_else(conflict)?;
+    let cp = runtime.batch_progress(batch_id).map_err(internal)?.ok_or_else(conflict)?;
+    if cp.batch_id != batch_id || cp.origin != BatchOrigin::LocalHost ||
+        !matches!(cp.status.as_str(), "paused" | "completed" | "partial" | "failed" | "cancelled" | "aborted") ||
+        cp.scheduler_pid.is_none_or(|pid| worker_may_be_alive(pid, cp.scheduler_identity.as_deref())) {
+        return Err(conflict());
+    }
+    let mut hits = cp.items.iter().filter(|item| item.task_id.as_deref() == Some(id));
+    let item = hits.next().ok_or_else(conflict)?;
+    if hits.next().is_some() || !terminal_lane_index_matches(snapshot.task.batch_index,item.index) || item.send_phase != "sent" || item.retained_worktree.is_some() ||
+        item.worker_pid.is_none_or(|pid| worker_may_be_alive(pid, item.process_identity.as_deref())) {
+        return Err(conflict());
+    }
+    let report = runtime.completed_report(id).map_err(internal)?.ok_or_else(conflict)?;
+    let path = runtime.full_report_path(id).map_err(internal)?;
+    let canonical = std::fs::canonicalize(&path).map_err(internal)?;
+    let canonical_same = |p: Option<&str>| p.and_then(|s| std::fs::canonicalize(s).ok()).as_ref() == Some(&canonical);
+    if !canonical_same(item.report_path.as_deref()) || !canonical_same(report.report_path.as_deref()) ||
+        !std::fs::symlink_metadata(&path).map_err(internal)?.file_type().is_file() {
+        return Err(conflict());
+    }
+    let bytes = gemlatch::budgets::read_file(&path, gemlatch::budgets::REPORT_BYTES).map_err(internal)?;
+    let full: DelegateReport = serde_json::from_slice(&bytes).map_err(internal)?;
+    let report_matches = |r: &DelegateReport| r.task_id == id && r.status == snapshot.task.status &&
+        Some(r.exit_code) == item.exit_code && item.exit_reason.as_deref() == Some(r.exit_reason.as_str()) &&
+        terminal_lane_tuple(r.status, r.exit_code, &r.exit_reason, &item.status) &&
+        r.action_required.is_none() && r.report_copy_pending_since.is_none() && r.report_copy_error.is_none() &&
+        r.isolation.as_ref().is_none_or(|v| v.retained_worktree.is_none()) &&
+        r.send_phase.as_deref().is_none_or(|phase| phase == "sent") &&
+        canonical_same(r.report_path.as_deref());
+    if !report_matches(&report) || !report_matches(&full) ||
+        full.chat_url != report.chat_url || full.target_id != report.target_id || full.send_phase != report.send_phase {
+        return Err(conflict());
+    }
+    Ok(json!({"task_id":id,"batch_id":batch_id,"revision":cp.revision,"checkpoint_token":RuntimeState::batch_state_token(&cp),
+        "batch_index":item.index,"status":full.status,"exit_code":full.exit_code,"exit_reason":full.exit_reason,
+        "target_id":item.target_id,"report_path":canonical,"report_sha256":Sha256::digest(&bytes).iter().map(|x|format!("{x:02x}")).collect::<String>(),
+        "lease_absent":true}))
+}
+
 pub(super) fn routes() -> Router<LocalAppState> {
     Router::new()
         .route(
@@ -1526,6 +1603,13 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     Ok::<_, HttpError>(Json(json!({"recorded": true})))
                 },
             ),
+        )
+        .route(
+            "/local/tasks/{id}/terminal-lane-evidence",
+            get(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>| async move {
+                let _switch = state.manager.switch_lock.lock().await;
+                terminal_lane_evidence(&state.manager, &id).map(Json)
+            }),
         )
         .route(
             "/local/tasks/{id}/worker",
@@ -2554,6 +2638,47 @@ mod recovery_tests {
             isolation: None,
         };
         (temp, manager, lease)
+    }
+
+    #[tokio::test]
+    async fn terminal_lane_evidence_requires_exact_sent_checkpoint_and_dead_worker() {
+        let (_temp,manager,_)=fixture();
+        let runtime=manager.runtime().unwrap();
+        let batch_id="j_0123456789abcdef0123-c0-w0";
+        let mut cp=BatchCheckpoint{schema_version:1,batch_id:batch_id.into(),status:"running".into(),max_parallel:1,..Default::default()};
+        runtime.set_batch_checkpoint(&cp).unwrap();
+        let req=serde_json::from_value(json!({"prompt":"test fixture","template":"recon","managed":{},"batch_id":batch_id,"batch_index":0})).unwrap();
+        let response=manager.submit_task(req).await.unwrap();
+        let id=response["task_id"].as_str().unwrap();
+        let lease=runtime.lease_for(id).unwrap().unwrap();
+        assert!(terminal_lane_evidence(&manager,id).is_err());
+        let finalize=serde_json::from_value(json!({"status":"completed","summary":"fixture done"})).unwrap();
+        manager.current_tools().task_bus().unwrap().finalize_task(id,finalize).unwrap();
+        manager.recover(&lease).await.unwrap();
+        assert!(runtime.lease_for(id).unwrap().is_none());
+        cp=runtime.batch_progress(batch_id).unwrap().unwrap();
+        cp.status="paused".into();cp.scheduler_pid=Some(u32::MAX);
+        cp.items=vec![gemlatch::runtime_state::BatchCheckpointItem{
+            id:"unit".into(),index:0,task_id:Some(id.into()),status:"completed".into(),send_phase:"sent".into(),
+            exit_code:Some(0),exit_reason:Some("completed".into()),worker_pid:Some(u32::MAX),
+            report_path:Some(runtime.full_report_path(id).unwrap().display().to_string()),..Default::default()
+        }];
+        runtime.set_batch_checkpoint(&cp).unwrap();
+        let evidence=terminal_lane_evidence(&manager,id).unwrap();
+        assert_eq!(evidence["task_id"],id);assert_eq!(evidence["batch_id"],batch_id);
+        assert_eq!(evidence["lease_absent"],true);assert_eq!(evidence["batch_index"],0);
+        cp.items[0].index=1;runtime.set_batch_checkpoint(&cp).unwrap();
+        assert!(terminal_lane_evidence(&manager,id).is_err());
+        cp.items[0].index=0;
+        cp.items[0].retained_worktree=Some(PathBuf::from("retained"));runtime.set_batch_checkpoint(&cp).unwrap();
+        assert!(terminal_lane_evidence(&manager,id).is_err());
+        cp.items[0].retained_worktree=None;
+        cp.items[0].worker_pid=Some(std::process::id());runtime.set_batch_checkpoint(&cp).unwrap();
+        assert!(terminal_lane_evidence(&manager,id).is_err());
+        cp.items[0].worker_pid=Some(u32::MAX);cp.items[0].send_phase="send_state_unknown".into();runtime.set_batch_checkpoint(&cp).unwrap();
+        assert!(terminal_lane_evidence(&manager,id).is_err());
+        cp.items[0].send_phase="sent".into();cp.items[0].exit_reason=Some("wrong".into());runtime.set_batch_checkpoint(&cp).unwrap();
+        assert!(terminal_lane_evidence(&manager,id).is_err());
     }
 
     #[tokio::test]
