@@ -131,7 +131,17 @@ impl JobEngine{
   let store=runtime.reports().parent().ok_or("runtime parent missing")?.join("jobs");
   let store=gemlatch::runtime_state::make_directory(&store).map_err(|e|e.to_string())?;
   let e=Arc::new(Self{manager,runtime,port,store,lock:Mutex::new(()),owner:Mutex::new(Owner::default()),change:watch::channel(0).0,wake:Notify::new(),shutdown});
-  let runner=e.clone();tokio::spawn(async move{runner.run_loop().await;});Ok(e)
+  let runner=e.clone();tokio::spawn(async move{runner.run_loop().await;});
+  if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){
+    let startup=e.clone();tokio::spawn(async move{
+      tokio::time::sleep(Duration::from_secs(2)).await;
+      let t=startup.manager.current_tools();
+      if !startup.shutdown.is_cancelled()&&!startup.active()&&startup.active_batches(None).is_ok_and(|v|!v)&&t.task_bus().is_some_and(|b|b.active_task_count()==0&&b.in_flight_calls()==0){
+        if let Err(err)=gemlatch::delegate::prepare_fixed_chat_pool(startup.port,9222).await{eprintln!("GemLatch fixed-pool initialization paused: {err}");}
+      }
+    });
+  }
+  Ok(e)
  }
  fn path(&self,id:&str)->Res<PathBuf>{
   if !valid_job(id){return Err("invalid job id".into());}
@@ -691,6 +701,7 @@ fn tools()->Vec<Value>{let id=json!({"job_id":{"type":"string"}});vec![
  tool_schema("job_result","Read verified artifact/report handles and review outcome.",id.clone(),&["job_id"]),
  tool_schema("job_list","List native jobs and legacy read-only history; bounded pages.",json!({"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),&[]),
  tool_schema("job_health","Read gateway, Job engine and active/pending job health; no shell or browser operations.",json!({}),&[]),
+ tool_schema("job_pool_prepare","Automatically prepare one Lead and four Gemini worker chat pages. Idle gateway only; reuse existing verified conversations, close only surplus verified idle Gemini chat pages and open only missing pages. No prompts, approvals or verification actions.",json!({}),&[]),
  tool_schema("job_resume","Safe recovery. dry_run first; actual resume requires exact returned revision, never replays sent/ambiguous stages.",json!({"job_id":{"type":"string"},"dry_run":{"type":"boolean"},"expected_revision":{"type":"integer"}}),&["job_id"]),
  tool_schema("job_repair","Operator-authorized distinct correction of one known terminal failed sent item in an isolated write wave. Never replays original sent work. Preserves successful verified commits. Preview and exact revision/batch token required.",json!({"job_id":{"type":"string"},"failed_id":{"type":"string"},"instruction":{"type":"string"},"dry_run":{"type":"boolean"},"expected_revision":{"type":"integer"},"expected_batch_state_token":{"type":"string"},"continue_chat":{"type":"boolean"},"corrected_inputs":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"before_sha256":{"type":"string"},"after_sha256":{"type":"string"}},"required":["path","before_sha256","after_sha256"],"additionalProperties":false}}}),&["job_id","failed_id","instruction"])
 ]}
@@ -705,6 +716,7 @@ async fn dispatch(engine:&Arc<JobEngine>,name:&str,a:Value)->Res<Value>{
   "job_cancel"=>engine.cancel(jid()?),"job_result"=>engine.result(jid()?),
   "job_list"=>{let all=engine.list()?;let total=all.len();let offset=a["offset"].as_u64().unwrap_or(0).min(total as u64)as usize;let limit=a["limit"].as_u64().unwrap_or(100).clamp(1,200)as usize;Ok(json!({"jobs":all.into_iter().rev().skip(offset).take(limit).collect::<Vec<_>>(),"total":total,"next_offset":(offset+limit<total).then_some(offset+limit)}))},
   "job_health"=>{let t=engine.manager.current_tools();Ok(json!({"status":"ok","engine":"rust_native","glm_json_repair":std::env::var_os(format_repair::CONFIG).is_some(),"fixed_conversation_lanes":std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(),"execution_worker_cap":engine.manager.max_global_workers.min(if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){4}else{usize::MAX}),"lead_lane_cap":if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){1}else{0},"dedicated_browser_pool":std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v|v=="1"),"workspace":t.root(),"active_job":engine.active(),"worker_cap":engine.manager.max_global_workers,"shell_exec":engine.manager.allow_shell_exec,"active_tasks":t.task_bus().map(|b|b.active_task_ids()).unwrap_or_default(),"legacy_active_batches":engine.active_batches(engine.owner.lock().expect("job owner lock").batch.as_deref())?}))},
+  "job_pool_prepare"=>{let t=engine.manager.current_tools();if engine.active()||engine.active_batches(None)?||t.task_bus().is_some_and(|b|b.active_task_count()>0||b.in_flight_calls()>0){return Err("gateway busy; pool preparation deferred".into());}gemlatch::delegate::prepare_fixed_chat_pool(engine.port,9222).await},
   "job_resume"=>engine.resume(jid()?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64()),
   "job_repair"=>engine.correct(jid()?,a["failed_id"].as_str().ok_or("failed_id required")?,a["instruction"].as_str().ok_or("instruction required")?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64(),a["expected_batch_state_token"].as_str(), &serde_json::from_value::<Vec<CorrectedInput>>(a.get("corrected_inputs").cloned().unwrap_or(json!([]))).map_err(|_|"invalid corrected_inputs")?,a["continue_chat"].as_bool().unwrap_or(false)),
   _=>Err("unknown job tool".into())

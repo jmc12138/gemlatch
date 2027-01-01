@@ -634,13 +634,16 @@ mod tab_lifecycle_tests {
 /// identity (no query, auth or challenge data) and the last task receipt.
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FixedLane {role:String,target_id:String,#[serde(default)]chat:Option<String>,#[serde(default)]last_task_id:Option<String>,#[serde(default)]receipt:Option<FixedReceipt>,#[serde(default)]pending_task_id:Option<String>}
+struct FixedLane {role:String,target_id:String,#[serde(default)]chat:Option<String>,#[serde(default)]last_task_id:Option<String>,#[serde(default)]receipt:Option<FixedReceipt>,#[serde(default)]pending_task_id:Option<String>,#[serde(default)]opening:bool}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FixedReceipt{path:PathBuf,sha256:String}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FixedLanePool {lanes:Vec<FixedLane>}
+struct FixedLanePool {lanes:Vec<FixedLane>,#[serde(default)]open_attempt:Option<FixedOpenIntent>}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixedOpenIntent{idx:usize,url:String,prior_targets:Vec<String>}
 pub(super) fn fixed_chat_lanes_enabled()->bool {
     std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some()
 }
@@ -661,12 +664,33 @@ fn validate_fixed_lanes(p:&FixedLanePool)->Result<(),String>{
     let mut ids=std::collections::BTreeSet::new();let mut chats=std::collections::BTreeSet::new();
     if p.lanes.len()!=5||p.lanes.iter().filter(|l|l.role=="lead").count()!=1||p.lanes.iter().filter(|l|l.role=="worker").count()!=4{return Err("fixed lane config must contain exactly 1 Lead and 4 worker slots".into());}
     for l in &p.lanes{
-        if l.target_id.len()!=32||!l.target_id.bytes().all(|b|b.is_ascii_hexdigit())||!ids.insert(l.target_id.to_ascii_lowercase()){return Err("fixed lanes contain invalid or duplicate browser targets".into());}
+        if l.target_id.is_empty(){
+            if l.chat.is_some()||l.last_task_id.is_some()||l.receipt.is_some()||l.pending_task_id.is_some()||l.opening{return Err("vacant lane cannot own prior or pending work".into());}
+        }else if l.target_id.len()!=32||!l.target_id.bytes().all(|b|b.is_ascii_hexdigit())||!ids.insert(l.target_id.to_ascii_lowercase()){return Err("fixed lanes contain invalid or duplicate browser targets".into());}
         if let Some(c)=&l.chat{if fixed_chat_identity(c).as_ref()!=Some(c)||!chats.insert(c.clone()){return Err("fixed lanes contain invalid or duplicate conversation identities".into());}}
         if let Some(t)=&l.last_task_id{validate_task_id(t).map_err(|e|e.to_string())?;}if let Some(t)=&l.pending_task_id{validate_task_id(t).map_err(|e|e.to_string())?;}
         if let Some(r)=&l.receipt{if !r.path.is_absolute()||r.sha256.len()!=64||!r.sha256.bytes().all(|b|b.is_ascii_hexdigit())||l.chat.is_none()||l.last_task_id.is_none(){return Err("fixed lane receipt identity invalid".into());}}
     }
+    if let Some(o)=&p.open_attempt{
+        if o.idx>=p.lanes.len()||pool_landing_url(&o.url).is_none()||o.prior_targets.len()>256||o.prior_targets.iter().any(|id|id.len()!=32||!id.bytes().all(|b|b.is_ascii_hexdigit())){return Err("invalid fixed pool open intent".into());}
+    }
     Ok(())
+}
+fn vacant_lane(role:&str)->FixedLane{
+    FixedLane{role:role.into(),target_id:String::new(),chat:None,last_task_id:None,receipt:None,pending_task_id:None,opening:false}
+}
+fn empty_fixed_pool()->FixedLanePool{
+    FixedLanePool{lanes:std::iter::once(vacant_lane("lead")).chain((0..4).map(|_|vacant_lane("worker"))).collect(),open_attempt:None}
+}
+fn load_or_initialize_fixed_lanes()->Result<(PathBuf,FixedLanePool),String>{
+    let path=PathBuf::from(std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").ok_or("fixed conversation configuration missing")?);
+    match fs::symlink_metadata(&path){
+        Ok(_)=>read_fixed_lanes(),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+            let p=empty_fixed_pool();save_fixed_lanes(&path,&p)?;Ok((path,p))
+        },
+        Err(_)=>Err("fixed lane configuration inaccessible".into())
+    }
 }
 fn read_fixed_lanes()->Result<(PathBuf,FixedLanePool),String>{
     let path=PathBuf::from(std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").ok_or("fixed conversation configuration missing")?);
@@ -685,7 +709,11 @@ fn save_fixed_lanes(path:&Path,p:&FixedLanePool)->Result<(),String>{
 fn fixed_lane_unbound(lane:&FixedLane)->bool{lane.chat.is_none()&&lane.last_task_id.is_none()&&lane.receipt.is_none()}
 fn fixed_target_index(lane:&FixedLane,live:&[CdpTarget],other_ids:&std::collections::BTreeSet<String>)->Option<usize>{
     if let Some(chat)=&lane.chat{
-        if let Some(i)=live.iter().position(|t| t.target_type=="page"&&!other_ids.contains(&t.id)&&fixed_chat_identity(&t.url).as_ref()==Some(chat)){return Some(i);}
+        if let Some(i)=live.iter().position(|t|t.id==lane.target_id&&t.target_type=="page"&&fixed_chat_identity(&t.url).as_ref()==Some(chat)){return Some(i);}
+        if lane.pending_task_id.is_none()&&!lane.opening{
+            let mut matches=live.iter().enumerate().filter(|(_,t)|t.target_type=="page"&&!other_ids.contains(&t.id)&&fixed_chat_identity(&t.url).as_ref()==Some(chat));
+            if let Some((i,_))=matches.next(){if matches.next().is_none(){return Some(i);}}
+        }
     }
     live.iter().position(|t|t.target_type=="page"&&t.id==lane.target_id)
 }
@@ -762,6 +790,151 @@ pub(super) async fn persist_fixed_lane_chat(cdp_port:u16,target_id:&str,task_id:
 fn fixed_pool_block(p:&PageProbe)->Option<&'static str>{
     pool_human_pause(p).or(if p.rate_limited{Some("rate limited; wait normally")}else if !p.logged_in{Some("sign-in requires human action")}else{None})
 }
+fn fixed_app_target(t:&CdpTarget)->bool{t.target_type=="page"&&pool_landing_url(&t.url).is_some()}
+fn fixed_gate_url(url:&str)->bool{url.contains("accounts.google.com/")||url.contains("/sorry/")}
+async fn fixed_probe(t:&CdpTarget,selectors:&DomSelectors)->Result<PageProbe,String>{
+    let ws=t.web_socket_debugger_url.as_deref().ok_or("fixed lane cannot be inspected")?;
+    let cdp=CdpClient::connect(ws,Duration::from_secs(5)).await.map_err(|_|"fixed lane inspection connection unavailable")?;
+    tokio::time::timeout(Duration::from_secs(5),probe_page(&cdp,selectors)).await.map_err(|_|"fixed lane inspection timed out".to_string())?.map_err(|_|"fixed lane inspection failed".into())
+}
+async fn bootstrap_prior(gateway_port:u16,cdp_port:u16,t:&CdpTarget,p:&PageProbe)->Option<FixedLane>{
+    let chat=fixed_chat_identity(&t.url)?;
+    let pid=p.last_user_task_id.as_deref()?;
+    let origin=managed_tab_origin(cdp_port,&t.id).ok().flatten()?;
+    if origin.task_id.as_deref()!=Some(pid){return None;}
+    let batch=origin.batch_id.as_deref()?;
+    let role=fixed_role(Some(batch)).ok()?;
+    let cp=get_json::<Value>(gateway_port,&format!("/local/batches/{batch}?progress=true"),Duration::from_secs(5)).await.ok()?;
+    if cp["batch_id"].as_str()!=Some(batch)||!matches!(cp["status"].as_str(),Some("completed"|"partial"|"failed"|"cancelled"|"aborted")){return None;}
+    let item=cp["items"].as_array()?.iter().find(|i|i["task_id"].as_str()==Some(pid)&&i["target_id"].as_str()==Some(t.id.as_str())&&i["send_phase"]=="sent")?;
+    if !matches!(item["status"].as_str(),Some("completed"|"cancelled"|"failed")){return None;}
+    let receipt=make_receipt(item["report_path"].as_str()?,pid,&chat).ok()?;
+    if !settled_receipt(&read_receipt(&receipt).ok()?,false){return None;}
+    Some(FixedLane{role:role.into(),target_id:t.id.clone(),chat:Some(chat),last_task_id:Some(pid.into()),receipt:Some(receipt),pending_task_id:None,opening:false})
+}
+fn adopt_vacant(pool:&mut FixedLanePool,lane:FixedLane)->bool{
+    if pool.lanes.iter().any(|l|l.target_id==lane.target_id){return false;}
+    let Some(slot)=pool.lanes.iter_mut().find(|l|l.role==lane.role&&l.target_id.is_empty())else{return false;};
+    *slot=lane;true
+}
+fn lane_live(l:&FixedLane,t:&CdpTarget)->bool{
+    fixed_app_target(t)&&t.id==l.target_id&&l.chat.as_ref().is_none_or(|chat|fixed_chat_identity(&t.url).as_ref()==Some(chat))
+}
+/// Caller holds cross-process UI guard; no prompt is sent. Surplus closing is
+/// startup/explicit idle preparation only and never touches non-Gemini tabs,
+/// historical records, drafts, generating pages or human/action gates.
+async fn ensure_fixed_pool_step(gateway_port:u16,cdp_port:u16,selectors:&DomSelectors,live:&[CdpTarget],cleanup:bool)->Result<Option<(PathBuf,FixedLanePool)>,String>{
+    let (path,mut pool)=load_or_initialize_fixed_lanes()?;
+    if let Some(intent)=pool.open_attempt.clone(){
+        let new:Vec<_>=live.iter().filter(|t|t.target_type=="page"&&!intent.prior_targets.contains(&t.id)).collect();
+        if new.len()!=1{return Err("previous pool open is unconfirmed; no additional page opened".into());}
+        let target=new[0];
+        if !(gemini_tab_urls_match(&target.url,&intent.url)||target.url=="about:blank"||fixed_gate_url(&target.url)){return Err("previous pool open target cannot be identified; no additional page opened".into());}
+        pool.lanes[intent.idx].target_id=target.id.clone();pool.lanes[intent.idx].opening=true;pool.open_attempt=None;
+        save_fixed_lanes(&path,&pool)?;
+    }
+    let mut changed=false;
+    for i in 0..pool.lanes.len(){
+        let others=pool.lanes.iter().enumerate().filter(|(n,_)|*n!=i).map(|(_,l)|l.target_id.clone()).collect();
+        let lane=&mut pool.lanes[i];
+        if let Some(idx)=fixed_target_index(lane,live,&others){
+            let t=&live[idx];
+            if fixed_gate_url(&t.url){return Err("Gemini pool human action required: sign-in or verification".into());}
+            if lane.opening{
+                let route_ready=fixed_app_target(t)&&lane.chat.as_ref().is_none_or(|chat|fixed_chat_identity(&t.url).as_ref()==Some(chat));
+                if !route_ready{return Ok(None);}
+                let p=fixed_probe(t,selectors).await?;
+                if let Some(block)=pool_human_pause(&p).or(if p.rate_limited{Some("rate limited; wait normally")}else{None}){return Err(format!("Gemini pool human action required: {block}"));}
+                if !pool_idle(&p){return Ok(None);}
+                lane.opening=false;changed=true;
+            }
+            if t.url=="about:blank"||t.url.is_empty(){return Ok(None);}
+            if fixed_app_target(t)&&lane.chat.as_ref().is_some_and(|chat|fixed_chat_identity(&t.url).as_ref()==Some(chat))&&lane.target_id!=t.id{lane.target_id=t.id.clone();changed=true;}
+            if lane_live(lane,t){continue;}
+        }
+        if lane.opening||lane.pending_task_id.is_some(){return Err("missing fixed lane has pending work or an uncertain open; reconcile exact target before replacing it".into());}
+        if fixed_lane_unbound(lane)&&!lane.target_id.is_empty(){lane.target_id.clear();changed=true;}
+    }
+    if changed{save_fixed_lanes(&path,&pool)?;}
+    let apps:Vec<_>=live.iter().filter(|t|fixed_app_target(t)).collect();
+    let all_present=pool.lanes.iter().all(|l|apps.iter().any(|t|lane_live(l,t)));
+    if all_present&&(!cleanup||apps.len()<=5){return Ok(Some((path,pool)));}
+    let mut candidates=vec![];
+    for t in &apps{
+        let p=fixed_probe(t,selectors).await?;
+        if let Some(block)=fixed_pool_block(&p){return Err(format!("Gemini pool human action required: {block}"));}
+        if !pool.lanes.iter().any(|l|lane_live(l,t))&&pool_idle(&p)&&gemini_tab_urls_match(&p.url,&t.url)
+            &&!super::cdp_lease::tab_lease_record_present(cdp_port,&t.id){candidates.push((*t,p));}
+    }
+    // Adopt verified existing role-affiliated conversations before blank pages.
+    for (t,p) in &candidates{
+        if let Some(lane)=bootstrap_prior(gateway_port,cdp_port,t,p).await{changed|=adopt_vacant(&mut pool,lane);}
+    }
+    for (t,p) in &candidates{
+        if !pool_fresh(p)||pool.lanes.iter().any(|l|l.target_id==t.id){continue;}
+        if let Some(slot)=pool.lanes.iter_mut().find(|l|l.target_id.is_empty()){
+            slot.target_id=t.id.clone();changed=true;
+        }
+    }
+    if changed{save_fixed_lanes(&path,&pool)?;}
+    let remaining=pool.lanes.iter().position(|l|!apps.iter().any(|t|lane_live(l,t)));
+    // Close one surplus confirmed-idle app page at a time. Recheck lease and
+    // fresh page state immediately before closing; never close a selected lane.
+    if cleanup&&(apps.len()>5||remaining.is_some()&&apps.len()>=5){
+        if let Some((t,_))=candidates.iter().find(|(t,_)|!pool.lanes.iter().any(|l|lane_live(l,t))){
+            let latest=fixed_probe(t,selectors).await?;
+            if !pool_idle(&latest)||!gemini_tab_urls_match(&latest.url,&t.url)||super::cdp_lease::tab_lease_record_present(cdp_port,&t.id){return Err("surplus page no longer verified idle; no tab closed".into());}
+            close_tab(cdp_port,&t.id,Duration::from_secs(5)).await.map_err(|_|"surplus Gemini close result uncertain; inspect existing tabs before retrying")?;
+            return Ok(None);
+        }
+        return Err("surplus Gemini pages are not verified idle; no additional page opened or forced closed".into());
+    }
+    let Some(idx)=remaining else{return Ok(Some((path,pool)));};
+    if apps.len()>=5{return Err("five Gemini chat pages already exist but a role lacks verified conversation; no extra page opened".into());}
+    let lane=&pool.lanes[idx];
+    let url=if let Some(chat)=&lane.chat{
+        let prior=lane.last_task_id.as_deref().ok_or("missing bound lane prior task")?;
+        let receipt=read_receipt(lane.receipt.as_ref().ok_or("missing bound lane durable receipt")?)?;
+        if !receipt_matches(&receipt,prior,chat)||!settled_receipt(&receipt,false){return Err("missing lane has no verified settled conversation; no replacement opened".into());}
+        chat.clone()
+    }else{
+        let accounts:std::collections::BTreeSet<_>=apps.iter().filter_map(|t|pool_landing_url(&t.url)).collect();
+        if accounts.len()>1{return Err("multiple Gemini account landing paths; no automatic new page opened".into());}
+        accounts.into_iter().next().unwrap_or_else(||GEMINI_APP_URL.into())
+    };
+    pool.open_attempt=Some(FixedOpenIntent{idx,url:url.clone(),prior_targets:live.iter().filter(|t|t.target_type=="page").map(|t|t.id.clone()).collect()});
+    save_fixed_lanes(&path,&pool)?;
+    let opened=open_tab(cdp_port,&url,Duration::from_secs(10)).await.map_err(|_|"Gemini pool open result uncertain; inspect existing pages before any retry")?;
+    pool.open_attempt=None;
+    pool.lanes[idx].target_id=opened.id.clone();pool.lanes[idx].opening=true;
+    save_fixed_lanes(&path,&pool)?;
+    Ok(None)
+}
+pub async fn prepare_fixed_chat_pool(gateway_port:u16,cdp_port:u16)->Result<Value,String>{
+    let strict=cleanup_selectors(&DomSelectors::default());
+    let deadline=tokio::time::Instant::now()+Duration::from_secs(60);
+    loop{
+        let guard=CdpUiDispatchGuard::acquire(cdp_port,Duration::from_secs(10)).await.map_err(|e|e.to_string())?;
+        let live=list_targets(cdp_port,Duration::from_secs(5)).await.map_err(|_|"cannot refresh fixed lanes")?;
+        if let Some((_,pool))=ensure_fixed_pool_step(gateway_port,cdp_port,&strict,&live,true).await?{
+            let mut ready=0;
+            for lane in &pool.lanes{
+                let Some(t)=live.iter().find(|t|t.id==lane.target_id)else{continue;};
+                if !fixed_app_target(t){continue;}
+                let p=fixed_probe(t,&strict).await?;
+                if let Some(block)=fixed_pool_block(&p){return Err(format!("Gemini pool human action required: {block}"));}
+                let verified=if let (Some(chat),Some(prior),Some(receipt))=(&lane.chat,&lane.last_task_id,&lane.receipt){
+                    pool_idle(&p)&&p.last_user_task_id.as_ref()==Some(prior)&&read_receipt(receipt).is_ok_and(|r|receipt_matches(&r,prior,chat)&&settled_receipt(&r,false))
+                }else{pool_fresh(&p)};
+                if verified&&lane.pending_task_id.is_none()&&!lane.opening{ready+=1;}
+            }
+            if ready==5{return Ok(json!({"status":"ready","lead":1,"workers":4,"ready":5}));}
+        }
+        drop(guard);
+        if tokio::time::Instant::now()>=deadline{return Err("five Gemini lanes not yet verified idle; no unrelated page changed".into());}
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+}
 #[allow(clippy::too_many_arguments)]
 async fn select_fixed_lane(gateway_port:u16,cdp_port:u16,batch_id:Option<&str>,preferred:Option<&str>,selectors:&DomSelectors,task_id:&str,ttl_sec:u64,lock_timeout:Duration,wait:Duration)->Result<(CdpTarget,bool,bool,CdpTargetLease),String>{
     let role=fixed_role(batch_id)?;
@@ -770,7 +943,11 @@ async fn select_fixed_lane(gateway_port:u16,cdp_port:u16,batch_id:Option<&str>,p
     loop{
         let guard=CdpUiDispatchGuard::acquire(cdp_port,lock_timeout).await.map_err(|e|format!("fixed lane UI lock: {e}"))?;
         let live=list_targets(cdp_port,Duration::from_secs(5)).await.map_err(|e|format!("cannot refresh fixed lanes: {e}"))?;
-        let (path,mut pool)=read_fixed_lanes()?;
+        let Some((path,mut pool))=ensure_fixed_pool_step(gateway_port,cdp_port,&strict,&live,false).await?else{
+            drop(guard);
+            if tokio::time::Instant::now()>=deadline{return Err("fixed Gemini pool initialization still pending; no prompt sent".into());}
+            tokio::time::sleep(Duration::from_millis(350)).await;continue;
+        };
         // Preflight all designated live lanes; a human gate is never a reason
         // to select another slot. Unrelated extra browser tabs are not adopted.
         let mut candidates=vec![];let mut used=std::collections::BTreeSet::new();
@@ -813,7 +990,7 @@ async fn select_fixed_lane(gateway_port:u16,cdp_port:u16,batch_id:Option<&str>,p
                 }
                 if pool.lanes[idx].pending_task_id.is_some(){continue;}
             }
-            let lane=&pool.lanes[idx];
+            let lane=&pool.lanes[idx];if lane.opening{continue;}
             let specific=fixed_chat_identity(&t.url);
             let prior=probe.last_user_task_id.clone();
             let mut receipt=lane.receipt.clone();
@@ -861,7 +1038,7 @@ mod fixed_lane_tests{
     #[test]fn finalized_managed_receipt_survives_rewrite_and_restart(){
         let dir=tempfile::tempdir().unwrap();
         let config=dir.path().join("lanes.json");
-        let mut pool=FixedLanePool{lanes:(0..5).map(|i|FixedLane{role:if i==0{"lead"}else{"worker"}.into(),target_id:format!("{i:032x}"),chat:None,last_task_id:None,receipt:None,pending_task_id:None}).collect()};
+        let mut pool=FixedLanePool{lanes:(0..5).map(|i|FixedLane{role:if i==0{"lead"}else{"worker"}.into(),target_id:format!("{i:032x}"),chat:None,last_task_id:None,receipt:None,pending_task_id:None,opening:false}).collect(),open_attempt:None};
         for wave in 0..2{
             for slot in 1..5{
                 let task=format!("t_{wave:016x}{slot:016x}");
@@ -893,8 +1070,21 @@ mod fixed_lane_tests{
         assert!(!receipt_matches(&actual,"task_other","https://gemini.google.com/app/abc"));
         fs::write(&p,b"{}").unwrap();assert!(read_receipt(&receipt).is_err());
     }
+    #[test]fn startup_surplus_policy_never_accepts_non_app_or_draft(){
+        let mut p=PageProbe{url:"https://gemini.google.com/app/abc".into(),logged_in:true,input_ready:true,input_empty:true,..Default::default()};
+        assert!(pool_idle(&p));p.input_empty=false;assert!(!pool_idle(&p));p.input_empty=true;p.generating=true;assert!(!pool_idle(&p));p.generating=false;p.captcha_required=true;assert!(!pool_idle(&p));
+        assert!(pool_landing_url("https://example.org/app").is_none());assert!(pool_landing_url("https://gemini.google.com/usage").is_none());
+    }
+    #[test]fn auto_pool_has_unique_role_capacity_and_vacant_slots(){
+        let mut p=empty_fixed_pool();assert!(validate_fixed_lanes(&p).is_ok());
+        let mut lead=vacant_lane("lead");lead.target_id="11111111111111111111111111111111".into();
+        assert!(adopt_vacant(&mut p,lead.clone()));assert!(!adopt_vacant(&mut p,lead));
+        for i in 2..6{let mut slot=vacant_lane("worker");slot.target_id=format!("{i:032x}");assert!(adopt_vacant(&mut p,slot));}
+        let mut extra=vacant_lane("worker");extra.target_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();assert!(!adopt_vacant(&mut p,extra));assert!(validate_fixed_lanes(&p).is_ok());
+        assert_eq!(p.lanes.iter().filter(|l|l.target_id.is_empty()).count(),0);
+    }
     #[test]fn lane_config_and_query_free_identity(){
-        let mut p=FixedLanePool{lanes:(0..5).map(|i|FixedLane{role:if i==0{"lead"}else{"worker"}.into(),target_id:format!("{i:032x}"),chat:None,last_task_id:None,receipt:None,pending_task_id:None}).collect()};
+        let mut p=FixedLanePool{lanes:(0..5).map(|i|FixedLane{role:if i==0{"lead"}else{"worker"}.into(),target_id:format!("{i:032x}"),chat:None,last_task_id:None,receipt:None,pending_task_id:None,opening:false}).collect(),open_attempt:None};
         assert!(validate_fixed_lanes(&p).is_ok());
         p.lanes[0].chat=fixed_chat_identity("https://gemini.google.com/app/abc?hl=en");
         assert_eq!(p.lanes[0].chat.as_deref(),Some("https://gemini.google.com/app/abc"));
