@@ -67,6 +67,23 @@ fn managed_tab_path(cdp_port: u16, target_id: &str) -> io::Result<PathBuf> {
     Ok(dir.join(format!("{}.json", sha256_hex(target_id))))
 }
 
+fn decode_managed_tab_origin(bytes:&[u8])->io::Result<ManagedTabOrigin>{
+    // Never mistake an incomplete record for an explicitly unused landing.
+    // The writer serializes both fields, including explicit JSON nulls.
+    let value:serde_json::Value=serde_json::from_slice(bytes)?;
+    let obj=value.as_object().ok_or_else(||io::Error::other("invalid managed tab origin"))?;
+    if !obj.contains_key("task_id")||!obj.contains_key("batch_id"){return Err(io::Error::other("incomplete managed tab origin"));}
+    Ok(serde_json::from_slice(bytes)?)
+}
+#[cfg(test)]
+#[test]
+fn managed_origin_requires_explicit_task_and_batch_fields(){
+    assert!(decode_managed_tab_origin(br#"{"cdp_port":9222,"target_id":"abc","task_id":null,"batch_id":null}"#).is_ok());
+    assert!(decode_managed_tab_origin(br#"{"cdp_port":9222,"target_id":"abc","batch_id":null}"#).is_err());
+    assert!(decode_managed_tab_origin(br#"{"cdp_port":9222,"target_id":"abc","task_id":null}"#).is_err());
+    assert!(decode_managed_tab_origin(br#"{"cdp_port":9222,"target_id":"abc"}"#).is_err());
+    assert!(decode_managed_tab_origin(br#"{"cdp_port":9222,"target_id":"abc","task_id":"t_abc","task_id":null,"batch_id":null}"#).is_err());
+}
 pub(crate) fn managed_tab_origin(cdp_port: u16, target_id: &str) -> io::Result<Option<ManagedTabOrigin>> {
     let path = managed_tab_path(cdp_port, target_id)?;
     let metadata = match fs::symlink_metadata(&path) {
@@ -89,7 +106,7 @@ pub(crate) fn managed_tab_origin(cdp_port: u16, target_id: &str) -> io::Result<O
     if bytes.len() > MAX_LEASE_RECORD_BYTES {
         return Err(io::Error::other("invalid managed tab record size"));
     }
-    let origin: ManagedTabOrigin = serde_json::from_slice(&bytes)?;
+    let origin = decode_managed_tab_origin(&bytes)?;
     if origin.cdp_port != cdp_port || origin.target_id != target_id {
         return Err(io::Error::other("invalid managed tab record identity"));
     }
