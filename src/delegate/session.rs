@@ -254,14 +254,14 @@ pub fn gemini_tab_urls_match(candidate: &str, requested: &str) -> bool {
     non_hl_query_params(c_query) == non_hl_query_params(r_query)
 }
 
-pub fn is_specific_gemini_chat_url(url: &str) -> bool {
+fn gemini_app_segments(url: &str) -> Option<Vec<&str>> {
     let trimmed = url.trim();
     let rest = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .unwrap_or("");
     if rest.is_empty() {
-        return false;
+        return None;
     }
     let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -269,10 +269,16 @@ pub fn is_specific_gemini_chat_url(url: &str) -> bool {
     };
     let host = authority.split(':').next().unwrap_or("");
     if !host.eq_ignore_ascii_case("gemini.google.com") {
-        return false;
+        return None;
     }
     let path = path_and_query.split(['?', '#']).next().unwrap_or("");
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    Some(path.split('/').filter(|s| !s.is_empty()).collect())
+}
+
+pub fn is_specific_gemini_chat_url(url: &str) -> bool {
+    let Some(segments) = gemini_app_segments(url) else {
+        return false;
+    };
     match segments.as_slice() {
         ["app", id] => !id.is_empty(),
         ["u", user_idx, "app", id] => {
@@ -283,24 +289,9 @@ pub fn is_specific_gemini_chat_url(url: &str) -> bool {
 }
 
 pub fn is_fresh_gemini_app_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or("");
-    if rest.is_empty() {
+    let Some(segments) = gemini_app_segments(url) else {
         return false;
-    }
-    let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
     };
-    let host = authority.split(':').next().unwrap_or("");
-    if !host.eq_ignore_ascii_case("gemini.google.com") {
-        return false;
-    }
-    let path = path_and_query.split(['?', '#']).next().unwrap_or("");
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     match segments.as_slice() {
         ["app"] => true,
         ["u", user_idx, "app"] => {
@@ -696,10 +687,8 @@ fn read_fixed_lanes()->Result<(PathBuf,FixedLanePool),String>{
 }
 fn save_fixed_lanes(path:&Path,p:&FixedLanePool)->Result<(),String>{
     validate_fixed_lanes(p)?;
-    let mut temp=NamedTempFile::new_in(path.parent().ok_or("fixed lane path has no parent")?).map_err(|e|e.to_string())?;
-    temp.write_all(&serde_json::to_vec_pretty(p).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-    temp.as_file().sync_all().map_err(|e|e.to_string())?;
-    temp.persist(path).map_err(|e|e.error.to_string())?;Ok(())
+    let parent = path.parent().ok_or("fixed lane path has no parent")?;
+    persist_json(parent, path, p)
 }
 fn fixed_lane_unbound(lane:&FixedLane)->bool{lane.chat.is_none()&&lane.last_task_id.is_none()&&lane.receipt.is_none()}
 fn fixed_target_index(lane:&FixedLane,live:&[CdpTarget],other_ids:&std::collections::BTreeSet<String>)->Option<usize>{
@@ -1487,16 +1476,20 @@ pub(super) fn load_session(root: &Path) -> Option<DelegateSession> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
+fn persist_json(parent: &Path, path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
+    let mut temp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    temp.write_all(&serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    temp.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
 pub(super) fn save_session(root: &Path, session: &DelegateSession) -> Result<(), String> {
     let path = session_path(root).ok_or_else(|| "unsafe session storage path".to_owned())?;
     let parent = path.parent().ok_or_else(|| "missing parent".to_owned())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let mut temp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    temp.write_all(&serde_json::to_vec_pretty(session).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    temp.as_file().sync_all().map_err(|e| e.to_string())?;
-    temp.persist(&path).map_err(|e| e.error.to_string())?;
-    Ok(())
+    persist_json(parent, &path, session)
 }
 
 fn task_session_path(root: &Path, task_id: &str) -> Result<PathBuf, String> {
@@ -1530,10 +1523,5 @@ pub(super) fn save_session_for_task(
     let parent = path.parent().ok_or_else(|| "missing parent".to_owned())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let path = task_session_path(root, task_id)?;
-    let mut temp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    temp.write_all(&serde_json::to_vec_pretty(session).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    temp.as_file().sync_all().map_err(|e| e.to_string())?;
-    temp.persist(&path).map_err(|e| e.error.to_string())?;
-    Ok(())
+    persist_json(parent, &path, session)
 }

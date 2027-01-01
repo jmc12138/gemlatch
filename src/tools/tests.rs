@@ -2013,6 +2013,27 @@ mod mcp_tests {
                 .contains("task_id is required")
         );
 
+        for role in [RequestRole::Worker, RequestRole::LocalHost, RequestRole::WebLead] {
+            let mut args = serde_json::Map::new();
+            args.insert("task_id".into(), serde_json::json!("t_unknown"));
+            let response = server
+                .guarded_call_as(
+                    CallToolRequestParams::new("workspace_snapshot").with_arguments(args),
+                    cancel.clone(),
+                    role,
+                )
+                .await
+                .unwrap();
+            let wire = serde_json::to_value(ServerResult::from(response)).unwrap();
+            assert_eq!(wire["isError"], true);
+            assert!(
+                wire["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown task_id")
+            );
+        }
+
         let lead_snap = server
             .guarded_call_as(
                 CallToolRequestParams::new("workspace_snapshot"),

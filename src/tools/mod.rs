@@ -1134,7 +1134,97 @@ impl McpServer {
             None
         };
         let (core, skip_heartbeat, lead_main_repo) = match role {
-            RequestRole::Worker => {
+            RequestRole::WebLead | RequestRole::LocalHost if is_read_only => {
+                match requested_task_id.as_deref() {
+                    None => (default_core, true, false),
+                    Some(tid) => {
+                        if let Some(bound) = self
+                            .task_tools
+                            .read()
+                            .expect("task_tools lock")
+                            .get(tid)
+                            .cloned()
+                        {
+                            (bound, true, false)
+                        } else if role == RequestRole::WebLead || explicit_required {
+                            let msg = match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
+                                None => format!("unknown task_id '{tid}'"),
+                                Some(snap) if snap.task.status.is_terminal() => format!(
+                                    "task '{tid}' is already finalized with status {:?}",
+                                    snap.task.status
+                                ),
+                                Some(_) => format!(
+                                    "isolated workspace for task '{tid}' is not registered or no longer active"
+                                ),
+                            };
+                            let out = ToolOutput::failure(&msg, uses_json);
+                            return Ok(out.into_result().into());
+                        } else {
+                            (default_core, true, false)
+                        }
+                    }
+                }
+            }
+            RequestRole::WebLead if is_mutation && requested_task_id.is_some() => {
+                let out = ToolOutput::failure(
+                    "Web Lead cannot mutate an active worker worktree via task_id; inspect read-only or wait for completion",
+                    uses_json,
+                );
+                return Ok(out.into_result().into());
+            }
+            RequestRole::LocalHost
+                if is_mutation
+                    && requested_task_id.is_none()
+                    && default_core.isolation_branch().is_some() =>
+            {
+                if explicit_required {
+                    return Ok(ToolOutput::failure(
+                        "task_id is required while concurrent tasks are active",
+                        uses_json,
+                    )
+                    .into_result()
+                    .into());
+                }
+                (default_core, false, false)
+            }
+            RequestRole::WebLead | RequestRole::LocalHost
+                if is_mutation && requested_task_id.is_none() =>
+            {
+                if let Some(branch) = default_core.isolation_branch() {
+                    let out = ToolOutput::json(
+                        serde_json::json!({
+                            "ok": false,
+                            "error": "workspace_lease_conflict",
+                            "message": format!(
+                                "cannot mutate main workspace while legacy isolated worktree '{branch}' is active"
+                            ),
+                            "conflicting_task_ids": bus
+                                .as_ref()
+                                .and_then(|b| b.active_task_id())
+                                .into_iter()
+                                .collect::<Vec<_>>(),
+                        })
+                        .to_string(),
+                    );
+                    return Ok(out.into_result().into());
+                }
+                if let Some(bus) = &bus
+                    && let Err(conflicting_ids) = bus.check_web_lead_main_mutation()
+                {
+                    let out = ToolOutput::json(
+                        serde_json::json!({
+                            "ok": false,
+                            "error": "workspace_lease_conflict",
+                            "message": "cannot mutate main workspace while non-isolated worker task(s) are active",
+                            "conflicting_task_ids": conflicting_ids,
+                        })
+                        .to_string(),
+                    );
+                    return Ok(out.into_result().into());
+                }
+                (default_core, true, true)
+            }
+            RequestRole::Worker | RequestRole::LocalHost => {
                 let core = match requested_task_id.as_deref() {
                     Some(tid) => {
                         if let Some(bound) = self
@@ -1194,7 +1284,8 @@ impl McpServer {
                                 uses_json,
                             );
                             return Ok(out.into_result().into());
-                        } else if registered_count == 1
+                        } else if role == RequestRole::Worker
+                            && registered_count == 1
                             && let Some(active_id) = implicit_id.as_ref()
                             && let Some(bound) = self
                                 .task_tools
@@ -1211,206 +1302,7 @@ impl McpServer {
                 };
                 (core, false, false)
             }
-            RequestRole::WebLead => {
-                if is_read_only {
-                    match requested_task_id.as_deref() {
-                        None => (default_core, true, false),
-                        Some(tid) => {
-                            if let Some(bound) = self
-                                .task_tools
-                                .read()
-                                .expect("task_tools lock")
-                                .get(tid)
-                                .cloned()
-                            {
-                                (bound, true, false)
-                            } else {
-                                let msg = match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
-                                    None => format!("unknown task_id '{tid}'"),
-                                    Some(snap) if snap.task.status.is_terminal() => format!(
-                                        "task '{tid}' is already finalized with status {:?}",
-                                        snap.task.status
-                                    ),
-                                    Some(_) => format!(
-                                        "isolated workspace for task '{tid}' is not registered or no longer active"
-                                    ),
-                                };
-                                let out = ToolOutput::failure(&msg, uses_json);
-                                return Ok(out.into_result().into());
-                            }
-                        }
-                    }
-                } else if is_mutation {
-                    if requested_task_id.is_some() {
-                        let out = ToolOutput::failure(
-                            "Web Lead cannot mutate an active worker worktree via task_id; inspect read-only or wait for completion",
-                            uses_json,
-                        );
-                        return Ok(out.into_result().into());
-                    }
-                    if let Some(branch) = default_core.isolation_branch() {
-                        let out = ToolOutput::json(
-                            serde_json::json!({
-                                "ok": false,
-                                "error": "workspace_lease_conflict",
-                                "message": format!(
-                                    "cannot mutate main workspace while legacy isolated worktree '{branch}' is active"
-                                ),
-                                "conflicting_task_ids": bus
-                                    .as_ref()
-                                    .and_then(|b| b.active_task_id())
-                                    .into_iter()
-                                    .collect::<Vec<_>>(),
-                            })
-                            .to_string(),
-                        );
-                        return Ok(out.into_result().into());
-                    }
-                    if let Some(bus) = &bus
-                        && let Err(conflicting_ids) = bus.check_web_lead_main_mutation()
-                    {
-                        let out = ToolOutput::json(
-                            serde_json::json!({
-                                "ok": false,
-                                "error": "workspace_lease_conflict",
-                                "message": "cannot mutate main workspace while non-isolated worker task(s) are active",
-                                "conflicting_task_ids": conflicting_ids,
-                            })
-                            .to_string(),
-                        );
-                        return Ok(out.into_result().into());
-                    }
-                    (default_core, true, true)
-                } else {
-                    (default_core, true, false)
-                }
-            }
-            RequestRole::LocalHost => {
-                if is_read_only {
-                    match requested_task_id.as_deref() {
-                        None => (default_core, true, false),
-                        Some(tid) => {
-                            if let Some(bound) = self
-                                .task_tools
-                                .read()
-                                .expect("task_tools lock")
-                                .get(tid)
-                                .cloned()
-                            {
-                                (bound, true, false)
-                            } else if explicit_required {
-                                let msg = match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
-                                    None => format!("unknown task_id '{tid}'"),
-                                    Some(snap) if snap.task.status.is_terminal() => format!(
-                                        "task '{tid}' is already finalized with status {:?}",
-                                        snap.task.status
-                                    ),
-                                    Some(_) => format!(
-                                        "isolated workspace for task '{tid}' is not registered or no longer active"
-                                    ),
-                                };
-                                let out = ToolOutput::failure(&msg, uses_json);
-                                return Ok(out.into_result().into());
-                            } else {
-                                (default_core, true, false)
-                            }
-                        }
-                    }
-                } else if is_mutation && requested_task_id.is_none() {
-                    if default_core.isolation_branch().is_some() && explicit_required {
-                        return Ok(ToolOutput::failure(
-                            "task_id is required while concurrent tasks are active",
-                            uses_json,
-                        )
-                        .into_result()
-                        .into());
-                    } else if default_core.isolation_branch().is_some() {
-                        (default_core, false, false)
-                    } else {
-                        if let Some(bus) = &bus
-                            && let Err(conflicting_ids) = bus.check_web_lead_main_mutation()
-                        {
-                            let out = ToolOutput::json(
-                                serde_json::json!({
-                                    "ok": false,
-                                    "error": "workspace_lease_conflict",
-                                    "message": "cannot mutate main workspace while non-isolated worker task(s) are active",
-                                    "conflicting_task_ids": conflicting_ids,
-                                })
-                                .to_string(),
-                            );
-                            return Ok(out.into_result().into());
-                        }
-                        (default_core, true, true)
-                    }
-                } else {
-                    let core = match requested_task_id.as_deref() {
-                        Some(tid) => {
-                            if let Some(bound) = self
-                                .task_tools
-                                .read()
-                                .expect("task_tools lock")
-                                .get(tid)
-                                .cloned()
-                            {
-                                bound
-                            } else if explicit_required {
-                                match bus.as_ref().and_then(|b| b.get_task(tid).ok()) {
-                                    None => {
-                                        let out = ToolOutput::failure(
-                                            &format!("unknown task_id '{tid}'"),
-                                            uses_json,
-                                        );
-                                        return Ok(out.into_result().into());
-                                    }
-                                    Some(snap) => {
-                                        if snap.task.status.is_terminal()
-                                            && request.name == "report_task_done"
-                                        {
-                                            default_core
-                                        } else if snap.task.status.is_terminal() {
-                                            let out = ToolOutput::failure(
-                                                &format!(
-                                                    "task '{tid}' is already finalized with status {:?}",
-                                                    snap.task.status
-                                                ),
-                                                uses_json,
-                                            );
-                                            return Ok(out.into_result().into());
-                                        } else if snap.task.isolation_branch
-                                            != default_core.isolation_branch
-                                        {
-                                            let out = ToolOutput::failure(
-                                                &format!(
-                                                    "isolated workspace for task '{tid}' is not registered or no longer active"
-                                                ),
-                                                uses_json,
-                                            );
-                                            return Ok(out.into_result().into());
-                                        } else {
-                                            default_core
-                                        }
-                                    }
-                                }
-                            } else {
-                                default_core
-                            }
-                        }
-                        None => {
-                            if explicit_required {
-                                let out = ToolOutput::failure(
-                                    "task_id is required while swarm/concurrent tasks are active. Copy the exact ID from the trigger prompt on every call, for example task_id=\"task_20261215_000001_aabbcc\"; do not omit it or invent a new ID.",
-                                    uses_json,
-                                );
-                                return Ok(out.into_result().into());
-                            } else {
-                                default_core
-                            }
-                        }
-                    };
-                    (core, false, false)
-                }
-            }
+            RequestRole::WebLead => (default_core, true, false),
         };
         if is_mutation
             && !lead_main_repo

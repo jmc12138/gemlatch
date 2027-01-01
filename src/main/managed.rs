@@ -8,7 +8,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use gemlatch::delegate::{
-    BatchManifest, DelegateReport, EXIT_COMPLETED, EXIT_LOCAL_ERROR, TaskAccess,
+    BatchManifest, BatchTaskItem, DelegateReport, EXIT_COMPLETED, EXIT_LOCAL_ERROR, TaskAccess,
     advice::{AdvicePolicy, advise},
     prepare_batch_submission, worktree,
 };
@@ -21,7 +21,7 @@ use gemlatch::runtime_state::{
 };
 use gemlatch::sandbox::strip_verbatim_prefix;
 use gemlatch::task_bus::{
-    FinalizeTaskRequest, SubmitTaskRequest, TaskSnapshot, TaskStatus, TaskTemplate,
+    FinalizeTaskRequest, SubmitTaskRequest, TaskRecord, TaskSnapshot, TaskStatus, TaskTemplate,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::server::{LocalAppState, WorkspaceManager, task_bus_status};
 use gemlatch::git_diff::resolve_git_head;
+use gemlatch::tools::AgentTools;
 
 #[path = "managed/efficiency.rs"]
 mod efficiency;
@@ -230,6 +231,67 @@ impl WorkspaceManager {
         ))
     }
 
+    fn validate_batch_roots(
+        &self,
+        root: &Path,
+        manifest: &BatchManifest,
+        workspace_root: Option<&Path>,
+    ) -> HttpResult<PathBuf> {
+        let read_only = |task: &BatchTaskItem| match task.access {
+            Some(access) => access == TaskAccess::ReadOnly,
+            None => task.template.is_some_and(TaskTemplate::is_read_only),
+        };
+        let resolve = |raw: &Path| {
+            if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                root.join(raw)
+            }
+        };
+        let all_read_only = !manifest.tasks.is_empty() && manifest.tasks.iter().all(read_only);
+        let top_level_root = if let Some(raw) = workspace_root
+            .or(manifest.workspace_root.as_deref())
+            .or(manifest.defaults.workspace.as_deref())
+        {
+            self.validate_batch_workspace_root(&resolve(raw), all_read_only)?
+        } else {
+            root.to_path_buf()
+        };
+        for task in &manifest.tasks {
+            if let Some(raw) = task
+                .workspace
+                .as_deref()
+                .or(manifest.defaults.workspace.as_deref())
+                .or(workspace_root)
+                .or(manifest.workspace_root.as_deref())
+            {
+                self.validate_batch_workspace_root(&resolve(raw), read_only(task))?;
+            }
+        }
+        Ok(top_level_root)
+    }
+
+    fn register_task_tools(&self, id: &str, tools: AgentTools) {
+        self.task_tools
+            .write()
+            .expect("task_tools lock")
+            .insert(id.to_owned(), Arc::new(tools));
+    }
+
+    fn lease_tools(&self, lease: &Lease, per_task: bool) -> super::AppResult<AgentTools> {
+        let mut tools = self.build_tools(&lease.active_root)?;
+        if per_task {
+            tools = tools.with_bound_task(lease.task_id.clone());
+        }
+        if let Some(isolation) = &lease.isolation {
+            tools = tools.with_isolation(
+                isolation.branch.clone(),
+                isolation.cargo_target_dir.clone(),
+            );
+        }
+        Ok(tools)
+    }
+
     pub(super) async fn submit_task(&self, mut req: SubmitTaskRequest) -> HttpResult<Value> {
         let is_concurrent_or_batch = req.allow_concurrent || req.batch_id.is_some();
         if req.batch_id.is_some() && req.depth == 0 {
@@ -357,7 +419,22 @@ impl WorkspaceManager {
             (task_bus_status(&e), Json(json!({"error": text})))
         };
 
-        if req.allow_concurrent {
+        let submit_unmanaged = |req, tools: Option<AgentTools>| -> HttpResult<TaskRecord> {
+            let selected = tools.as_ref().unwrap_or(&current);
+            let record = bus
+                .submit_checked(req, selected.sandbox(), None, None, |record| {
+                    selected.task_payload(record, false).map(drop)
+                })
+                .map_err(map_bus)?;
+            if let Some(tools) = tools {
+                let tools = tools.with_bound_task(record.task_id.clone());
+                self.register_task_tools(&record.task_id, tools);
+            }
+            Ok(record)
+        };
+
+        let _mutation;
+        let (request, per_task, runtime) = if req.allow_concurrent {
             req.require_task_id = true;
             if req.force {
                 return Err(error(
@@ -407,39 +484,17 @@ impl WorkspaceManager {
                     .map_or(effective_root.as_path(), |lease| {
                         lease.active_root.as_path()
                     });
-                let mut tools = self
-                    .build_tools(root)
-                    .map_err(internal)?
-                    .with_shell_exec(false);
-                if let Some(isolation) = review_lease
-                    .as_ref()
-                    .and_then(|lease| lease.isolation.as_ref())
-                {
-                    tools = tools.with_isolation(
-                        isolation.branch.clone(),
-                        isolation.cargo_target_dir.clone(),
-                    );
+                let tools = match &review_lease {
+                    Some(lease) => self.lease_tools(lease, false),
+                    None => self.build_tools(root),
                 }
+                .map_err(internal)?
+                .with_shell_exec(false);
                 if req.base_head.is_none() {
                     req.base_head = resolve_git_head(root).await;
                 }
-                let record = bus
-                    .submit_checked(req, tools.sandbox(), None, None, |record| {
-                        tools.task_payload(record, false).map(drop)
-                    })
-                    .map_err(map_bus)?;
-                let tools = tools.with_bound_task(record.task_id.clone());
-                self.task_tools
-                    .write()
-                    .expect("task_tools lock")
-                    .insert(record.task_id.clone(), Arc::new(tools));
-                let mut response = json!({
-                    "task_id": record.task_id,
-                    "prompt_truncated_bytes": record.prompt_truncated_bytes,
-                    "status": record.status,
-                    "seq": record.seq,
-                    "base_head": record.base_head,
-                });
+                let record = submit_unmanaged(req, Some(tools))?;
+                let mut response = submission_response(&record);
                 if review_lease.is_some() {
                     let path = self
                         .runtime()?
@@ -449,173 +504,74 @@ impl WorkspaceManager {
                 }
                 return Ok(response);
             };
+            (request, true, self.runtime()?)
+        } else {
+            let cross_workspace = effective_root != current.root();
+            if cross_workspace {
+                req.require_task_id = true;
+            }
+            let leases = self.all_managed_leases()?;
+            match leases.as_slice() {
+                [lease]
+                    if req.lease_owner.as_deref() == Some(&lease.task_id)
+                        && req.template == Some(TaskTemplate::Review)
+                        && req.managed.is_none()
+                        && !req.force
+                        && bus
+                            .get_task(&lease.task_id)
+                            .is_ok_and(|snapshot| snapshot.task.status == TaskStatus::Completed) => {}
+                [lease, ..] => {
+                    return Err(workspace_conflict(format!(
+                        "workspace is leased to task {}",
+                        lease.task_id
+                    )));
+                }
+                [] if req.lease_owner.is_some() => {
+                    return Err(workspace_conflict("managed task lease is no longer active"));
+                }
+                [] => {}
+            }
+            let Some(request) = req.managed.clone() else {
+                if req.base_head.is_none() {
+                    req.base_head = resolve_git_head(&effective_root).await;
+                }
+                let runtime = req
+                    .lease_owner
+                    .as_ref()
+                    .map(|_| self.runtime())
+                    .transpose()?;
+                let tools = if cross_workspace {
+                    let mut tools = self.build_tools(&effective_root).map_err(internal)?;
+                    if is_read_only {
+                        tools = tools.with_shell_exec(false);
+                    }
+                    Some(tools)
+                } else {
+                    None
+                };
+                let record = submit_unmanaged(req, tools)?;
+                let mut response = submission_response(&record);
+                if let Some(runtime) = runtime {
+                    let path = runtime
+                        .full_report_path(&record.task_id)
+                        .map_err(internal)?;
+                    response["report_path"] = json!(strip_verbatim_prefix(path));
+                }
+                return Ok(response);
+            };
 
             let runtime = self.runtime()?;
-            gemlatch::task_bus::TaskBus::validate_submission(&req).map_err(map_bus)?;
-            let reports = Arc::clone(runtime);
-            tokio::task::spawn_blocking(move || reports.ensure_report_capacity())
-                .await
-                .map_err(internal)?
-                .map_err(internal)?;
-            let id = new_managed_id();
-            let worktree_started = std::time::Instant::now();
-            let mut lease = worktree::prepare(&effective_root, &id, &request)
-                .await
-                .map_err(|e| error(StatusCode::BAD_REQUEST, "invalid_isolation", e))?;
-            runtime.set_lease_for(&lease).map_err(internal)?;
-            let mut created = false;
-            let prepared = async {
-                worktree::create(&lease, runtime).await.map_err(internal)?;
-                created = true;
-                worktree::validate_checkout(&lease).map_err(internal)?;
-                if let Some(isolation) = lease.isolation.as_mut() {
-                    isolation.worktree_prepare_ms =
-                        worktree_started.elapsed().as_millis() as u64;
-                }
-                runtime.set_lease_for(&lease).map_err(internal)?;
-                self.claim_workspace(&lease.original_root).map_err(internal)?;
-                self.claim_workspace(&lease.active_root).map_err(internal)?;
-                let mut tools = self
-                    .build_tools(&lease.active_root)
-                    .map_err(internal)?
-                    .with_bound_task(id.clone());
-                if let Some(isolation) = &lease.isolation {
-                    tools = tools.with_isolation(
-                        isolation.branch.clone(),
-                        isolation.cargo_target_dir.clone(),
-                    );
-                }
-                if is_read_only {
-                    tools = tools.with_shell_exec(false);
-                }
-                req.base_head = match &lease.isolation {
-                    Some(isolation) => Some(isolation.base.clone()),
-                    None => resolve_git_head(&effective_root).await,
-                };
-                let sandbox = tools.sandbox();
-                let branch = lease.isolation.as_ref().map(|iso| iso.branch.clone());
-                let record = bus
-                    .submit_checked(req, sandbox, Some(id.clone()), branch, |record| {
-                        tools.task_payload(record, false).map(drop)
-                    })
-                    .map_err(map_bus)?;
-                self.task_tools
-                    .write()
-                    .expect("task_tools lock")
-                    .insert(id.clone(), Arc::new(tools));
-                Ok(json!({
-                    "task_id": record.task_id,
-                    "prompt_truncated_bytes": record.prompt_truncated_bytes,
-                    "status": record.status,
-                    "seq": record.seq,
-                    "base_head": record.base_head,
-                    "report_path": strip_verbatim_prefix(runtime.full_report_path(&id).map_err(internal)?),
-                    "root": strip_verbatim_prefix(&lease.active_root),
-                    "isolation_branch": record.isolation_branch,
-                }))
+            _mutation = current
+                .mutation_lock()
+                .try_lock()
+                .map_err(|_| workspace_conflict("a workspace mutation is in progress"))?;
+            if bus.in_flight_calls() != 0 || bus.active_task_id().is_some_and(|_| !req.force) {
+                return Err(workspace_conflict(
+                    "a delegated task or tool call is in progress",
+                ));
             }
-            .await;
-            if prepared.is_err() {
-                if worktree::remove(&lease, runtime).await.is_ok() {
-                    if created
-                        && let Err(error) =
-                            worktree::discard_unsubmitted_branch(&lease, runtime).await
-                    {
-                        eprintln!("isolation setup failed, branch retained: {error}");
-                    }
-                    runtime.clear_lease_for(&id).map_err(internal)?;
-                    self.sync_workspace_locks().map_err(internal)?;
-                } else {
-                    let mut lease = lease;
-                    lease.worker_pid = None;
-                    lease.expires_at = gemlatch::clock::Utc::now();
-                    runtime.set_lease_for(&lease).map_err(internal)?;
-                }
-            }
-            return prepared;
-        }
-
-        let cross_workspace = effective_root != current.root();
-        if cross_workspace {
-            req.require_task_id = true;
-        }
-        let leases = self.all_managed_leases()?;
-        match leases.as_slice() {
-            [lease]
-                if req.lease_owner.as_deref() == Some(&lease.task_id)
-                    && req.template == Some(TaskTemplate::Review)
-                    && req.managed.is_none()
-                    && !req.force
-                    && bus
-                        .get_task(&lease.task_id)
-                        .is_ok_and(|snapshot| snapshot.task.status == TaskStatus::Completed) => {}
-            [lease, ..] => {
-                return Err(workspace_conflict(format!(
-                    "workspace is leased to task {}",
-                    lease.task_id
-                )));
-            }
-            [] if req.lease_owner.is_some() => {
-                return Err(workspace_conflict("managed task lease is no longer active"));
-            }
-            [] => {}
-        }
-        let Some(request) = req.managed.clone() else {
-            if req.base_head.is_none() {
-                req.base_head = resolve_git_head(&effective_root).await;
-            }
-            let runtime = req
-                .lease_owner
-                .as_ref()
-                .map(|_| self.runtime())
-                .transpose()?;
-            let record = if cross_workspace {
-                let mut tools = self.build_tools(&effective_root).map_err(internal)?;
-                if is_read_only {
-                    tools = tools.with_shell_exec(false);
-                }
-                let record = bus
-                    .submit_checked(req, tools.sandbox(), None, None, |record| {
-                        tools.task_payload(record, false).map(drop)
-                    })
-                    .map_err(map_bus)?;
-                let tools = tools.with_bound_task(record.task_id.clone());
-                self.task_tools
-                    .write()
-                    .expect("task_tools lock")
-                    .insert(record.task_id.clone(), Arc::new(tools));
-                record
-            } else {
-                bus.submit_checked(req, current.sandbox(), None, None, |record| {
-                    current.task_payload(record, false).map(drop)
-                })
-                .map_err(map_bus)?
-            };
-            let mut response = json!({
-                "task_id": record.task_id,"prompt_truncated_bytes":record.prompt_truncated_bytes,
-                "status": record.status,
-                "seq": record.seq,
-                "base_head": record.base_head,
-            });
-            if let Some(runtime) = runtime {
-                let path = runtime
-                    .full_report_path(&record.task_id)
-                    .map_err(internal)?;
-                response["report_path"] = json!(strip_verbatim_prefix(path));
-            }
-            return Ok(response);
+            (request, cross_workspace, runtime)
         };
-
-        let runtime = self.runtime()?;
-        let _mutation = current
-            .mutation_lock()
-            .try_lock()
-            .map_err(|_| workspace_conflict("a workspace mutation is in progress"))?;
-        if bus.in_flight_calls() != 0 || bus.active_task_id().is_some_and(|_| !req.force) {
-            return Err(workspace_conflict(
-                "a delegated task or tool call is in progress",
-            ));
-        }
         gemlatch::task_bus::TaskBus::validate_submission(&req).map_err(map_bus)?;
         let reports = Arc::clone(runtime);
         tokio::task::spawn_blocking(move || reports.ensure_report_capacity())
@@ -627,11 +583,7 @@ impl WorkspaceManager {
         let mut lease = worktree::prepare(&effective_root, &id, &request)
             .await
             .map_err(|e| error(StatusCode::BAD_REQUEST, "invalid_isolation", e))?;
-        if cross_workspace {
-            runtime.set_lease_for(&lease).map_err(internal)?;
-        } else {
-            runtime.set_lease(&lease).map_err(internal)?;
-        }
+        Self::save_lease(runtime, &lease, !per_task).map_err(internal)?;
         let mut created = false;
         let prepared = async {
             worktree::create(&lease, runtime).await.map_err(internal)?;
@@ -640,77 +592,42 @@ impl WorkspaceManager {
             if let Some(isolation) = lease.isolation.as_mut() {
                 isolation.worktree_prepare_ms = worktree_started.elapsed().as_millis() as u64;
             }
-            if cross_workspace {
-                runtime.set_lease_for(&lease).map_err(internal)?;
-            } else {
-                runtime.set_lease(&lease).map_err(internal)?;
-            }
+            Self::save_lease(runtime, &lease, !per_task).map_err(internal)?;
             self.claim_workspace(&lease.original_root).map_err(internal)?;
             self.claim_workspace(&lease.active_root).map_err(internal)?;
-            let tools = if cross_workspace {
-                let mut tools = self
-                    .build_tools(&lease.active_root)
-                    .map_err(internal)?
-                    .with_bound_task(id.clone());
-                if let Some(isolation) = &lease.isolation {
-                    tools = tools.with_isolation(
-                        isolation.branch.clone(),
-                        isolation.cargo_target_dir.clone(),
-                    );
-                }
-                if is_read_only {
+            let tools = if per_task || lease.isolation.is_some() {
+                let mut tools = self.lease_tools(&lease, per_task).map_err(internal)?;
+                if per_task && is_read_only {
                     tools = tools.with_shell_exec(false);
                 }
                 Some(tools)
             } else {
-                match &lease.isolation {
-                    Some(isolation) => Some(
-                        self.build_tools(&lease.active_root)
-                            .map_err(internal)?
-                            .with_isolation(
-                                isolation.branch.clone(),
-                                isolation.cargo_target_dir.clone(),
-                            ),
-                    ),
-                    None => None,
-                }
+                None
             };
             req.base_head = match &lease.isolation {
                 Some(isolation) => Some(isolation.base.clone()),
                 None => resolve_git_head(&effective_root).await,
             };
-            let sandbox = tools
-                .as_ref()
-                .map_or(current.sandbox(), |tools| tools.sandbox());
-            let branch = lease
-                .isolation
-                .as_ref()
-                .map(|isolation| isolation.branch.clone());
+            let selected = tools.as_ref().unwrap_or(&current);
+            let branch = lease.isolation.as_ref().map(|iso| iso.branch.clone());
             let record = bus
-                .submit_checked(req, sandbox, Some(id.clone()), branch, |record| {
-                    if let Some(t) = &tools {
-                        t.task_payload(record, false).map(drop)
-                    } else {
-                        current.task_payload(record, false).map(drop)
-                    }
+                .submit_checked(req, selected.sandbox(), Some(id.clone()), branch, |record| {
+                    selected.task_payload(record, false).map(drop)
                 })
                 .map_err(map_bus)?;
             if let Some(tools) = tools {
-                if cross_workspace {
-                    self.task_tools
-                        .write()
-                        .expect("task_tools lock")
-                        .insert(id.clone(), Arc::new(tools));
+                if per_task {
+                    self.register_task_tools(&id, tools);
                 } else {
                     self.replace_tools(tools);
                 }
             }
-            Ok(json!({
-                "task_id": record.task_id,"prompt_truncated_bytes":record.prompt_truncated_bytes, "status": record.status, "seq": record.seq, "base_head": record.base_head,
-                "report_path": strip_verbatim_prefix(runtime.full_report_path(&id).map_err(internal)?),
-                "root": strip_verbatim_prefix(&lease.active_root),
-                "isolation_branch": record.isolation_branch,
-            }))
+            let mut response = submission_response(&record);
+            let path = runtime.full_report_path(&id).map_err(internal)?;
+            response["report_path"] = json!(strip_verbatim_prefix(path));
+            response["root"] = json!(strip_verbatim_prefix(&lease.active_root));
+            response["isolation_branch"] = json!(record.isolation_branch);
+            Ok(response)
         }
         .await;
         if prepared.is_err() {
@@ -720,7 +637,7 @@ impl WorkspaceManager {
                 {
                     eprintln!("isolation setup failed, branch retained: {error}");
                 }
-                if cross_workspace {
+                if per_task {
                     runtime.clear_lease_for(&id).map_err(internal)?;
                 } else {
                     runtime.clear_lease().map_err(internal)?;
@@ -730,11 +647,7 @@ impl WorkspaceManager {
                 let mut lease = lease;
                 lease.worker_pid = None;
                 lease.expires_at = gemlatch::clock::Utc::now();
-                if cross_workspace {
-                    runtime.set_lease_for(&lease).map_err(internal)?;
-                } else {
-                    runtime.set_lease(&lease).map_err(internal)?;
-                }
+                Self::save_lease(runtime, &lease, !per_task).map_err(internal)?;
             }
         }
         prepared
@@ -781,37 +694,20 @@ impl WorkspaceManager {
             if lease.active_root.is_dir() {
                 self.claim_workspace(&lease.active_root)?;
             }
-            if Self::is_legacy_lease(runtime, &lease.task_id)? {
-                let (root, isolation) =
-                    if lease.active_root.is_dir() && !self.recovery_needed(&lease)? {
-                        if let Some(bus) = &bus {
-                            bus.bind_legacy_workspace(&lease);
-                        }
-                        (&lease.active_root, lease.isolation.as_ref())
-                    } else {
-                        (&lease.original_root, None)
-                    };
-                let mut tools = self.build_tools(root)?;
-                if let Some(isolation) = isolation {
-                    tools = tools.with_isolation(
-                        isolation.branch.clone(),
-                        isolation.cargo_target_dir.clone(),
-                    );
+            let legacy = Self::is_legacy_lease(runtime, &lease.task_id)?;
+            if !lease.active_root.is_dir() || self.recovery_needed(&lease)? {
+                if legacy {
+                    self.replace_tools(self.build_tools(&lease.original_root)?);
                 }
+                continue;
+            }
+            if let Some(bus) = &bus {
+                bus.bind_legacy_workspace(&lease);
+            }
+            let mut tools = self.lease_tools(&lease, !legacy)?;
+            if legacy {
                 self.replace_tools(tools);
-            } else if lease.active_root.is_dir() && !self.recovery_needed(&lease)? {
-                if let Some(bus) = &bus {
-                    bus.bind_legacy_workspace(&lease);
-                }
-                let mut tools = self
-                    .build_tools(&lease.active_root)?
-                    .with_bound_task(lease.task_id.clone());
-                if let Some(isolation) = &lease.isolation {
-                    tools = tools.with_isolation(
-                        isolation.branch.clone(),
-                        isolation.cargo_target_dir.clone(),
-                    );
-                }
+            } else {
                 if bus
                     .as_ref()
                     .and_then(|b| b.get_task(&lease.task_id).ok())
@@ -819,10 +715,7 @@ impl WorkspaceManager {
                 {
                     tools = tools.with_shell_exec(false);
                 }
-                self.task_tools
-                    .write()
-                    .expect("task_tools lock")
-                    .insert(lease.task_id.clone(), Arc::new(tools));
+                self.register_task_tools(&lease.task_id, tools);
             }
         }
         Ok(())
@@ -1316,6 +1209,36 @@ struct BatchItemPatchRequest {
     process_identity: Option<String>,
 }
 
+fn validate_batch_acceptance(tools: &AgentTools, manifest: &BatchManifest) -> HttpResult<()> {
+    for task in &manifest.tasks {
+        for command in &task.acceptance {
+            tools
+                .validate_batch_acceptance_command(command)
+                .map_err(|message| {
+                    error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_batch_acceptance",
+                        format!(
+                            "task '{}': {message}",
+                            task.id.as_deref().unwrap_or("<unnamed>")
+                        ),
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
+fn submission_response(record: &TaskRecord) -> Value {
+    json!({
+        "task_id": record.task_id,
+        "prompt_truncated_bytes": record.prompt_truncated_bytes,
+        "status": record.status,
+        "seq": record.seq,
+        "base_head": record.base_head,
+    })
+}
+
 fn send_phase_rank(phase: &str) -> u8 {
     match phase {
         "" | "not_sent" => 0,
@@ -1783,47 +1706,11 @@ pub(super) fn routes() -> Router<LocalAppState> {
                                 format!("invalid batch manifest: {err}"),
                             )
                         })?;
-                    let all_read_only = !manifest.tasks.is_empty()
-                        && manifest.tasks.iter().all(|task| {
-                            task.access == Some(TaskAccess::ReadOnly)
-                                || (task.access.is_none()
-                                    && task.template.is_some_and(TaskTemplate::is_read_only))
-                        });
-                    if let Some(raw) = workspace_root
-                        .as_deref()
-                        .or(manifest.workspace_root.as_deref())
-                        .or(manifest.defaults.workspace.as_deref())
-                    {
-                        let candidate = if raw.is_absolute() {
-                            raw.to_path_buf()
-                        } else {
-                            root.join(raw)
-                        };
-                        state
-                            .manager
-                            .validate_batch_workspace_root(&candidate, all_read_only)?;
-                    }
-                    for task in &manifest.tasks {
-                        let is_read_only = task.access == Some(TaskAccess::ReadOnly)
-                            || (task.access.is_none()
-                                && task.template.is_some_and(TaskTemplate::is_read_only));
-                        if let Some(raw) = task
-                            .workspace
-                            .as_deref()
-                            .or(manifest.defaults.workspace.as_deref())
-                            .or(workspace_root.as_deref())
-                            .or(manifest.workspace_root.as_deref())
-                        {
-                            let candidate = if raw.is_absolute() {
-                                raw.to_path_buf()
-                            } else {
-                                root.join(raw)
-                            };
-                            state
-                                .manager
-                                .validate_batch_workspace_root(&candidate, is_read_only)?;
-                        }
-                    }
+                    state.manager.validate_batch_roots(
+                        &root,
+                        &manifest,
+                        workspace_root.as_deref(),
+                    )?;
                     let prepare_root = root.clone();
                     let workspace_override = workspace_root.clone();
                     let prepared = tokio::task::spawn_blocking(move || {
@@ -1846,22 +1733,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             message,
                         )
                     })?;
-                    for task in &prepared.manifest.tasks {
-                        for command in &task.acceptance {
-                            current_tools
-                                .validate_batch_acceptance_command(command)
-                                .map_err(|message| {
-                                    error(
-                                        StatusCode::BAD_REQUEST,
-                                        "invalid_batch_acceptance",
-                                        format!(
-                                            "task '{}': {message}",
-                                            task.id.as_deref().unwrap_or("<unnamed>")
-                                        ),
-                                    )
-                                })?;
-                        }
-                    }
+                    validate_batch_acceptance(&current_tools, &prepared.manifest)?;
                     let policy = efficiency::adaptive_policy(&runtime, state.manager.max_global_workers);
                     let cooldowns = runtime.cooldowns().map_err(internal)?;
                     let advice = advise(
@@ -1961,50 +1833,11 @@ pub(super) fn routes() -> Router<LocalAppState> {
                                 format!("invalid batch manifest: {err}"),
                             )
                         })?;
-                    let all_read_only = !manifest.tasks.is_empty()
-                        && manifest.tasks.iter().all(|task| {
-                            task.access == Some(TaskAccess::ReadOnly)
-                                || (task.access.is_none()
-                                    && task.template.is_some_and(TaskTemplate::is_read_only))
-                        });
-                    let top_level_root = if let Some(raw) = request
-                        .workspace_root
-                        .as_deref()
-                        .or(manifest.workspace_root.as_deref())
-                        .or(manifest.defaults.workspace.as_deref())
-                    {
-                        let candidate = if raw.is_absolute() {
-                            raw.to_path_buf()
-                        } else {
-                            root.join(raw)
-                        };
-                        state
-                            .manager
-                            .validate_batch_workspace_root(&candidate, all_read_only)?
-                    } else {
-                        root.clone()
-                    };
-                    for task in &manifest.tasks {
-                        let is_read_only = task.access == Some(TaskAccess::ReadOnly)
-                            || (task.access.is_none()
-                                && task.template.is_some_and(TaskTemplate::is_read_only));
-                        if let Some(raw) = task
-                            .workspace
-                            .as_deref()
-                            .or(manifest.defaults.workspace.as_deref())
-                            .or(request.workspace_root.as_deref())
-                            .or(manifest.workspace_root.as_deref())
-                        {
-                            let candidate = if raw.is_absolute() {
-                                raw.to_path_buf()
-                            } else {
-                                root.join(raw)
-                            };
-                            state
-                                .manager
-                                .validate_batch_workspace_root(&candidate, is_read_only)?;
-                        }
-                    }
+                    let top_level_root = state.manager.validate_batch_roots(
+                        &root,
+                        &manifest,
+                        request.workspace_root.as_deref(),
+                    )?;
                     let idempotency_key_hash = request.idempotency_key.as_deref().map(|key| {
                         let key = key.trim();
                         if key.is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
@@ -2061,19 +1894,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             message,
                         )
                     })?;
-                    for task in &prepared.manifest.tasks {
-                        for command in &task.acceptance {
-                            current_tools
-                                .validate_batch_acceptance_command(command)
-                                .map_err(|message| {
-                                    error(
-                                        StatusCode::BAD_REQUEST,
-                                        "invalid_batch_acceptance",
-                                        format!("task '{}': {message}", task.id.as_deref().unwrap_or("<unnamed>")),
-                                    )
-                                })?;
-                        }
-                    }
+                    validate_batch_acceptance(&current_tools, &prepared.manifest)?;
                     let update = runtime.batch_update.lock().await;
                     if let Some((key_hash, request_hash)) = &idempotency
                         && let Some(record) =

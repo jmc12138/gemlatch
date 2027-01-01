@@ -487,42 +487,38 @@ pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 
     }
 }
 
-pub async fn run_task_status(port: u16, task_id: Option<&str>) -> i32 {
-    let path = match task_id {
-        Some(id) => format!("/local/tasks/{id}"),
-        None => "/local/tasks".to_owned(),
-    };
-    match get_json::<Value>(port, &path, Duration::from_secs(5)).await {
+fn print_local_result(command: &str, result: Result<Value, crate::local_http::LocalHttpError>) -> i32 {
+    match result {
         Ok(val) => {
             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
             0
         }
         Err(err) => {
-            eprintln!("gemlatch task status: {err}");
+            eprintln!("gemlatch {command}: {err}");
             1
         }
     }
 }
 
+pub async fn run_task_status(port: u16, task_id: Option<&str>) -> i32 {
+    let path = match task_id {
+        Some(id) => format!("/local/tasks/{id}"),
+        None => "/local/tasks".to_owned(),
+    };
+    let result = get_json::<Value>(port, &path, Duration::from_secs(5)).await;
+    print_local_result("task status", result)
+}
+
 pub async fn run_task_cancel(port: u16, task_id: &str, abort_inflight: bool) -> i32 {
     let path = format!("/local/tasks/{task_id}/cancel");
-    match post_json::<Value>(
+    let result = post_json::<Value>(
         port,
         &path,
         &json!({ "abort_inflight": abort_inflight }),
         Duration::from_secs(5),
     )
-    .await
-    {
-        Ok(val) => {
-            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            eprintln!("gemlatch task cancel: {err}");
-            1
-        }
-    }
+    .await;
+    print_local_result("task cancel", result)
 }
 
 pub async fn run_batch_status(port: u16, batch_id: Option<&str>, summary: bool) -> i32 {
@@ -563,14 +559,7 @@ pub async fn run_batch_status(port: u16, batch_id: Option<&str>, summary: bool) 
             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
             0
         }
-        Ok(val) => {
-            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            eprintln!("gemlatch task batch-status: {err}");
-            1
-        }
+        result => print_local_result("task batch-status", result),
     }
 }
 
@@ -580,23 +569,14 @@ pub async fn run_batch_cancel(port: u16, batch_id: &str, abort_inflight: bool) -
         return 1;
     }
     let path = format!("/local/batches/{batch_id}/cancel");
-    match post_json::<Value>(
+    let result = post_json::<Value>(
         port,
         &path,
         &json!({ "abort_inflight": abort_inflight }),
         Duration::from_secs(5),
     )
-    .await
-    {
-        Ok(val) => {
-            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            eprintln!("gemlatch task batch-cancel: {err}");
-            1
-        }
-    }
+    .await;
+    print_local_result("task batch-cancel", result)
 }
 
 pub async fn run_task_submit(port: u16, opts: TaskSubmitOptions) -> i32 {
@@ -605,7 +585,7 @@ pub async fn run_task_submit(port: u16, opts: TaskSubmitOptions) -> i32 {
         eprintln!("read-only task templates cannot run acceptance commands");
         return EXIT_LOCAL_ERROR;
     }
-    match post_json::<Value>(
+    let result = post_json::<Value>(
         port,
         "/local/tasks",
         &json!({
@@ -623,30 +603,13 @@ pub async fn run_task_submit(port: u16, opts: TaskSubmitOptions) -> i32 {
         }),
         Duration::from_secs(5),
     )
-    .await
-    {
-        Ok(val) => {
-            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            eprintln!("gemlatch task submit: {err}");
-            1
-        }
-    }
+    .await;
+    print_local_result("task submit", result)
 }
 
 pub async fn run_workspace_get(port: u16) -> i32 {
-    match get_json::<Value>(port, "/local/workspace", Duration::from_secs(5)).await {
-        Ok(val) => {
-            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            eprintln!("gemlatch workspace get: {err}");
-            1
-        }
-    }
+    let result = get_json::<Value>(port, "/local/workspace", Duration::from_secs(5)).await;
+    print_local_result("workspace get", result)
 }
 
 pub async fn run_workspace_set(port: u16, path: &Path) -> i32 {
@@ -667,23 +630,14 @@ pub async fn run_workspace_set(port: u16, path: &Path) -> i32 {
             return 1;
         }
     };
-    match post_json::<Value>(
+    let result = post_json::<Value>(
         port,
         "/local/workspace",
         &json!({ "root": canonical.display().to_string() }),
         Duration::from_secs(5),
     )
-    .await
-    {
-        Ok(val) => {
-            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            eprintln!("gemlatch workspace set: {err}");
-            1
-        }
-    }
+    .await;
+    print_local_result("workspace set", result)
 }
 
 pub fn emit_error_json(err: &DelegateError) -> String {
