@@ -394,7 +394,14 @@ impl JobEngine{
       let corrected=if attempt==0{prompt.clone()}else{format!("{prompt}\nPrevious read-only planning report failed structural validation: {}. Produce a smaller valid JSON plan with at most four coarse tasks for this round if size was the problem. Never drop requirements; use campaign continuation for remaining units.",bounded(&last_error,600))};
       let task=Task{id:"lead".into(),prompt:corrected.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};
       let name=if attempt==0{format!("c{}-plan",j.round)}else{format!("c{}-plan-fmt{attempt}",j.round)};
-      let (reports,_)=self.stage(j,&name,&root,vec![model::task_json(&task,corrected,false,j.request.task_timeout_sec)],1).await?;
+      // Completed read-only planner reports remain authoritative across a
+      // planner prompt/version upgrade. Rehydrate the exact saved receipt;
+      // never replay or rewrite a previously sent planning task.
+      let reports=if let Some(saved)=j.stages.get(&name).filter(|s|s.done&&s.workspace==root){
+       let cp=self.runtime.batch_progress(&saved.batch_id).map_err(|e|e.to_string())?.ok_or("saved planner checkpoint missing")?;
+       if cp.status!="completed"||cp.items.len()!=1||cp.items[0].id!="lead"||!confirmed_complete(&cp.items[0]){return Err("saved planner identity invalid; no replay".into());}
+       self.report(&cp,&root)?
+      }else{self.stage(j,&name,&root,vec![model::task_json(&task,corrected,false,j.request.task_timeout_sec)],1).await?.0};
       match model::parse_json::<Plan>(&reports[0].summary).and_then(|p|model::validate_plan(p,&root)){
        Ok(plan)=>{valid=Some(plan);break;},Err(err)=>{last_error=err;}
       }
