@@ -65,9 +65,9 @@ pub(super) fn parse_json<T:serde::de::DeserializeOwned>(text:&str)->Res<T>{
         Ok(v) => Ok(v),
         Err(original) => {
             // Some rendered Gemini replies include literal LF/CR/tab inside
-            // otherwise intact JSON strings. Escape only these exact characters;
-            // do not infer missing content, alter verdicts or repair structure.
-            let (normalized, changed) = escape_literal_json_string_whitespace(inner);
+            // otherwise intact JSON strings, or raw backslashes in file paths.
+            // Preserve original characters; never infer content or alter structure.
+            let (normalized, changed) = normalize_literal_json_string_escapes(inner);
             if changed {
                 if let Ok(v) = serde_json::from_str(&normalized) { return Ok(v); }
             }
@@ -76,7 +76,7 @@ pub(super) fn parse_json<T:serde::de::DeserializeOwned>(text:&str)->Res<T>{
     }
 }
 
-fn escape_literal_json_string_whitespace(input: &str) -> (String, bool) {
+fn normalize_literal_json_string_escapes(input: &str) -> (String, bool) {
     let mut out = String::with_capacity(input.len());
     let mut in_string = false;
     let mut escaped = false;
@@ -89,6 +89,14 @@ fn escape_literal_json_string_whitespace(input: &str) -> (String, bool) {
         }
         if escaped {
             escaped = false;
+            // Preserve legal JSON escapes verbatim. A non-JSON escape in a
+            // quoted string can only be represented losslessly as a literal
+            // backslash followed by its original character (e.g. D:\jmc).
+            // Strict deserialization and plan/review scope checks still run.
+            if !matches!(ch, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') {
+                out.push('\\');
+                changed = true;
+            }
             out.push(ch);
             continue;
         }
@@ -107,6 +115,22 @@ fn escape_literal_json_string_whitespace(input: &str) -> (String, bool) {
 #[cfg(test)]
 mod literal_json_whitespace_tests {
     use super::*;
+    #[test]
+    fn preserves_literal_windows_paths_and_rejects_malformed_structure() {
+        let raw = r#"{"verdict":"pass","summary":"canonical PDF D:\jmc\大论文\05_参考文献原文库\PhD2005_谢文川_zh.pdf; valid \n and \\ and \u4e2d","write_paths":[]}"#;
+        let r = parse_json::<Review>(raw).unwrap();
+        assert_eq!(r.verdict, "pass");
+        assert_eq!(r.summary, "canonical PDF D:\\jmc\\大论文\\05_参考文献原文库\\PhD2005_谢文川_zh.pdf; valid \n and \\ and 中");
+        assert!(validate_review(r, &[]).is_ok());
+        let bad = r#"{"verdict":"pass","summary":"D:\jmc\file.pdf""#;
+        assert!(parse_json::<Review>(bad).is_err());
+        let bad_unicode = r#"{"verdict":"pass","summary":"D:\jmc \uZZZZ"}"#;
+        assert!(parse_json::<Review>(bad_unicode).is_err());
+        let wrong = r#"{"verdict":"revise","summary":"observed D:\jmc","repair_prompt":"fix","write_paths":["D:\jmc\file.pdf"]}"#;
+        assert!(validate_review(parse_json::<Review>(wrong).unwrap(), &["allowed.pdf".into()]).is_err());
+        let correct = r#"{"verdict":"pass","summary":"D:\\jmc\\file.pdf","write_paths":[]}"#;
+        assert_eq!(parse_json::<Review>(correct).unwrap().summary, r"D:\jmc\file.pdf");
+    }
     #[test]
     fn preserves_review_text_and_verdict_without_repairing_structure() {
         let raw = "{\"verdict\":\"pass\",\"summary\":\"line1\nline2\tcell\",\"write_paths\":[]}";
@@ -222,8 +246,8 @@ pub(super) fn artifact(root:&Path,path:&str)->Res<Artifact>{
     }
     Ok(Artifact{path:path.into(),sha256:hash_file(&f)?,bytes:m.len()})
 }
-pub(super) const PLANNER:&str="You are Gemini Lead. Inspect ORIGINAL workspace using read-only MCP. The host merely forwards the user request. Plan up to 12 concise, coarse-grained tasks for the NEXT campaign round; use shorter next rounds if you need many file paths. A campaign may have many rounds. Return ONLY JSON inside the required nonce: {\"summary\":\"round goal\",\"tasks\":[{\"id\":\"unique\",\"prompt\":\"worker instruction\",\"read_paths\":[\"exact existing input file\"],\"write_paths\":[\"exact output file\"],\"depends_on\":[],\"acceptance_note\":\"objective verification\",\"timeout_sec\":1800}],\"campaign_complete\":false,\"continuation\":\"remaining scope, follow-up next round\"}. Mark campaign_complete true only if this round will finish the ENTIRE user request; if no remaining work, tasks may be empty. Include all EXACT existing input files a writer requires: its isolated snapshot contains ONLY those files and existing declared output files. No absolute paths/globs, no protected files. Independent tasks use disjoint write scopes; dependent tasks explicitly list dependencies. Use document/chapters, never page-at-a-time. Large binary rendering can be a separate task; do not fabricate PDFs. Respect previous verified deliveries; do not redo them. User request:";
-pub(super) const REVIEWER:&str="You are an independent Gemini Reviewer. Inspect actual delivered files in original workspace and compare the input, assigned task, and user requirements. Do not edit. Return ONLY JSON inside required nonce: {\"verdict\":\"pass|revise|blocked\",\"summary\":\"specific verified facts\",\"repair_prompt\":\"if revise, exact correction\",\"write_paths\":[\"original exact paths only\"]}. Do not pass based solely on worker claims.";
+pub(super) const PLANNER:&str="You are Gemini Lead. Inspect ORIGINAL workspace using read-only MCP. The host merely forwards the user request. Plan up to 12 concise, coarse-grained tasks for the NEXT campaign round; use shorter next rounds if you need many file paths. A campaign may have many rounds. Return ONLY JSON inside the required nonce: {\"summary\":\"round goal\",\"tasks\":[{\"id\":\"unique\",\"prompt\":\"worker instruction\",\"read_paths\":[\"exact existing input file\"],\"write_paths\":[\"exact output file\"],\"depends_on\":[],\"acceptance_note\":\"objective verification\",\"timeout_sec\":1800}],\"campaign_complete\":false,\"continuation\":\"remaining scope, follow-up next round\"}. Mark campaign_complete true only if this round will finish the ENTIRE user request; if no remaining work, tasks may be empty. Include all EXACT existing input files a writer requires: its isolated snapshot contains ONLY those files and existing declared output files. Use forward slashes for all file paths, including in prose summaries; encode JSON strings with valid escapes. No absolute paths/globs, no protected files. Independent tasks use disjoint write scopes; dependent tasks explicitly list dependencies. Use document/chapters, never page-at-a-time. Large binary rendering can be a separate task; do not fabricate PDFs. Respect previous verified deliveries; do not redo them. User request:";
+pub(super) const REVIEWER:&str="You are an independent Gemini Reviewer. Inspect actual delivered files in original workspace and compare the input, assigned task, and user requirements. Do not edit. Return ONLY JSON inside required nonce: {\"verdict\":\"pass|revise|blocked\",\"summary\":\"specific verified facts\",\"repair_prompt\":\"if revise, exact correction\",\"write_paths\":[\"original exact paths only\"]}. Use forward slashes for all file paths, including in prose summaries; encode JSON strings with valid escapes. Do not pass based solely on worker claims.";
 pub(super) fn task_json(t:&Task,prompt:String,isolate:bool,default_timeout:u64)->Value{
     let write=!t.write_paths.is_empty();
     let mut v=json!({"id":t.id,"prompt":prompt,"template":if write{"build"}else{"recon"},"access":if write{"write"}else{"read_only"},"isolate":isolate&&write,"timeout_sec":t.timeout_sec.unwrap_or(default_timeout),"acceptance_note":if t.acceptance_note.is_empty(){vec![]}else{vec![t.acceptance_note.clone()]}});
