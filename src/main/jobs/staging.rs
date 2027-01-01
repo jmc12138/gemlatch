@@ -33,8 +33,13 @@ fn protected_tree_component(name:&str)->bool{
     let lower=name.to_ascii_lowercase();
     matches!(lower.as_str(),".git"|".mcp-trash"|".runtime"|".ssh"|".aws"|".cache"|".venv"|"node_modules"|"target"|"__pycache__"|"secret.key"|"lead.key"|"allowlist.toml"|"current-mcp-url.txt"|"current-lead-mcp-url.txt")||lower==".env"||lower.starts_with(".env.")
 }
+fn validate_protected_scope(relative:&str)->Res<()>{
+    let rel=model::rel(relative)?;
+    if rel.components().any(|c|protected_tree_component(&c.as_os_str().to_string_lossy())){return Err("explicit protected staging scope refused".into());}
+    Ok(())
+}
 fn expand_input_tree(root:&Path,relative:&str,out:&mut BTreeSet<String>)->Res<()>{
-    let rel=model::rel(relative)?;if rel.components().any(|c|protected_tree_component(&c.as_os_str().to_string_lossy())){return Err("explicit protected input scope refused".into());}
+    validate_protected_scope(relative)?;
     let path=model::target(root,relative)?;
     let meta=fs::symlink_metadata(&path).map_err(|_|format!("declared input missing: {relative}"))?;
     if meta.file_type().is_symlink(){return Err("input tree symlink refused".into());}
@@ -51,6 +56,9 @@ fn expand_input_tree(root:&Path,relative:&str,out:&mut BTreeSet<String>)->Res<()
     Ok(())
 }
 pub(super) fn snapshot(root:&Path,stage:&Path,tasks:&[Task])->Res<Snapshot>{
+    // Preflight all explicitly authorized paths before creating a snapshot:
+    // existing output files are also copied and must not bypass exclusions.
+    for path in tasks.iter().flat_map(|t|t.read_paths.iter().chain(t.write_paths.iter())){validate_protected_scope(path)?;}
     if stage.exists(){return Err("staging directory already exists without a confirmed snapshot; preserve it for recovery".into());}
     if !stage.starts_with(root){return Err("stage outside authorized root".into());}
     let mut parent=stage.parent().ok_or("invalid stage directory")?.to_owned();
@@ -179,6 +187,13 @@ pub(super) fn publish(root:&Path,files:&[Delivery])->Res<Vec<Artifact>>{
 mod tests{
  use super::*;
  #[test]fn explicitly_rooted_protected_inputs_rejected(){let dir=tempfile::tempdir().unwrap();let canonical=fs::canonicalize(dir.path()).unwrap();let root=canonical.as_path();fs::create_dir_all(root.join("project/.aws")).unwrap();fs::write(root.join("project/.aws/ordinary"),"synthetic").unwrap();fs::write(root.join("project/.env"),"synthetic").unwrap();let mut out=BTreeSet::new();assert!(expand_input_tree(root,"project/.aws",&mut out).is_err());assert!(expand_input_tree(root,"project/.aws/ordinary",&mut out).is_err());assert!(expand_input_tree(root,"project/.env",&mut out).is_err());assert!(expand_input_tree(root,"project",&mut out).is_ok());assert!(out.is_empty());}
+ #[test]fn existing_protected_output_cannot_enter_snapshot(){
+    let d=tempfile::tempdir().unwrap();let root=fs::canonicalize(d.path()).unwrap();
+    let protected=root.join("project/.aws/ordinary");fs::create_dir_all(protected.parent().unwrap()).unwrap();fs::write(&protected,"synthetic protected data").unwrap();
+    let mut t=task();t.read_paths.clear();t.write_paths=vec!["project/.aws/ordinary".into()];
+    let stage=root.join("candidate");assert!(snapshot(&root,&stage,&[t]).is_err());assert!(!stage.exists());
+    assert_eq!(fs::read_to_string(protected).unwrap(),"synthetic protected data");
+ }
  fn task()->Task{Task{id:"x".into(),prompt:"write".into(),read_paths:vec!["input.txt".into()],write_paths:vec!["out.txt".into()],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None}}
  #[test]
  fn snapshot_declared_tree_context_without_credentials_or_build_cache(){
