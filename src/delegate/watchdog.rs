@@ -1529,6 +1529,13 @@ impl DelegatePage<'_> {
             let page_interactive = probe.ready_state == "interactive";
 
             if probe.input_ready && !probe.generating && fresh_chat_ok {
+                if let Some(prior)=opts.continuation_prior_task_id.as_deref()
+                    && probe.last_user_task_id.as_deref()!=Some(prior)
+                {
+                    return Err(StartError::Delegate(classify_dom_error(DomError::DispatchBlocked(
+                        "original task conversation has a different or unverifiable last user task; left untouched",
+                    )).with_send_phase("not_sent")));
+                }
                 if page_complete {
                     if gates_mounted {
                         let baseline = ReplyBaseline::from(&probe);
@@ -1669,6 +1676,18 @@ impl DelegatePage<'_> {
             .map_err(StartError::from_dom)?;
         }
 
+        if let Some(prior)=opts.continuation_prior_task_id.as_deref(){
+            let verify=observe_page(cdp,selectors).await.map_err(StartError::from_dom)?.value;
+            if let Some(block)=HumanBlock::from_probe_with_options(&verify,opts.ignore_approval_cards){
+                return Err(StartError::NeedsHuman{block,url:verify.url,last_reply_preview:verify.last_reply_preview});
+            }
+            if verify.last_user_task_id.as_deref()!=Some(prior)||!verify.input_ready||!verify.input_empty||verify.generating
+                ||required_chat.is_none_or(|url|!gemini_tab_urls_match(&verify.url,url)){
+                return Err(StartError::Delegate(classify_dom_error(DomError::DispatchBlocked(
+                    "original task conversation no longer matches verified idle continuation; left untouched",
+                )).with_send_phase("not_sent")));
+            }
+        }
         let mention_to_use = if skip_mention {
             None
         } else {

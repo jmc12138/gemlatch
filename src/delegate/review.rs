@@ -241,6 +241,7 @@ pub(super) async fn run_cross_review(
         web_model_candidates: review_models,
         continue_chat: false,
         tab_url: None,
+        continuation_prior_task_id: None,
         force: false,
         timeout_sec: primary_opts.review_timeout_sec.max(10),
         approval_timeout_sec: primary_opts.approval_timeout_sec,

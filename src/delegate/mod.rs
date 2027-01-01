@@ -310,6 +310,8 @@ pub struct DelegateOptions {
     pub continue_chat: bool,
     #[serde(default)]
     pub tab_url: Option<String>,
+    #[serde(default,skip_serializing_if = "Option::is_none")]
+    pub continuation_prior_task_id: Option<String>,
     pub force: bool,
     pub timeout_sec: u64,
     pub approval_timeout_sec: u64,

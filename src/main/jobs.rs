@@ -31,6 +31,13 @@ fn safe_partial(cp:&BatchCheckpoint)->bool{
  // explicitly authorized corrective stage may repair an isolated terminal failure.
  // Preserve every successful committed delivery and fail closed on ambiguity.
 fn correction_items(cp:&BatchCheckpoint,failed_id:&str,base:&str)->Res<(Vec<BatchCheckpointItem>,BatchCheckpointItem)>{
+ if cp.status=="failed"&&cp.items.len()==1{
+  let i=&cp.items[0];
+  if i.id==failed_id&&i.status=="needs_input"&&i.exit_reason.as_deref()==Some("needs_input")&&i.exit_code==Some(3)&&i.send_phase=="sent"&&i.base_head.is_none()&&i.commit_sha.is_none()&&i.retained_worktree.is_none()&&i.worktree_path.is_none()&&i.task_id.is_some()&&i.report_path.is_some()&&cp.paused_reason.is_none(){
+   return Ok((vec![],i.clone()));
+  }
+  return Err("serial correction requires an exact terminal needs_input report; not human or ambiguous stop".into());
+ }
  if cp.status!="partial"||cp.items.len()<2{return Err("correction requires a terminal partial isolated batch".into());}
  let mut ok=Vec::new();let mut failed=None;let mut names=BTreeSet::new();
  for i in &cp.items{
@@ -83,9 +90,13 @@ struct Stage{batch_id:String,request_hash:String,workspace:PathBuf,attempt:u32,d
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Report{id:String,task_id:String,report_path:PathBuf,summary:String,web_model:Option<String>}
 #[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorrectedInput{path:String,before_sha256:String,after_sha256:String}
+#[derive(Clone,Debug,Serialize,Deserialize)]
 struct IsolatedCorrection {
  batch_id:String,batch_token:String,failed_id:String,failed_task_id:String,
  failed_report:PathBuf,failed_report_hash:String,summary:String,instruction:String,
+ #[serde(default)] corrected_inputs:Vec<CorrectedInput>,#[serde(default)] continuation_url:Option<String>,
 }
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
 struct Work{snapshot:Option<Snapshot>,deliveries:Option<Vec<Delivery>>,published:bool,reports:Vec<Report>}
@@ -214,11 +225,47 @@ impl JobEngine{
   j.status="queued".into();j.error=None;j.retry_unsent=true;j.revision+=1;j.updated_at=now();atomic(&self.path(id)?,&j)?;
   self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
  }
- fn correction_preview(&self,j:&Job,failed_id:&str,instruction:&str)->Res<(String,IsolatedCorrection,usize)>{
+ fn correction_tasks(&self,j:&Job,stage:&str)->Res<Vec<Task>>{
+  let label=format!("c{}-w{}",j.round,j.wave);
+  let plan=j.plan.as_ref().ok_or("missing original plan")?;
+  let mut pending=model::wave(plan,&j.done_tasks,j.request.max_parallel.min(self.manager.max_global_workers));
+  if stage==label{return Ok(pending);}
+  let attempt=stage.strip_prefix(&format!("{label}-repair")).and_then(|s|s.parse::<u32>().ok()).filter(|n|*n<=1).ok_or("not an original write or bounded review repair stage")?;
+  for n in 0..=attempt{
+   let mut next=vec![];let mut fixes=vec![];
+   for t in &pending{
+    let r=j.reviews.get(&format!("{label}-{}-v{n}",t.id)).ok_or("missing prior independent review")?.clone();
+    let verdict=model::validate_review(r,&t.write_paths)?;
+    match verdict.verdict.as_str(){
+     "pass"=>{},
+     "revise"=>{let mut correction=t.clone();correction.prompt=format!("Repair independent review: {}. {}",verdict.summary,verdict.repair_prompt);correction.write_paths=verdict.write_paths;fixes.push(correction);next.push(t.clone());},
+     _=>return Err("prior review blocked; cannot repair".into())
+    }
+   }
+   if n==attempt{return Ok(fixes);}
+   pending=next;
+  }
+  Err("invalid repair attempt".into())
+ }
+ fn verify_corrected_inputs(&self,j:&Job,snap:&Snapshot,task:&Task,inputs:&[CorrectedInput])->Res<Vec<Artifact>>{
+  if inputs.len()>16{return Err("operator correction input scope exceeds 16 files".into());}
+  let mut seen=BTreeSet::new();let mut out=vec![];
+  for i in inputs{
+   if !seen.insert(&i.path)||!task.read_paths.contains(&i.path)||task.write_paths.contains(&i.path)||i.before_sha256==i.after_sha256{return Err("corrected input is not a distinct original read-only task input".into());}
+   let before=model::target(&snap.path,&i.path)?;
+   if model::hash_file(&before)?!=i.before_sha256{return Err("corrected input original snapshot hash mismatch".into());}
+   if j.artifacts.get(&i.path).is_some_and(|a|a.sha256!=i.before_sha256&&a.sha256!=i.after_sha256){return Err("corrected input prior published artifact hash mismatch".into());}
+   let after=model::artifact(&j.request.workspace,&i.path)?;
+   if after.sha256!=i.after_sha256{return Err("corrected input current hash mismatch".into());}
+   out.push(after);
+  }
+  Ok(out)
+ }
+ fn correction_preview(&self,j:&Job,failed_id:&str,instruction:&str,corrected_inputs:&[CorrectedInput],continue_chat:bool)->Res<(String,IsolatedCorrection,usize)>{
   if j.status!="paused"||j.cancel_requested||instruction.trim().is_empty()||instruction.len()>8000{return Err("correction requires a paused, noncancelled Job and explicit bounded instruction".into());}
   if self.active()||self.manager.current_tools().task_bus().is_some_and(|b|b.active_task_count()>0||b.in_flight_calls()>0)||self.active_batches(None)?{return Err("wait for all original workers to exit before correction".into());}
   let stage=j.active_stage.as_ref().ok_or("missing active stage")?;
-  if stage!=&format!("c{}-w{}",j.round,j.wave)||j.corrections.contains_key(stage){return Err("only an original write wave can receive one new correction".into());}
+  if j.corrections.contains_key(stage){return Err("only an original write wave can receive one new correction".into());}
   let work=j.works.get(stage).ok_or("missing original work")?;
   if work.published||work.deliveries.is_some(){return Err("original wave already published or staged; inspect recovery".into());}
   let snap=work.snapshot.as_ref().ok_or("missing original isolated snapshot")?;
@@ -229,23 +276,24 @@ impl JobEngine{
       ||cp.scheduler_pid.is_some_and(|pid|gemlatch::runtime_state::worker_may_be_alive(pid,cp.scheduler_identity.as_deref()))
       ||cp.items.iter().any(|i|i.worker_pid.is_some_and(|pid|gemlatch::runtime_state::worker_may_be_alive(pid,i.process_identity.as_deref()))){return Err("original child identity or worker state unverified".into());}
   let (ok,failed)=correction_items(&cp,failed_id,&snap.base)?;
-  let plan=j.plan.as_ref().ok_or("missing original plan")?;
-  let tasks=model::wave(plan,&j.done_tasks,j.request.max_parallel.min(self.manager.max_global_workers));
+  let tasks=self.correction_tasks(j,stage)?;
   let ids:BTreeSet<_>=tasks.iter().map(|t|t.id.as_str()).collect();
   if tasks.len()!=cp.items.len()||cp.items.iter().any(|i|!ids.contains(i.id.as_str()))||tasks.iter().any(|t|t.write_paths.is_empty()){return Err("original task/write set mismatch".into());}
   let p=fs::canonicalize(failed.report_path.as_ref().ok_or("missing failed report")?).map_err(|e|e.to_string())?;
-  if !p.starts_with(self.runtime.reports()){return Err("failed report outside managed runtime".into());}
+  if !p.starts_with(self.runtime.reports())&&!p.starts_with(snap.path.join(".mcp-trash/reports")){return Err("failed report outside managed runtime/staging".into());}
   let doc:Value=read_json(&p)?;
   let tid=failed.task_id.as_ref().ok_or("missing failed task ID")?;
-  if doc["task_id"].as_str()!=Some(tid.as_str())||doc["status"]!="failed"||doc["exit_code"].as_i64()!=Some(2)||doc["send_phase"]!="sent"||!doc["action_required"].is_null(){return Err("failed report does not prove known terminal failure".into());}
+  if doc["task_id"].as_str()!=Some(tid.as_str())||doc["status"].as_str()!=Some(failed.status.as_str())||doc["exit_code"].as_i64()!=failed.exit_code.map(i64::from)||doc["send_phase"]!="sent"||!doc["action_required"].is_null(){return Err("failed report does not prove known terminal failure".into());} if failed.status=="needs_input"&&(doc["blockers"].as_array().is_none_or(|v|v.is_empty())||corrected_inputs.is_empty()){return Err("serial needs_input requires explicit verified corrected inputs and concrete blocker report".into());}
   let summary=doc["summary"].as_str().filter(|v|!v.trim().is_empty()).ok_or("missing reason in failed report")?;
-  let c=IsolatedCorrection{batch_id:cp.batch_id.clone(),batch_token:RuntimeState::batch_state_token(&cp),failed_id:failed_id.into(),failed_task_id:tid.clone(),failed_report_hash:model::hash_file(&p)?,failed_report:p,summary:bounded(summary,2400),instruction:instruction.into()};
+  let task=tasks.iter().find(|t|t.id==failed_id).ok_or("missing exact correction task")?;self.verify_corrected_inputs(j,snap,task,corrected_inputs)?;
+  let continuation_url=if continue_chat{let url=doc["chat_url"].as_str().filter(|u|gemlatch::delegate::is_specific_gemini_chat_url(u)&&u.starts_with("https://gemini.google.com/")).ok_or("prior task has no exact Gemini conversation")?;Some(url.to_owned())}else{None};
+  let c=IsolatedCorrection{batch_id:cp.batch_id.clone(),batch_token:RuntimeState::batch_state_token(&cp),failed_id:failed_id.into(),failed_task_id:tid.clone(),failed_report_hash:model::hash_file(&p)?,failed_report:p,summary:bounded(summary,2400),instruction:instruction.into(),corrected_inputs:corrected_inputs.to_vec(),continuation_url};
   Ok((stage.clone(),c,ok.len()))
  }
- fn correct(&self,id:&str,failed_id:&str,instruction:&str,dry_run:bool,revision:Option<u64>,batch_token:Option<&str>)->Res<Value>{
+ fn correct(&self,id:&str,failed_id:&str,instruction:&str,dry_run:bool,revision:Option<u64>,batch_token:Option<&str>,corrected_inputs:&[CorrectedInput],continue_chat:bool)->Res<Value>{
   let _lock=self.lock.lock().map_err(|_|"job store lock poisoned")?;let mut j=self.read(id)?;
-  let (stage,c,preserved)=match self.correction_preview(&j,failed_id,instruction){Ok(v)=>v,Err(e)=>return if dry_run{Ok(json!({"job_id":id,"revision":j.revision,"dry_run":true,"allowed":false,"reason":e}))}else{Err(e)}};
-  if dry_run{return Ok(json!({"job_id":id,"revision":j.revision,"dry_run":true,"allowed":true,"batch_state_token":c.batch_token,"failed_id":failed_id,"preserved_count":preserved,"reason":"new scoped corrective task only; preserve successful commits, never replay original sent task"}));}
+  let (stage,c,preserved)=match self.correction_preview(&j,failed_id,instruction,corrected_inputs,continue_chat){Ok(v)=>v,Err(e)=>return if dry_run{Ok(json!({"job_id":id,"revision":j.revision,"dry_run":true,"allowed":false,"reason":e}))}else{Err(e)}};
+  if dry_run{return Ok(json!({"job_id":id,"revision":j.revision,"dry_run":true,"allowed":true,"batch_state_token":c.batch_token,"failed_id":failed_id,"preserved_count":preserved,"corrected_input_count":corrected_inputs.len(),"continue_chat":continue_chat,"reason":"new scoped corrective task only; preserve successful commits, never replay original sent task"}));}
   if revision!=Some(j.revision)||batch_token!=Some(c.batch_token.as_str()){return Err("correction refused: obtain current exact dry-run revision and token".into());}
   j.corrections.insert(stage,c);j.status="queued".into();j.error=None;j.retry_unsent=false;j.revision+=1;j.updated_at=now();atomic(&self.path(id)?,&j)?;
   self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
@@ -405,6 +453,8 @@ impl JobEngine{
   let successful:Vec<Task>=tasks.iter().filter(|t|ok.iter().any(|i|i.id==t.id)).cloned().collect();
   if successful.len()!=ok.len()||successful.len()+1!=tasks.len(){return Err("correction task identity mismatch".into());}
   let failed=tasks.iter().find(|t|t.id==intent.failed_id).ok_or("failed task missing in original plan")?;
+  self.verify_corrected_inputs(j,&snap,failed,&intent.corrected_inputs)?;
+  if state.deliveries.is_none()&&ok.is_empty(){state.deliveries=Some(vec![]);j.works.insert(name.into(),state.clone());self.save(j)?;}
   if state.deliveries.is_none(){
    let mut success_cp=cp.clone();success_cp.items=ok.clone();
    let reports=self.report(&success_cp,&snap.path)?;
@@ -428,6 +478,7 @@ impl JobEngine{
   if corrected.len()!=1{return Err("correction returned unexpected report count".into());}
   // Restore original task label for the subsequent independent audit only;
   // the corrective task's actual unique task_id/receipt is preserved.
+  for a in self.verify_corrected_inputs(j,&snap,failed,&intent.corrected_inputs)?{j.artifacts.insert(a.path.clone(),a);}
   corrected[0].id=failed.id.clone();
   state.reports.extend(corrected);state.published=true;
   j.works.insert(name.into(),state.clone());self.save(j)?;Ok(state.reports)
@@ -451,7 +502,8 @@ impl JobEngine{
   let snap=state.snapshot.clone().ok_or("missing stage snapshot")?;
   let isolate=tasks.len()>1;
   if state.deliveries.is_none(){
-   let specs=tasks.iter().map(|t|model::task_json(t,format!("Use only the exact copied inputs and output paths in your isolated staging workspace. Original user request:\n{}\nAssigned work:\n{}\nInput paths: {}\nWrite paths: {}",j.request.prompt,t.prompt,t.read_paths.join(", "),t.write_paths.join(", ")),isolate,j.request.task_timeout_sec)).collect();
+   let continuation=name.strip_suffix("-correction1").and_then(|n|j.corrections.get(n)).and_then(|c|c.continuation_url.as_ref().map(|u|(u,&c.failed_task_id)));if continuation.is_some()&&tasks.len()!=1{return Err("conversation continuation requires one exact corrective task".into());}
+   let specs=tasks.iter().map(|t|{let mut v=model::task_json(t,format!("Use only the exact copied inputs and output paths in your isolated staging workspace. Original user request:\n{}\nAssigned work:\n{}\nInput paths: {}\nWrite paths: {}",j.request.prompt,t.prompt,t.read_paths.join(", "),t.write_paths.join(", ")),isolate,j.request.task_timeout_sec);if let Some((url,prior))=continuation{v["mode"]=json!("continue");v["continuation_chat_url"]=json!(url);v["continuation_prior_task_id"]=json!(prior);}v}).collect();
    let (reports,cp)=self.stage(j,name,&snap.path,specs,tasks.len()).await?;
    let snapshot=snap.clone();let ts=tasks.to_vec();let items=cp.items;
    let ds=tokio::task::spawn_blocking(move||staging::collect(&snapshot,&ts,&items,isolate)).await.map_err(|e|e.to_string())??;
@@ -586,7 +638,7 @@ fn tools()->Vec<Value>{let id=json!({"job_id":{"type":"string"}});vec![
  tool_schema("job_list","List native jobs and legacy read-only history; bounded pages.",json!({"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),&[]),
  tool_schema("job_health","Read gateway, Job engine and active/pending job health; no shell or browser operations.",json!({}),&[]),
  tool_schema("job_resume","Safe recovery. dry_run first; actual resume requires exact returned revision, never replays sent/ambiguous stages.",json!({"job_id":{"type":"string"},"dry_run":{"type":"boolean"},"expected_revision":{"type":"integer"}}),&["job_id"]),
- tool_schema("job_repair","Operator-authorized distinct correction of one known terminal failed sent item in an isolated write wave. Never replays original sent work. Preserves successful verified commits. Preview and exact revision/batch token required.",json!({"job_id":{"type":"string"},"failed_id":{"type":"string"},"instruction":{"type":"string"},"dry_run":{"type":"boolean"},"expected_revision":{"type":"integer"},"expected_batch_state_token":{"type":"string"}}),&["job_id","failed_id","instruction"])
+ tool_schema("job_repair","Operator-authorized distinct correction of one known terminal failed sent item in an isolated write wave. Never replays original sent work. Preserves successful verified commits. Preview and exact revision/batch token required.",json!({"job_id":{"type":"string"},"failed_id":{"type":"string"},"instruction":{"type":"string"},"dry_run":{"type":"boolean"},"expected_revision":{"type":"integer"},"expected_batch_state_token":{"type":"string"},"continue_chat":{"type":"boolean"},"corrected_inputs":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"before_sha256":{"type":"string"},"after_sha256":{"type":"string"}},"required":["path","before_sha256","after_sha256"],"additionalProperties":false}}}),&["job_id","failed_id","instruction"])
 ]}
 fn rpc_result(id:Value,v:Value)->Value{json!({"jsonrpc":"2.0","id":id,"result":v})}
 fn rpc_error(id:Value,code:i32,message:&str)->Value{json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})}
@@ -600,7 +652,7 @@ async fn dispatch(engine:&Arc<JobEngine>,name:&str,a:Value)->Res<Value>{
   "job_list"=>{let all=engine.list()?;let total=all.len();let offset=a["offset"].as_u64().unwrap_or(0).min(total as u64)as usize;let limit=a["limit"].as_u64().unwrap_or(100).clamp(1,200)as usize;Ok(json!({"jobs":all.into_iter().rev().skip(offset).take(limit).collect::<Vec<_>>(),"total":total,"next_offset":(offset+limit<total).then_some(offset+limit)}))},
   "job_health"=>{let t=engine.manager.current_tools();Ok(json!({"status":"ok","engine":"rust_native","glm_json_repair":std::env::var_os(format_repair::CONFIG).is_some(),"dedicated_browser_pool":std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v|v=="1"),"workspace":t.root(),"active_job":engine.active(),"worker_cap":engine.manager.max_global_workers,"shell_exec":engine.manager.allow_shell_exec,"active_tasks":t.task_bus().map(|b|b.active_task_ids()).unwrap_or_default(),"legacy_active_batches":engine.active_batches(engine.owner.lock().expect("job owner lock").batch.as_deref())?}))},
   "job_resume"=>engine.resume(jid()?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64()),
-  "job_repair"=>engine.correct(jid()?,a["failed_id"].as_str().ok_or("failed_id required")?,a["instruction"].as_str().ok_or("instruction required")?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64(),a["expected_batch_state_token"].as_str()),
+  "job_repair"=>engine.correct(jid()?,a["failed_id"].as_str().ok_or("failed_id required")?,a["instruction"].as_str().ok_or("instruction required")?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64(),a["expected_batch_state_token"].as_str(), &serde_json::from_value::<Vec<CorrectedInput>>(a.get("corrected_inputs").cloned().unwrap_or(json!([]))).map_err(|_|"invalid corrected_inputs")?,a["continue_chat"].as_bool().unwrap_or(false)),
   _=>Err("unknown job tool".into())
  }
 }
@@ -662,6 +714,15 @@ mod tests {
    cp.items[1].send_phase="send_state_unknown".into();assert!(correction_items(&cp,"bad",base).is_err());
    cp.items[1]=bad.clone();cp.items[1].retained_worktree=Some(PathBuf::from("retained"));assert!(correction_items(&cp,"bad",base).is_err());
    cp.items[1]=bad;cp.items[0].base_head=Some("different".into());assert!(correction_items(&cp,"bad",base).is_err());
+ }
+ #[test]
+ fn serial_review_correction_requires_terminal_specific_needs_input(){
+  let i=BatchCheckpointItem{id:"one".into(),status:"needs_input".into(),send_phase:"sent".into(),exit_reason:Some("needs_input".into()),exit_code:Some(3),task_id:Some("task_test".into()),report_path:Some("report.json".into()),..Default::default()};
+  let mut cp=BatchCheckpoint{status:"failed".into(),items:vec![i],..Default::default()};
+  assert!(correction_items(&cp,"one","base").is_ok());
+  assert!(!safe_partial(&cp));
+  cp.items[0].exit_reason=Some("needs_human".into());assert!(correction_items(&cp,"one","base").is_err());
+  cp.items[0].exit_reason=Some("needs_input".into());cp.items[0].send_phase="send_state_unknown".into();assert!(correction_items(&cp,"one","base").is_err());
  }
  #[test]
  fn no_replay_of_ambiguous_or_human_blocked(){
@@ -732,8 +793,8 @@ mod tests {
    }
   }));
   let server=tokio::spawn(async move{let _=axum::serve(listener,router).await;});
-  let dry=e.correct(&id,"bad","repair validator",true,None,None).unwrap();assert_eq!(dry["allowed"],true,"{dry}");
-  let revised=dry["revision"].as_u64();let token=dry["batch_state_token"].as_str();e.correct(&id,"bad","repair validator",false,revised,token).unwrap();
+  let dry=e.correct(&id,"bad","repair validator",true,None,None,&[],false).unwrap();assert_eq!(dry["allowed"],true,"{dry}");
+  let revised=dry["revision"].as_u64();let token=dry["batch_state_token"].as_str();e.correct(&id,"bad","repair validator",false,revised,token,&[],false).unwrap();
   let mut rx=e.change.subscribe();let until=tokio::time::Instant::now()+Duration::from_secs(25);
   loop{let j=e.read(&id).unwrap();if terminal(&j.status){assert_eq!(j.status,"completed","{}",j.error.unwrap_or_default());break;}assert!(tokio::time::timeout_at(until,rx.changed()).await.is_ok());}
   assert_eq!(fs::read_to_string(root.join("good.txt")).unwrap(),"original verified delivery");assert_eq!(fs::read_to_string(root.join("bad.txt")).unwrap(),"corrected delivery");

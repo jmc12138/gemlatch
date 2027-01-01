@@ -264,6 +264,10 @@ pub struct BatchTaskItem {
     pub task_file: Option<PathBuf>,
     pub template: Option<TaskTemplate>,
     pub mode: Option<String>,
+    #[serde(default,skip_serializing_if = "Option::is_none")]
+    pub continuation_chat_url: Option<String>,
+    #[serde(default,skip_serializing_if = "Option::is_none")]
+    pub continuation_prior_task_id: Option<String>,
     #[serde(default, alias = "workspace_root")]
     pub workspace: Option<PathBuf>,
     #[serde(default, alias = "constraints")]
@@ -1243,6 +1247,12 @@ pub(super) fn validate_and_plan_manifest(
         {
             return Err(format!("task '{label}' has unsupported mode '{mode}'"));
         }
+        if let Some(url)=item.continuation_chat_url.as_deref(){
+            if item.mode.as_deref()!=Some("continue")||max_parallel!=1||!url.starts_with("https://gemini.google.com/")||!super::session::is_specific_gemini_chat_url(url)||item.continuation_prior_task_id.as_ref().is_none_or(|id|crate::runtime_state::validate_task_id(id).is_err()){
+                return Err(format!("task '{label}': explicit continuation needs the exact existing HTTPS Gemini conversation and single worker"));
+            }
+        }
+        if item.continuation_prior_task_id.is_some()&&item.continuation_chat_url.is_none(){return Err(format!("task '{label}': prior task requires exact continuation URL"));}
         if item.access == Some(TaskAccess::ReadOnly)
             && matches!(
                 item.template,
@@ -2079,7 +2089,8 @@ fn build_item_delegate_options(
         task_reasoning: item_reasoning,
         web_model_candidates: item_models,
         continue_chat,
-        tab_url: None,
+        tab_url: task.item.continuation_chat_url.clone(),
+        continuation_prior_task_id:task.item.continuation_prior_task_id.clone(),
         force: false,
         timeout_sec,
         approval_timeout_sec: plan.defaults.approval_timeout_sec.unwrap_or(180),

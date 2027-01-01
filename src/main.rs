@@ -417,6 +417,7 @@ async fn main() {
                 web_model_candidates,
                 continue_chat: args.continue_chat || args.tab_url.is_some(),
                 tab_url: args.tab_url,
+                continuation_prior_task_id: None,
                 force: args.force,
                 timeout_sec: args.timeout_sec,
                 approval_timeout_sec: args.approval_timeout_sec,
