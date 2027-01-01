@@ -630,6 +630,13 @@ impl JobEngine{
  }
  async fn run_job(&self,j:&mut Job)->Res<()>{
   self.check_cancel(j)?;
+  // First dispatch cannot race past startup initialization. If the gateway
+  // has already claimed a Job, initialize/reconcile the idle pool here before
+  // admitting its first child stage. Resumed stages are never reset.
+  if j.dispatch_policy==1&&j.stages.is_empty()&&std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){
+   gemlatch::delegate::prepare_fixed_chat_pool(self.port,9222).await?;
+   self.check_cancel(j)?;
+  }
   let root=j.request.workspace.clone();
   while j.round<j.request.max_rounds{
    self.check_cancel(j)?;

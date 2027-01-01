@@ -735,6 +735,7 @@ fn receipt_matches(r:&Value,task_id:&str,chat:&str)->bool{
     r["task_id"].as_str()==Some(task_id)&&r["chat_url"].as_str().and_then(fixed_chat_identity).as_deref()==Some(chat)&&r["send_phase"]=="sent"&&r["action_required"].is_null()
 }
 fn settled_receipt(r:&Value,exact_correction:bool)->bool{
+    if !r["report_copy_pending_since"].is_null(){return false;}
     (r["status"]=="completed"&&r["exit_code"].as_i64()==Some(0))||
     (r["status"]=="cancelled"&&r["exit_reason"]=="cancelled")||
     (r["status"]=="failed"&&r["exit_reason"]=="failed")||
@@ -809,8 +810,20 @@ async fn bootstrap_prior(gateway_port:u16,cdp_port:u16,t:&CdpTarget,p:&PageProbe
     let item=cp["items"].as_array()?.iter().find(|i|i["task_id"].as_str()==Some(pid)&&i["target_id"].as_str()==Some(t.id.as_str())&&i["send_phase"]=="sent")?;
     if !matches!(item["status"].as_str(),Some("completed"|"cancelled"|"failed")){return None;}
     let receipt=make_receipt(item["report_path"].as_str()?,pid,&chat).ok()?;
-    if !settled_receipt(&read_receipt(&receipt).ok()?,false){return None;}
+    let final_report=read_receipt(&receipt).ok()?;if !final_report["report_copy_pending_since"].is_null()||!settled_receipt(&final_report,false){return None;}
     Some(FixedLane{role:role.into(),target_id:t.id.clone(),chat:Some(chat),last_task_id:Some(pid.into()),receipt:Some(receipt),pending_task_id:None,opening:false})
+}
+fn surplus_identity_clear(pool:&FixedLanePool,t:&CdpTarget,p:&PageProbe)->bool{
+    fixed_app_target(t)&&pool_idle(p)&&gemini_tab_urls_match(&p.url,&t.url)
+        &&!pool.lanes.iter().any(|l|l.target_id==t.id||l.pending_task_id.as_ref().is_some_and(|pending|p.last_user_task_id.as_ref()==Some(pending)))
+}
+async fn surplus_owner_settled(gateway_port:u16,cdp_port:u16,t:&CdpTarget,p:&PageProbe)->bool{
+    match managed_tab_origin(cdp_port,&t.id){
+        Ok(None)=>p.last_user_task_id.is_none(), // user authorized closing spare normal idle Gemini pages
+        Ok(Some(origin)) if origin.task_id.is_none()=>pool_fresh(p),
+        Ok(Some(_))=>bootstrap_prior(gateway_port,cdp_port,t,p).await.is_some(),
+        Err(_)=>false,
+    }
 }
 fn adopt_vacant(pool:&mut FixedLanePool,lane:FixedLane)->bool{
     if pool.lanes.iter().any(|l|l.target_id==lane.target_id){return false;}
@@ -881,10 +894,18 @@ async fn ensure_fixed_pool_step(gateway_port:u16,cdp_port:u16,selectors:&DomSele
     // Close one surplus confirmed-idle app page at a time. Recheck lease and
     // fresh page state immediately before closing; never close a selected lane.
     if cleanup&&(apps.len()>5||remaining.is_some()&&apps.len()>=5){
-        if let Some((t,_))=candidates.iter().find(|(t,_)|!pool.lanes.iter().any(|l|lane_live(l,t))){
-            let latest=fixed_probe(t,selectors).await?;
-            if !pool_idle(&latest)||!gemini_tab_urls_match(&latest.url,&t.url)||super::cdp_lease::tab_lease_record_present(cdp_port,&t.id){return Err("surplus page no longer verified idle; no tab closed".into());}
-            close_tab(cdp_port,&t.id,Duration::from_secs(5)).await.map_err(|_|"surplus Gemini close result uncertain; inspect existing tabs before retrying")?;
+        for (t,p) in &candidates{
+            if !surplus_identity_clear(&pool,t,p)||!surplus_owner_settled(gateway_port,cdp_port,t,p).await{continue;}
+            // Hold the same exclusive target lease as dispatch/explicit close.
+            // Check ownership and live state again with both guards held.
+            let Some(_lease)=CdpTargetLease::try_acquire(cdp_port,&t.id,"t_c1ea0000",None,300).map_err(|_|"cannot acquire surplus Gemini lease")?else{continue;};
+            let refreshed=list_targets(cdp_port,Duration::from_secs(5)).await.map_err(|_|"surplus tab refresh failed")?;
+            let Some(current)=refreshed.iter().find(|v|v.id==t.id)else{return Ok(None);};
+            let latest=fixed_probe(current,selectors).await?;
+            if !surplus_identity_clear(&pool,current,&latest)||!gemini_tab_urls_match(&current.url,&t.url)
+                ||!surplus_owner_settled(gateway_port,cdp_port,current,&latest).await{continue;}
+            close_tab(cdp_port,&current.id,Duration::from_secs(5)).await.map_err(|_|"surplus Gemini close result uncertain; inspect existing tabs before retrying")?;
+            if list_targets(cdp_port,Duration::from_secs(5)).await.map_err(|_|"cannot verify surplus close")?.iter().any(|v|v.id==current.id){return Err("surplus Gemini close not verified; no further page mutation".into());}
             return Ok(None);
         }
         return Err("surplus Gemini pages are not verified idle; no additional page opened or forced closed".into());
@@ -1069,6 +1090,20 @@ mod fixed_lane_tests{
         let actual=read_receipt(&receipt).unwrap();assert!(settled_receipt(&actual,false));
         assert!(!receipt_matches(&actual,"task_other","https://gemini.google.com/app/abc"));
         fs::write(&p,b"{}").unwrap();assert!(read_receipt(&receipt).is_err());
+    }
+    #[test]fn surplus_filter_protects_assigned_and_pending_tasks(){
+        let mut pool=empty_fixed_pool();
+        let mut t=CdpTarget{id:"11111111111111111111111111111111".into(),target_type:"page".into(),title:String::new(),url:"https://gemini.google.com/app/abc".into(),web_socket_debugger_url:None};
+        let mut p=PageProbe{url:t.url.clone(),logged_in:true,input_ready:true,input_empty:true,..Default::default()};
+        assert!(surplus_identity_clear(&pool,&t,&p));
+        pool.lanes[0].target_id=t.id.clone();assert!(!surplus_identity_clear(&pool,&t,&p));
+        pool.lanes[0].target_id="22222222222222222222222222222222".into();pool.lanes[0].pending_task_id=Some("t_abc".into());p.last_user_task_id=Some("t_abc".into());
+        assert!(!surplus_identity_clear(&pool,&t,&p));p.last_user_task_id=None;p.input_empty=false;assert!(!surplus_identity_clear(&pool,&t,&p));
+        p.input_empty=true;t.url="https://example.org/app".into();p.url=t.url.clone();assert!(!surplus_identity_clear(&pool,&t,&p));
+    }
+    #[test]fn copy_pending_report_is_never_settled(){
+        let mut r=json!({"status":"completed","exit_code":0,"report_copy_pending_since":123});
+        assert!(!settled_receipt(&r,false));r["report_copy_pending_since"]=Value::Null;assert!(settled_receipt(&r,false));
     }
     #[test]fn startup_surplus_policy_never_accepts_non_app_or_draft(){
         let mut p=PageProbe{url:"https://gemini.google.com/app/abc".into(),logged_in:true,input_ready:true,input_empty:true,..Default::default()};
