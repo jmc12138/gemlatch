@@ -813,8 +813,9 @@ fn fixed_receipt_verified(record:&FixedReceipt,pid:&str,chat:&str,target_id:&str
         allow_retired&&!correction&&retired_receipt_matches(record,&r,pid,chat,target_id)
     }else{receipt_matches(&r,pid,chat)&&settled_receipt(&r,correction)})
 }
-fn save_retired_history(lane_path:&Path,pid:&str,record:&FixedReceipt)->Result<(),String>{
-    let dir=crate::runtime_state::make_directory(&lane_path.parent().ok_or("fixed lane directory missing")?.join("retired-lanes")).map_err(|e|e.to_string())?;
+fn save_lane_history(lane_path:&Path,folder:&str,pid:&str,record:&impl Serialize)->Result<(),String>{
+    validate_task_id(pid).map_err(|e|e.to_string())?;
+    let dir=crate::runtime_state::make_directory(&lane_path.parent().ok_or("fixed lane directory missing")?.join(folder)).map_err(|e|e.to_string())?;
     let path=dir.join(format!("{pid}.json"));
     let b=serde_json::to_vec_pretty(record).map_err(|e|e.to_string())?;
     if path.exists(){
@@ -852,9 +853,62 @@ async fn retire_terminal_pending(gateway_port:u16,cdp_port:u16,selectors:&DomSel
         prior_path:prior.path.clone(),prior_sha256:prior.sha256.clone()
     })};
     if !fixed_receipt_verified(&record,pid,chat,&t.id,false,true){return Ok(None);}
-    save_retired_history(lane_path,pid,&record)?;
+    save_lane_history(lane_path,"retired-lanes",pid,&record)?;
     lane.last_task_id=Some(pid.to_owned());lane.pending_task_id=None;lane.receipt=Some(record);
     Ok(Some(lease))
+}
+fn unsent_gate_evidence_matches(e:&TerminalEvidence,r:&Value,chat:&str,target_id:&str)->bool{
+    e.lease_absent&&e.checkpoint_token.len()==64&&e.checkpoint_token.bytes().all(|b|b.is_ascii_hexdigit())&&
+        e.status=="failed"&&e.exit_code==13&&e.exit_reason=="gate_mismatch"&&
+        r["task_id"]==e.task_id&&r["status"]=="failed"&&r["exit_code"].as_i64()==Some(13)&&r["exit_reason"]=="gate_mismatch"&&r["send_phase"]=="not_sent"&&
+        r["mcp_tool_calls"].as_u64()==Some(0)&&r["changed_files"].as_array().is_some_and(Vec::is_empty)&&
+        r["action_required"].is_null()&&r["report_copy_pending_since"].is_null()&&r["report_copy_error"].is_null()&&r["retained_worktree"].is_null()&&
+        e.target_id.as_deref().is_none_or(|id|id==target_id)&&
+        (r["target_id"].is_null()||r["target_id"].as_str()==Some(target_id))&&
+        (r["chat_url"].is_null()||r["chat_url"].as_str().and_then(fixed_chat_identity).as_deref()==Some(chat))
+}
+fn retired_idle_page(lane:&FixedLane,t:&CdpTarget,p:&PageProbe)->bool{
+    !lane.opening&&lane.pending_task_id.is_none()&&lane_live(lane,t)&&
+        pool_idle(p)&&gemini_tab_urls_match(&p.url,&t.url)&&lane.last_task_id.as_ref()==p.last_user_task_id.as_ref()&&lane.last_task_id.is_some()
+}
+fn unsent_conflict_origin(proof:&RetiredProof,origin:&ManagedTabOrigin,cdp_port:u16,target_id:&str)->bool{
+    proof.origin_confirmed&&proof.target_id==target_id&&origin.cdp_port==cdp_port&&origin.target_id==target_id&&
+        origin.task_id.as_deref().is_some_and(|id|id!=proof.evidence.task_id&&validate_task_id(id).is_ok())&&
+        origin.batch_id.is_some()
+}
+#[allow(clippy::too_many_arguments)]
+async fn restore_retired_unsent_origin(gateway_port:u16,cdp_port:u16,selectors:&DomSelectors,lane_path:&Path,pool:&FixedLanePool,idx:usize,t:&CdpTarget,p:&PageProbe)->Result<(),String>{
+    let lane=&pool.lanes[idx];
+    let (Some(record),Some(pid),Some(chat))=(&lane.receipt,lane.last_task_id.as_deref(),lane.chat.as_deref())else{return Ok(());};
+    let Some(proof)=record.retired.as_ref()else{return Ok(());};
+    if !proof.origin_confirmed||!retired_idle_page(lane,t,p)||!fixed_receipt_verified(record,pid,chat,&t.id,false,true){return Ok(());}
+    let Some(origin)=managed_tab_origin(cdp_port,&t.id).map_err(|_|"fixed terminal origin unavailable")?else{return Ok(());};
+    if !unsent_conflict_origin(proof,&origin,cdp_port,&t.id){return Ok(());}
+    let (Some(attempt),Some(batch))=(origin.task_id.as_deref(),origin.batch_id.as_deref())else{return Ok(());};
+    if fixed_role(Some(batch)).ok()!=Some(lane.role.as_str())||
+        pool.lanes.iter().any(|l|l.pending_task_id.as_deref()==Some(attempt)||l.last_task_id.as_deref()==Some(attempt)){return Ok(());}
+    let route=format!("/local/tasks/{attempt}/unsent-gate-lane-evidence");
+    let Ok(value)=get_json::<Value>(gateway_port,&route,Duration::from_secs(5)).await else{return Ok(());};
+    let Ok(e)=serde_json::from_value::<TerminalEvidence>(value)else{return Ok(());};
+    if e.task_id!=attempt||e.batch_id!=batch{return Ok(());}
+    let unsent=FixedReceipt{path:e.report_path.clone(),sha256:e.report_sha256.clone(),retired:None};
+    if !read_receipt(&unsent).is_ok_and(|r|unsent_gate_evidence_matches(&e,&r,chat,&t.id)){return Ok(());}
+    let Some(_lease)=CdpTargetLease::try_acquire(cdp_port,&t.id,attempt,Some(batch),300).map_err(|_|"fixed terminal lease unavailable")?else{return Ok(());};
+    if managed_tab_origin(cdp_port,&t.id).map_err(|_|"fixed terminal origin unavailable")?.as_ref()!=Some(&origin){return Ok(());}
+    let current=list_targets(cdp_port,Duration::from_secs(5)).await.map_err(|_|"fixed terminal refresh failed")?;
+    let Some(current)=current.iter().find(|c|c.id==t.id&&c.target_type=="page"&&fixed_chat_identity(&c.url).as_deref()==Some(chat))else{return Ok(());};
+    let latest=fixed_probe(current,selectors).await?;
+    if let Some(block)=fixed_pool_block(&latest){return Err(format!("Gemini pool human action required: {block}"));}
+    if !retired_idle_page(lane,current,&latest){return Ok(());}
+    let Ok(value)=get_json::<Value>(gateway_port,&route,Duration::from_secs(5)).await else{return Ok(());};
+    if value!=serde_json::to_value(&e).map_err(|er|er.to_string())?||
+        !read_receipt(&unsent).is_ok_and(|r|unsent_gate_evidence_matches(&e,&r,chat,&t.id))||
+        !fixed_receipt_verified(record,pid,chat,&t.id,false,true){return Ok(());}
+    if managed_tab_origin(cdp_port,&t.id).map_err(|_|"fixed terminal origin unavailable")?.as_ref()!=Some(&origin){return Ok(());}
+    save_lane_history(lane_path,"origin-restores",attempt,&json!({"kind":"verified_unsent_origin_restore_evidence","unsent":e,"origin":origin,"retired":record}))?;
+    remember_managed_tab(cdp_port,&t.id,Some(pid),Some(&proof.evidence.batch_id),false).map_err(|e|e.to_string())?;
+    if !retired_receipt_origin_verified(record,cdp_port,&t.id){return Err("fixed unsent origin restoration not verified".into());}
+    Ok(())
 }
 fn make_receipt(path:&str,pid:&str,chat:&str)->Result<FixedReceipt,String>{
     let path=fs::canonicalize(path).map_err(|_|"fixed lane report path unavailable")?;
@@ -862,6 +916,21 @@ fn make_receipt(path:&str,pid:&str,chat:&str)->Result<FixedReceipt,String>{
     let r:Value=serde_json::from_slice(&b).map_err(|_|"fixed lane report invalid")?;
     if !receipt_matches(&r,pid,chat){return Err("fixed lane report identity or send phase mismatch".into());}
     Ok(FixedReceipt{path,sha256:bytes_hash(&b),retired:None})
+}
+fn fixed_prior_session_fields(record:&FixedReceipt,r:&Value,chat:&str,target_id:&str)->(Option<String>,Option<String>){
+    let mut ui_mode=r["ui_mode"].as_str().map(str::to_owned);
+    let mut web_model=r["web_model"].as_str().map(str::to_owned);
+    if let Some(proof)=&record.retired
+        && (r["ui_mode"].is_null()||r["web_model"].is_null())
+        && proof.chat==chat&&proof.target_id==target_id{
+        let prior=FixedReceipt{path:proof.prior_path.clone(),sha256:proof.prior_sha256.clone(),retired:None};
+        if let Some(saved)=retirement_prior_report(&prior,&proof.prior_task_id,chat)
+            && saved["status"]=="completed"&&saved["exit_code"].as_i64()==Some(0)&&saved["exit_reason"]=="completed"&&saved["target_id"].as_str()==Some(target_id){
+            if r["ui_mode"].is_null(){ui_mode=saved["ui_mode"].as_str().map(str::to_owned);}
+            if r["web_model"].is_null(){web_model=saved["web_model"].as_str().map(str::to_owned);}
+        }
+    }
+    (ui_mode,web_model)
 }
 pub(super) fn fixed_lane_prior_session(target_id:&str,url:&str)->Result<DelegateSession,String>{
     let (_,p)=read_fixed_lanes()?;
@@ -871,7 +940,8 @@ pub(super) fn fixed_lane_prior_session(target_id:&str,url:&str)->Result<Delegate
     let record=l.receipt.as_ref().ok_or("fixed lane durable receipt missing")?;
     let r=read_receipt(record)?;
     if !(if record.retired.is_some(){retired_receipt_matches(record,&r,prior,&chat,target_id)}else{receipt_matches(&r,prior,&chat)}){return Err("fixed lane durable receipt identity mismatch".into());}
-    Ok(DelegateSession{target_id:target_id.into(),chat_url:url.into(),mentioned_app:None,ui_mode:r["ui_mode"].as_str().map(str::to_owned),web_model:r["web_model"].as_str().map(str::to_owned),updated_at:Utc::now().to_rfc3339(),task_id:Some(prior.clone()),batch_id:None})
+    let (ui_mode,web_model)=fixed_prior_session_fields(record,&r,&chat,target_id);
+    Ok(DelegateSession{target_id:target_id.into(),chat_url:url.into(),mentioned_app:None,ui_mode,web_model,updated_at:Utc::now().to_rfc3339(),task_id:Some(prior.clone()),batch_id:None})
 }
 pub(super) fn fixed_lane_prior_task(target_id:&str)->Result<Option<String>,String>{
     let (_,p)=read_fixed_lanes()?;
@@ -1100,6 +1170,7 @@ pub async fn prepare_fixed_chat_pool_for_job(gateway_port:u16,cdp_port:u16,requi
                 if let Some(_lease)=retire_terminal_pending(gateway_port,cdp_port,&strict,&path,&mut pool.lanes[idx],unique,t,&p).await?{
                     save_fixed_lanes(&path,&pool)?;
                 }
+                restore_retired_unsent_origin(gateway_port,cdp_port,&strict,&path,&pool,idx,t,&p).await?;
                 let lane=&pool.lanes[idx];
                 let prior_verified=if let (Some(chat),Some(prior),Some(receipt))=(&lane.chat,&lane.last_task_id,&lane.receipt){
                     pool_idle(&p)&&p.last_user_task_id.as_ref()==Some(prior)&&fixed_receipt_verified(receipt,prior,chat,&t.id,false,true)&&
@@ -1172,6 +1243,7 @@ async fn select_fixed_lane(gateway_port:u16,cdp_port:u16,batch_id:Option<&str>,p
                 }
                 if pool.lanes[idx].pending_task_id.is_some(){continue;}
             }
+            if allow_retired{restore_retired_unsent_origin(gateway_port,cdp_port,&strict,&path,&pool,idx,&t,&probe).await?;}
             let lane=&pool.lanes[idx];if lane.opening{continue;}
             let specific=fixed_chat_identity(&t.url);
             let prior=probe.last_user_task_id.clone();
@@ -1227,7 +1299,7 @@ mod fixed_lane_tests{
         let prior_id="t_00000000000000000000000000000001";
         let pid="t_00000000000000000000000000000002";
         let prior_path=d.path().join("prior.json");
-        let prior_doc=json!({"task_id":prior_id,"chat_url":chat,"target_id":target,"send_phase":"sent","status":"completed","exit_code":0,"exit_reason":"completed"});
+        let prior_doc=json!({"task_id":prior_id,"chat_url":chat,"target_id":target,"send_phase":"sent","status":"completed","exit_code":0,"exit_reason":"completed","ui_mode":"task","web_model":"Neon"});
         fs::write(&prior_path,serde_json::to_vec(&prior_doc).unwrap()).unwrap();
         let prior=make_receipt(prior_path.to_str().unwrap(),prior_id,chat).unwrap();
         let report_path=d.path().join("failure.json");
@@ -1240,6 +1312,13 @@ mod fixed_lane_tests{
             let evidence=TerminalEvidence{task_id:pid.into(),batch_id:"j_0123456789abcdef0123-c0-w0".into(),revision:13,checkpoint_token:"1".repeat(64),batch_index:0,status:status.into(),exit_code:code,exit_reason:reason.into(),target_id:None,report_path:path.clone(),report_sha256:hash.clone(),lease_absent:true};
             let mut record=FixedReceipt{path,sha256:hash,retired:Some(RetiredProof{evidence,chat:chat.into(),target_id:target.into(),origin_confirmed:true,adopted_compound:false,prior_task_id:prior_id.into(),prior_path:prior.path.clone(),prior_sha256:prior.sha256.clone()})};
             assert!(fixed_receipt_verified(&record,pid,chat,target,false,true));
+            assert_eq!(fixed_prior_session_fields(&record,&original,chat,target),(Some("task".into()),Some("Neon".into())));
+            let present=json!({"ui_mode":"chat","web_model":"Carbon"});
+            assert_eq!(fixed_prior_session_fields(&record,&present,chat,target),(Some("chat".into()),Some("Carbon".into())));
+            assert_eq!(fixed_prior_session_fields(&record,&json!({"ui_mode":"chat","web_model":null}),chat,target),(Some("chat".into()),Some("Neon".into())));
+            assert_eq!(fixed_prior_session_fields(&record,&original,chat,"wrong"),(None,None));
+            assert_eq!(fixed_prior_session_fields(&record,&original,"wrong",target),(None,None));
+            assert_eq!(fixed_prior_session_fields(&prior,&original,chat,target),(None,None));
             let exact=ManagedTabOrigin{cdp_port:9222,target_id:target.into(),task_id:Some(pid.into()),batch_id:Some("j_0123456789abcdef0123-c0-w0".into())};
             let mut conflict=exact.clone();conflict.task_id=Some(prior_id.into());
             let proof=record.retired.as_ref().unwrap();
@@ -1266,6 +1345,7 @@ mod fixed_lane_tests{
                 let bytes=serde_json::to_vec(&bad).unwrap();fs::write(&prior_path,&bytes).unwrap();
                 record.retired.as_mut().unwrap().prior_sha256=bytes_hash(&bytes);
                 assert!(!fixed_receipt_verified(&record,pid,chat,target,false,true));
+                assert_eq!(fixed_prior_session_fields(&record,&original,chat,target),(None,None));
             }
             fs::write(&prior_path,serde_json::to_vec(&prior_doc).unwrap()).unwrap();record.retired.as_mut().unwrap().prior_sha256=prior.sha256.clone();
             assert!(!fixed_receipt_verified(&record,pid,chat,target,true,true));
@@ -1312,6 +1392,33 @@ mod fixed_lane_tests{
             assert!(!fixed_receipt_verified(&record,pid,chat,target,false,true));
         }
         assert_eq!(prior.sha256,bytes_hash(&fs::read(&prior.path).unwrap()));
+    }
+    #[test]fn unsent_gate_origin_restore_requires_exact_terminal_proof_and_old_marker(){
+        let pid="t_00000000000000000000000000000001";let attempt="t_00000000000000000000000000000002";
+        let chat="https://gemini.google.com/app/abc";let target="11111111111111111111111111111111";
+        let batch="j_0123456789abcdef0123-c0-w0";
+        let old=TerminalEvidence{task_id:pid.into(),batch_id:batch.into(),revision:13,checkpoint_token:"1".repeat(64),batch_index:0,status:"completed".into(),exit_code:0,exit_reason:"completed".into(),target_id:None,report_path:PathBuf::from("fixture"),report_sha256:"0".repeat(64),lease_absent:true};
+        let mut proof=RetiredProof{evidence:old,chat:chat.into(),target_id:target.into(),origin_confirmed:true,adopted_compound:false,prior_task_id:"task_prior".into(),prior_path:PathBuf::from("prior"),prior_sha256:"2".repeat(64)};
+        let mut origin=ManagedTabOrigin{cdp_port:9222,target_id:target.into(),task_id:Some(attempt.into()),batch_id:Some(batch.into())};
+        assert!(unsent_conflict_origin(&proof,&origin,9222,target));
+        origin.task_id=Some(pid.into());assert!(!unsent_conflict_origin(&proof,&origin,9222,target));
+        origin.task_id=Some(attempt.into());proof.origin_confirmed=false;assert!(!unsent_conflict_origin(&proof,&origin,9222,target));
+        proof.origin_confirmed=true;origin.target_id="wrong".into();assert!(!unsent_conflict_origin(&proof,&origin,9222,target));
+        let mut e=proof.evidence.clone();e.task_id=attempt.into();e.status="failed".into();e.exit_code=13;e.exit_reason="gate_mismatch".into();
+        let r=json!({"task_id":attempt,"status":"failed","exit_code":13,"exit_reason":"gate_mismatch","send_phase":"not_sent","mcp_tool_calls":0,"changed_files":[]});
+        assert!(unsent_gate_evidence_matches(&e,&r,chat,target));
+        for (field,value) in [("task_id",json!(pid)),("status",json!("completed")),("send_phase",json!("sent")),("send_phase",Value::Null),("exit_reason",json!("gateway_unreachable")),("mcp_tool_calls",json!(1)),("changed_files",json!(["file"])),("action_required",json!("human")),("report_copy_error",json!("error")),("report_copy_pending_since",json!(1)),("retained_worktree",json!("retained")),("chat_url",json!("https://gemini.google.com/app/wrong")),("target_id",json!("wrong"))]{
+            let mut bad=r.clone();bad[field]=value;assert!(!unsent_gate_evidence_matches(&e,&bad,chat,target));
+        }
+        e.target_id=Some("wrong".into());assert!(!unsent_gate_evidence_matches(&e,&r,chat,target));
+        e.target_id=None;e.lease_absent=false;assert!(!unsent_gate_evidence_matches(&e,&r,chat,target));
+        let mut lane=vacant_lane("worker");lane.target_id=target.into();lane.chat=Some(chat.into());lane.last_task_id=Some(pid.into());
+        let page=CdpTarget{id:target.into(),target_type:"page".into(),title:String::new(),url:chat.into(),web_socket_debugger_url:None};
+        let mut probe=PageProbe{url:chat.into(),logged_in:true,input_ready:true,input_empty:true,last_user_task_id:Some(pid.into()),..Default::default()};
+        assert!(retired_idle_page(&lane,&page,&probe));
+        probe.last_user_task_id=Some(attempt.into());assert!(!retired_idle_page(&lane,&page,&probe));
+        probe.last_user_task_id=Some(pid.into());probe.approval_card_visible=true;assert!(!retired_idle_page(&lane,&page,&probe));
+        probe.approval_card_visible=false;lane.pending_task_id=Some(attempt.into());assert!(!retired_idle_page(&lane,&page,&probe));
     }
     #[test]fn adopted_terminal_binding_requires_prior_completion_exact_marker_and_unique_pending(){
         let pid="t_00000000000000000000000000000002";let prior="t_00000000000000000000000000000001";
