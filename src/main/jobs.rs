@@ -102,6 +102,7 @@ struct Work{snapshot:Option<Snapshot>,deliveries:Option<Vec<Delivery>>,published
 struct Job{
  schema_version:u32,job_id:String,request:Request,status:String,revision:u64,created_at:u64,updated_at:u64,
  #[serde(default)]dispatch_policy:u8,
+ #[serde(default)]prompt_version:u8,
  #[serde(default)]cancel_requested:bool,
  #[serde(default)]retry_unsent:bool,
  #[serde(default)]prior_root:Option<PathBuf>,
@@ -207,7 +208,7 @@ impl JobEngine{
   let task_timeout_sec=args.task_timeout_sec.or_else(||old.as_ref().map(|o|o.request.task_timeout_sec)).unwrap_or_else(timeout_default);
   let req=Request{prompt:args.prompt,workspace,max_parallel:args.max_parallel,max_rounds:args.max_rounds,task_timeout_sec,expected_outputs:args.expected_outputs};
   if let Some(o)=old{if o.request!=req{return Err("idempotency key reused with different request".into());}if !terminal(&o.status){self.wake.notify_one();}return Ok(o.status())}
-  let j=Job{schema_version:2,job_id:id,request:req,status:"queued".into(),dispatch_policy:1,revision:1,created_at:now(),updated_at:now(),cancel_requested:false,retry_unsent:false,prior_root:None,workspace_restore:None,active_stage:None,error:None,round:0,wave:0,plan:None,done_tasks:BTreeSet::new(),stages:BTreeMap::new(),works:BTreeMap::new(),artifacts:BTreeMap::new(),round_history:vec![],reviews:BTreeMap::new(),final_review:None,corrections:BTreeMap::new()};
+  let j=Job{schema_version:2,job_id:id,request:req,status:"queued".into(),dispatch_policy:1,prompt_version:model::CURRENT_PROMPT_VERSION,revision:1,created_at:now(),updated_at:now(),cancel_requested:false,retry_unsent:false,prior_root:None,workspace_restore:None,active_stage:None,error:None,round:0,wave:0,plan:None,done_tasks:BTreeSet::new(),stages:BTreeMap::new(),works:BTreeMap::new(),artifacts:BTreeMap::new(),round_history:vec![],reviews:BTreeMap::new(),final_review:None,corrections:BTreeMap::new()};
   atomic(&path,&j)?;self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
  }
  fn cancel(&self,id:&str)->Res<Value>{
@@ -218,6 +219,7 @@ impl JobEngine{
   j.revision+=1;j.updated_at=now();atomic(&self.path(id)?,&j)?;self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
  }
  fn resume_preview(&self,j:&Job)->Res<(bool,String)>{
+  if let Err(reason)=model::validate_prompt_version(j.prompt_version){return Ok((false,reason));}
   if j.cancel_requested||!matches!(j.status.as_str(),"paused"|"failed"){return Ok((false,"only paused/failed, non-cancelled native jobs can resume".into()));}
   if let Some(s)=j.active_stage.as_ref().and_then(|name|j.stages.get(name)){
    if let Some(cp)=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?{
@@ -295,6 +297,7 @@ impl JobEngine{
   Ok(out)
  }
  fn correction_preview(&self,j:&Job,failed_id:&str,instruction:&str,corrected_inputs:&[CorrectedInput],continue_chat:bool)->Res<(String,IsolatedCorrection,usize)>{
+  model::validate_prompt_version(j.prompt_version)?;
   if j.status!="paused"||j.cancel_requested||instruction.trim().is_empty()||instruction.len()>8000{return Err("correction requires a paused, noncancelled Job and explicit bounded instruction".into());}
   if self.active()||self.manager.current_tools().task_bus().is_some_and(|b|b.active_task_count()>0||b.in_flight_calls()>0)||self.active_batches(None)?{return Err("wait for all original workers to exit before correction".into());}
   let stage=j.active_stage.as_ref().ok_or("missing active stage")?;
@@ -599,11 +602,12 @@ impl JobEngine{
 
  async fn review_wave(&self,j:&mut Job,label:&str,tasks:&[Task],reports:&[Report])->Res<()>{
   let root=j.request.workspace.clone();let mut pending:Vec<Task>=tasks.to_vec();let mut latest=reports.to_vec();
+  let reviewer=model::structured_prompt(model::REVIEWER,j.prompt_version)?;
   for attempt in 0..=2{
    let review_name=format!("{label}-v{attempt}");
    let specs:Vec<Value>=pending.iter().enumerate().map(|(idx,t)|{
     let summary=latest.iter().find(|r|r.id==t.id).map(|r|bounded(&r.summary,1800)).unwrap_or_default();
-    let prompt=if j.dispatch_policy==1{format!("{}\nUSER REQUEST:\n{}\nSHARED GLOBAL REQUIREMENTS:\n{}\nASSIGNED COMPLETE DELIVERABLE:\n{}\nEnd-to-end acceptance: {}\nExpected files: {:?}\nInput scopes: {:?}\nWorker claims (verify independently): {}",model::REVIEWER,j.request.prompt,j.plan.as_ref().map(|p|p.shared_requirements.as_str()).unwrap_or(""),t.prompt,t.acceptance_note,t.write_paths,t.read_paths,summary)}else{format!("{}\nUSER REQUEST:\n{}\nASSIGNED TASK:\n{}\nExpected files: {:?}\nInput paths: {:?}\nWorker claims: {}",model::REVIEWER,j.request.prompt,t.prompt,t.write_paths,t.read_paths,summary)};
+    let prompt=if j.dispatch_policy==1{format!("{}\nUSER REQUEST:\n{}\nSHARED GLOBAL REQUIREMENTS:\n{}\nASSIGNED COMPLETE DELIVERABLE:\n{}\nEnd-to-end acceptance: {}\nExpected files: {:?}\nInput scopes: {:?}\nWorker claims (verify independently): {}",reviewer,j.request.prompt,j.plan.as_ref().map(|p|p.shared_requirements.as_str()).unwrap_or(""),t.prompt,t.acceptance_note,t.write_paths,t.read_paths,summary)}else{format!("{}\nUSER REQUEST:\n{}\nASSIGNED TASK:\n{}\nExpected files: {:?}\nInput paths: {:?}\nWorker claims: {}",reviewer,j.request.prompt,t.prompt,t.write_paths,t.read_paths,summary)};
     model::task_json(&Task{id:format!("review{idx}"),prompt:prompt.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None},prompt,false,j.request.task_timeout_sec)
    }).collect();
    let (rs,_)=self.stage(j,&review_name,&root,specs,if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){1}else if j.dispatch_policy==1{self.execution_cap(j).min(pending.len())}else{pending.len()}).await?;
@@ -622,6 +626,7 @@ impl JobEngine{
   Err("review retry exhausted".into())
  }
  async fn run_job(&self,j:&mut Job)->Res<()>{
+  model::validate_prompt_version(j.prompt_version)?;
   self.check_cancel(j)?;
   if j.dispatch_policy==1&&j.stages.is_empty()&&std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){
    gemlatch::delegate::prepare_fixed_chat_pool(self.port,9222).await?;
@@ -634,7 +639,7 @@ impl JobEngine{
     self.ensure_workspace(j,&root).await?;
     let evidence=bounded(&j.round_history.join("\n"),10000);
     let delivered=bounded(&j.artifacts.keys().cloned().collect::<Vec<_>>().join("\n"),10000);
-    let prompt=format!("{}\n{}\nVERIFIED PREVIOUS ROUNDS:\n{}\nDELIVERED FILES (do not repeat unless fixing):\n{}",if j.dispatch_policy==1{model::WHOLE_TASK_PLANNER}else{model::PLANNER},j.request.prompt,evidence,delivered);
+    let prompt=format!("{}\n{}\nVERIFIED PREVIOUS ROUNDS:\n{}\nDELIVERED FILES (do not repeat unless fixing):\n{}",model::structured_prompt(if j.dispatch_policy==1{model::WHOLE_TASK_PLANNER}else{model::PLANNER},j.prompt_version)?,j.request.prompt,evidence,delivered);
     let mut valid=None;let mut last_error=String::new();
     for attempt in 0..=2 {
       let corrected=if attempt==0{prompt.clone()}else{format!("{prompt}\nPrevious read-only planning report failed structural validation: {}. Reduce the number of complete independent deliverables in the queue or express input directories compactly if size was the problem. Never fragment a single deliverable or drop requirements; use campaign continuation for remaining whole units.",bounded(&last_error,600))};
@@ -667,7 +672,7 @@ impl JobEngine{
    for t in &plan.tasks{summary.push_str(&format!("; verified {}: {}",t.id,t.write_paths.join(", ")))}
    if plan.campaign_complete{
     self.ensure_workspace(j,&root).await?;
-    let prompt=format!("{}\nFINAL CAMPAIGN AUDIT: inspect the user's complete requirements, inventory and actual outputs, not just prior claims. Is EVERY required unit complete?\nREQUEST:\n{}\nPREVIOUS ROUNDS:\n{}\nTHIS ROUND:\n{}\nArtifacts:\n{}",model::REVIEWER,j.request.prompt,bounded(&j.round_history.join("\n"),10000),bounded(&summary,5000),bounded(&j.artifacts.keys().cloned().collect::<Vec<_>>().join("\n"),12000));
+    let prompt=format!("{}\nFINAL CAMPAIGN AUDIT: inspect the user's complete requirements, inventory and actual outputs, not just prior claims. Is EVERY required unit complete?\nREQUEST:\n{}\nPREVIOUS ROUNDS:\n{}\nTHIS ROUND:\n{}\nArtifacts:\n{}",model::structured_prompt(model::REVIEWER,j.prompt_version)?,j.request.prompt,bounded(&j.round_history.join("\n"),10000),bounded(&summary,5000),bounded(&j.artifacts.keys().cloned().collect::<Vec<_>>().join("\n"),12000));
     let task=Task{id:"finalreview".into(),prompt:prompt.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};
     let (rs,_)=self.stage(j,&format!("c{}-final",j.round),&root,vec![model::task_json(&task,prompt,false,j.request.task_timeout_sec)],1).await?;
     let final_review=self.parse_structured::<Review>(j,format_repair::Kind::Review,&rs[0].summary).await?;
@@ -822,9 +827,42 @@ mod tests {
  }
  fn args(key:&str)->SubmitArgs{SubmitArgs{prompt:"analyze sample".into(),workspace:None,idempotency_key:Some(key.into()),max_parallel:4,max_rounds:4,task_timeout_sec:Some(60),expected_outputs:vec![]}}
  #[tokio::test]
+ async fn legacy_completed_review_stage_preserves_prompt_hash_without_dispatch(){
+  let temp=tempfile::tempdir().unwrap();let port=41984;let manager=manager(temp.path(),port);
+  let runtime=manager.runtime.clone().unwrap();let store=runtime.reports().parent().unwrap().join("jobs");
+  let store=gemlatch::runtime_state::make_directory(&store).unwrap();
+  let root=manager.current_tools().root().to_path_buf();
+  let e=JobEngine{manager,runtime,port,store,lock:Mutex::new(()),owner:Mutex::new(Owner::default()),change:watch::channel(0).0,wake:Notify::new(),shutdown:CancellationToken::new()};
+  let raw=json!({"schema_version":2,"job_id":"j_00000000000000000001","request":{"prompt":"fixture","workspace":root,"max_parallel":4,"max_rounds":1,"task_timeout_sec":600,"expected_outputs":[]},"status":"paused","dispatch_policy":1,"revision":71,"created_at":1,"updated_at":1});
+  let mut j:Job=serde_json::from_value(raw).unwrap();
+  assert_eq!(j.prompt_version,0);
+  let name="c0-w0-v0";let bid=format!("{}-{name}",j.job_id);let tid="task_legacy_review";
+  let legacy=model::structured_prompt(model::REVIEWER,j.prompt_version).unwrap();
+  let task=Task{id:"review0".into(),prompt:legacy.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};
+  let specs=vec![model::task_json(&task,legacy,false,600)];
+  let request_hash=model::hash(&serde_json::to_vec(&specs).unwrap());
+  let report=e.runtime.reports().join(format!("{tid}.json"));
+  atomic(&report,&json!({"task_id":tid,"exit_code":0,"summary":"saved review"})).unwrap();
+  let cp=BatchCheckpoint{schema_version:BATCH_CHECKPOINT_SCHEMA_VERSION,batch_id:bid.clone(),status:"completed".into(),workspace_root:Some(root.clone()),revision:1,items:vec![BatchCheckpointItem{id:"review0".into(),task_id:Some(tid.into()),status:"completed".into(),send_phase:"sent".into(),exit_code:Some(0),report_path:Some(report.to_string_lossy().into_owned()),..Default::default()}],..Default::default()};
+  e.runtime.set_batch_checkpoint(&cp).unwrap();
+  j.stages.insert(name.into(),Stage{batch_id:bid.clone(),request_hash:request_hash.clone(),workspace:root.clone(),done:true,admission:Some("confirmed".into()),..Default::default()});
+  atomic(&e.path(&j.job_id).unwrap(),&j).unwrap();
+  let (reports,completed)=e.stage(&mut j,name,&root,specs,1).await.unwrap();
+  assert_eq!(reports.len(),1);assert_eq!(reports[0].task_id,tid);assert_eq!(completed.revision,1);
+  assert_eq!(e.read(&j.job_id).unwrap().revision,71);
+  let upgraded=model::structured_prompt(model::REVIEWER,model::CURRENT_PROMPT_VERSION).unwrap();
+  let changed=vec![model::task_json(&task,upgraded,false,600)];
+  assert_eq!(e.stage(&mut j,name,&root,changed,1).await.unwrap_err(),"stage replay identity mismatch");
+  assert_eq!(e.read(&j.job_id).unwrap().stages[name].request_hash,request_hash);
+  assert_eq!(e.runtime.batch_progress(&bid).unwrap().unwrap().revision,1);
+  j.prompt_version=255;
+  assert!(!e.resume_preview(&j).unwrap().0);
+  assert!(e.run_job(&mut j).await.is_err());
+ }
+ #[tokio::test]
  async fn queued_cancel_and_stable_idempotency(){
   let temp=tempfile::tempdir().unwrap();let shut=CancellationToken::new();let e=JobEngine::new(manager(temp.path(),41983),41983,shut.clone()).unwrap();
-  let a=e.submit(args("key")).unwrap();let id=a["job_id"].as_str().unwrap();assert_eq!(e.submit(args("key")).unwrap()["job_id"],id);
+  let a=e.submit(args("key")).unwrap();let id=a["job_id"].as_str().unwrap();assert_eq!(e.read(id).unwrap().prompt_version,model::CURRENT_PROMPT_VERSION);assert_eq!(e.submit(args("key")).unwrap()["job_id"],id);
   assert_eq!(e.cancel(id).unwrap()["status"],"cancelled");let b=e.submit(args("key")).unwrap();assert_eq!(b["status"],"cancelled");shut.cancel();
  }
  #[tokio::test]

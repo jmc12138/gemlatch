@@ -272,10 +272,21 @@ pub(super) fn artifact(root:&Path,path:&str)->Res<Artifact>{
     }
     Ok(Artifact{path:path.into(),sha256:hash_file(&f)?,bytes:m.len()})
 }
-pub(super) const PLANNER:&str="You are Gemini Lead. Inspect ORIGINAL workspace using read-only MCP. The host merely forwards the user request. Plan up to 12 concise, coarse-grained tasks for the NEXT campaign round; use shorter next rounds if you need many file paths. A campaign may have many rounds. Emit valid JSON, not Markdown or pseudo-JSON. Keep summary in plain prose without embedded double quotes (use single quotes for quoted labels). Encode any exact text in JSON strings with escapes for double quotes, backslashes and control characters; never insert literal newlines in a JSON string. Before returning, verify the JSON parses and all fields match the schema. Return ONLY JSON inside the required nonce: {\"summary\":\"round goal\",\"tasks\":[{\"id\":\"unique\",\"prompt\":\"worker instruction\",\"read_paths\":[\"exact existing input file\"],\"write_paths\":[\"exact output file\"],\"depends_on\":[],\"acceptance_note\":\"objective verification\",\"timeout_sec\":1800}],\"campaign_complete\":false,\"continuation\":\"remaining scope, follow-up next round\"}. Mark campaign_complete true only if this round will finish the ENTIRE user request; if no remaining work, tasks may be empty. Include all EXACT existing input files a writer requires: its isolated snapshot contains ONLY those files and existing declared output files. No absolute paths/globs, no protected files. Independent tasks use disjoint write scopes; dependent tasks explicitly list dependencies. Use document/chapters, never page-at-a-time. Large binary rendering can be a separate task; do not fabricate PDFs. Respect previous verified deliveries; do not redo them. User request:";
-pub(super) const WHOLE_TASK_PLANNER:&str="You are the read-only Lead dispatcher of general-purpose long-running Gemini Task-mode agents. Read the complete user goal and actual workspace before planning. DEFAULT: allocate ONE end-to-end Task for ONE complete deliverable. Only split into multiple Tasks when their complete deliverables are genuinely independent or have necessary real data dependencies. Do not distribute sequential internal thinking, reading, designing, translating, editing, rendering, building, testing, or fixing of one deliverable across workers. A worker owns that deliverable from understanding the full source, planning its internal steps, directly invoking MCP, creating/modifying files, testing and correcting, through final checked delivery. A long or complex goal is not itself a reason to fragment it. For multiple independent deliverables, queue up to 12 whole Tasks; the native executor refills its four available execution lanes as each Task finishes. Provide a shared_requirements string covering global format, terminology, style, interfaces, constraints, quality and user-specific standards that every worker must apply. Preserve original user requirements; discover actual dependencies and enough context for each worker to understand its complete deliverable. read_paths may name exact existing files or exact relative input directories, not absolute paths, globs or protected paths. write_paths lists exact final deliverable and necessary output files, not unrestricted directories. Never invent a completed artifact. Set realistic task_timeout_sec budgets; workers may continue in Task mode for a substantial complete job. A Task may internally work in stages within its same session, without a new dispatch. Each Task must have a concrete end-to-end acceptance_note with objective output and quality checks, not merely a step done. Emit valid JSON, not Markdown or pseudo-JSON. Keep summary in plain prose without embedded double quotes (use single quotes for quoted labels). Encode any exact text in JSON strings with escapes for double quotes, backslashes and control characters; never insert literal newlines in a JSON string. Before returning, verify the JSON parses and all fields match the schema. Return ONLY JSON inside the required nonce: {\"summary\":\"round goal\",\"shared_requirements\":\"global quality, format, terminology and context\",\"tasks\":[{\"id\":\"whole-unit-id\",\"prompt\":\"complete deliverable goal, full source context and constraints\",\"read_paths\":[\"exact input file or directory\"],\"write_paths\":[\"exact deliverable output file\"],\"depends_on\":[],\"acceptance_note\":\"complete deliverable and quality checks\",\"timeout_sec\":7200}],\"campaign_complete\":false,\"continuation\":\"remaining full deliverables\"}. Mark campaign_complete true only when every required complete deliverable is accounted for; no remaining work may use an empty task list. If more units remain, continue another queue of complete deliverables. User request:";
+pub(super) const PLANNER:&str="You are Gemini Lead. Inspect ORIGINAL workspace using read-only MCP. The host merely forwards the user request. Plan up to 12 concise, coarse-grained tasks for the NEXT campaign round; use shorter next rounds if you need many file paths. A campaign may have many rounds. Return ONLY JSON inside the required nonce: {\"summary\":\"round goal\",\"tasks\":[{\"id\":\"unique\",\"prompt\":\"worker instruction\",\"read_paths\":[\"exact existing input file\"],\"write_paths\":[\"exact output file\"],\"depends_on\":[],\"acceptance_note\":\"objective verification\",\"timeout_sec\":1800}],\"campaign_complete\":false,\"continuation\":\"remaining scope, follow-up next round\"}. Mark campaign_complete true only if this round will finish the ENTIRE user request; if no remaining work, tasks may be empty. Include all EXACT existing input files a writer requires: its isolated snapshot contains ONLY those files and existing declared output files. No absolute paths/globs, no protected files. Independent tasks use disjoint write scopes; dependent tasks explicitly list dependencies. Use document/chapters, never page-at-a-time. Large binary rendering can be a separate task; do not fabricate PDFs. Respect previous verified deliveries; do not redo them. User request:";
+pub(super) const WHOLE_TASK_PLANNER:&str="You are the read-only Lead dispatcher of general-purpose long-running Gemini Task-mode agents. Read the complete user goal and actual workspace before planning. DEFAULT: allocate ONE end-to-end Task for ONE complete deliverable. Only split into multiple Tasks when their complete deliverables are genuinely independent or have necessary real data dependencies. Do not distribute sequential internal thinking, reading, designing, translating, editing, rendering, building, testing, or fixing of one deliverable across workers. A worker owns that deliverable from understanding the full source, planning its internal steps, directly invoking MCP, creating/modifying files, testing and correcting, through final checked delivery. A long or complex goal is not itself a reason to fragment it. For multiple independent deliverables, queue up to 12 whole Tasks; the native executor refills its four available execution lanes as each Task finishes. Provide a shared_requirements string covering global format, terminology, style, interfaces, constraints, quality and user-specific standards that every worker must apply. Preserve original user requirements; discover actual dependencies and enough context for each worker to understand its complete deliverable. read_paths may name exact existing files or exact relative input directories, not absolute paths, globs or protected paths. write_paths lists exact final deliverable and necessary output files, not unrestricted directories. Never invent a completed artifact. Set realistic task_timeout_sec budgets; workers may continue in Task mode for a substantial complete job. A Task may internally work in stages within its same session, without a new dispatch. Each Task must have a concrete end-to-end acceptance_note with objective output and quality checks, not merely a step done. Return ONLY JSON inside the required nonce: {\"summary\":\"round goal\",\"shared_requirements\":\"global quality, format, terminology and context\",\"tasks\":[{\"id\":\"whole-unit-id\",\"prompt\":\"complete deliverable goal, full source context and constraints\",\"read_paths\":[\"exact input file or directory\"],\"write_paths\":[\"exact deliverable output file\"],\"depends_on\":[],\"acceptance_note\":\"complete deliverable and quality checks\",\"timeout_sec\":7200}],\"campaign_complete\":false,\"continuation\":\"remaining full deliverables\"}. Mark campaign_complete true only when every required complete deliverable is accounted for; no remaining work may use an empty task list. If more units remain, continue another queue of complete deliverables. User request:";
 
-pub(super) const REVIEWER:&str="You are an independent Gemini Reviewer. Inspect actual delivered files in original workspace and compare the input, assigned task, and user requirements. Do not edit. Emit valid JSON, not Markdown or pseudo-JSON. Keep summary in plain prose without embedded double quotes (use single quotes for quoted labels). Encode any exact text in JSON strings with escapes for double quotes, backslashes and control characters; never insert literal newlines in a JSON string. Before returning, verify the JSON parses and all fields match the schema. Return ONLY JSON inside required nonce: {\"verdict\":\"pass|revise|blocked\",\"summary\":\"specific verified facts\",\"repair_prompt\":\"if revise, exact correction\",\"write_paths\":[\"original exact paths only\"]}. Do not pass based solely on worker claims.";
+pub(super) const REVIEWER:&str="You are an independent Gemini Reviewer. Inspect actual delivered files in original workspace and compare the input, assigned task, and user requirements. Do not edit. Return ONLY JSON inside required nonce: {\"verdict\":\"pass|revise|blocked\",\"summary\":\"specific verified facts\",\"repair_prompt\":\"if revise, exact correction\",\"write_paths\":[\"original exact paths only\"]}. Do not pass based solely on worker claims.";
+pub(super) const CURRENT_PROMPT_VERSION:u8=1;
+const STRUCTURED_JSON_HINT:&str="Emit valid JSON, not Markdown or pseudo-JSON. Keep summary in plain prose without embedded double quotes (use single quotes for quoted labels). Encode any exact text in JSON strings with escapes for double quotes, backslashes and control characters; never insert literal newlines in a JSON string. Before returning, verify the JSON parses and all fields match the schema. ";
+pub(super) fn validate_prompt_version(version:u8)->Res<()>{
+ match version{0|1=>Ok(()),_=>Err("unsupported persisted prompt version; no dispatch".into())}
+}
+pub(super) fn structured_prompt(base:&str,version:u8)->Res<String>{
+ validate_prompt_version(version)?;
+ if version==0{return Ok(base.to_owned())}
+ let (before,after)=base.split_once("Return ONLY JSON").ok_or("structured prompt marker missing")?;
+ Ok(format!("{before}{STRUCTURED_JSON_HINT}Return ONLY JSON{after}"))
+}
 pub(super) fn task_json(t:&Task,prompt:String,isolate:bool,default_timeout:u64)->Value{
     let write=!t.write_paths.is_empty();
     let mut v=json!({"id":t.id,"prompt":prompt,"template":if write{"build"}else{"recon"},"access":if write{"write"}else{"read_only"},"isolate":isolate&&write,"timeout_sec":t.timeout_sec.unwrap_or(default_timeout),"acceptance_note":if t.acceptance_note.is_empty(){vec![]}else{vec![t.acceptance_note.clone()]}});
@@ -287,26 +298,39 @@ mod tests{
  use super::*;
  #[test]
  fn structured_prompts_require_valid_json_and_preserve_schema() {
-     for prompt in [PLANNER, WHOLE_TASK_PLANNER, REVIEWER] {
+     for (base,legacy_hash,current_hash) in [
+         (PLANNER,"6c3268dc44ff6f3caae285f28eab09aca349f96ebe5a32a1d17de61b3b1208f8","075e632c6372b61ab3f71e71e563a894cda1e428c3fff7cad9abbfe56e1ed2eb"),
+         (WHOLE_TASK_PLANNER,"105bcbec75d9abca5f2241cabacfb9285364ff0930ceb3746ec2cef04d66a065","23001dddd04b2d1f7784842e46da98836a7c3929c7ef6f933e8cc21144daaaab"),
+         (REVIEWER,"5db8a3b56a7ed7a7da4b226a1fba1031a7bce1e38d4236f4f31c8841b7b4b201","8b4d2a79d704818240cdff8554efd39ef16b1875e4e2a4b4f52e8ee61a99077d"),
+     ] {
+         let legacy=structured_prompt(base,0).unwrap();
+         assert_eq!(hash(legacy.as_bytes()),legacy_hash);
+         let prompt=structured_prompt(base,CURRENT_PROMPT_VERSION).unwrap();
+         assert_eq!(hash(prompt.as_bytes()),current_hash);
          assert!(prompt.contains("without embedded double quotes"));
          assert!(prompt.contains("verify the JSON parses"));
          assert!(prompt.contains("Return ONLY JSON"));
+         assert!(structured_prompt(base,255).is_err());
      }
      let schema = |prompt: &str| -> Value {
          let example = prompt.split_once("nonce: ").unwrap().1;
          serde_json::Deserializer::from_str(example).into_iter::<Value>().next().unwrap().unwrap()
      };
-     for prompt in [PLANNER, WHOLE_TASK_PLANNER] {
-         let plan: Plan = serde_json::from_value(schema(prompt)).unwrap();
-         assert_eq!(plan.tasks.len(), 1);
-         assert!(!plan.tasks[0].prompt.is_empty());
-         assert!(!plan.tasks[0].acceptance_note.is_empty());
-         assert!(!plan.campaign_complete);
+     for version in [0,CURRENT_PROMPT_VERSION] {
+         for base in [PLANNER,WHOLE_TASK_PLANNER] {
+             let prompt=structured_prompt(base,version).unwrap();
+             let plan: Plan = serde_json::from_value(schema(&prompt)).unwrap();
+             assert_eq!(plan.tasks.len(), 1);
+             assert!(!plan.tasks[0].prompt.is_empty());
+             assert!(!plan.tasks[0].acceptance_note.is_empty());
+             assert!(!plan.campaign_complete);
+         }
+         let prompt=structured_prompt(REVIEWER,version).unwrap();
+         let review: Review = serde_json::from_value(schema(&prompt)).unwrap();
+         assert_eq!(review.verdict, "pass|revise|blocked");
+         assert!(!review.repair_prompt.is_empty());
+         assert_eq!(review.write_paths.len(), 1);
      }
-     let review: Review = serde_json::from_value(schema(REVIEWER)).unwrap();
-     assert_eq!(review.verdict, "pass|revise|blocked");
-     assert!(!review.repair_prompt.is_empty());
-     assert_eq!(review.write_paths.len(), 1);
  }
  #[test]fn paths_and_invalid_pdf(){let d=tempfile::tempdir().unwrap();let r=fs::canonicalize(d.path()).unwrap();assert!(target(&r,"../x").is_err());assert!(rel("C:/x").is_err());assert!(rel("x/.git/y").is_err());fs::write(r.join("x.pdf"),"not a pdf").unwrap();assert!(artifact(&r,"x.pdf").is_err());}
  #[test]fn large_path_rich_plan_is_not_limited_by_the_prompt_budget(){
