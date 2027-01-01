@@ -191,6 +191,7 @@ async fn submit(
     let body = serde_json::json!({
         "manifest": args.manifest,
         "max_parallel": args.max_parallel,
+        "adaptive_parallelism": args.adaptive_parallelism,
         "base_ref": args.base_ref,
         "stop_on_error": args.stop_on_error,
         "cdp_port": args.cdp_port,
@@ -219,8 +220,13 @@ async fn submit(
         value["origin"] = origin_str.into();
     }
     value["ok"] = true.into();
-    value["message"] =
-        "Batch accepted and queued. Use batch_wait with the returned batch_id.".into();
+    value["message"] = if value.get("semantic_duplicate").and_then(Value::as_bool) == Some(true) {
+        "Equivalent active work already exists; reuse its batch_id and wait, do not resubmit.".into()
+    } else if value.get("idempotent_replay").and_then(Value::as_bool) == Some(true) {
+        "Idempotent replay returned the existing batch. Use its batch_id.".into()
+    } else {
+        "Batch accepted and queued. Use batch_wait with the returned batch_id.".into()
+    };
     Ok(value)
 }
 
@@ -1008,6 +1014,35 @@ async fn task_result(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn batch_submit_model_alias_round_trips_through_checkpoint() {
+        use crate::delegate::{BatchManifest, prepare_batch_submission};
+
+        let input = json!({"manifest": {
+            "defaults": {"ui_mode": "task", "model": "Default"},
+            "tasks": [{"prompt": "Probe", "model": ["First", "Second"]}]
+        }});
+        let args: BatchSubmitArgs = crate::tools::arguments(input.as_object().cloned()).unwrap();
+        let manifest: BatchManifest = serde_json::from_value(args.manifest.clone()).unwrap();
+        let prepare = |manifest| {
+            prepare_batch_submission(
+                manifest, None, None, false, std::path::Path::new("."), None, false,
+            )
+        };
+        let saved = prepare(manifest).unwrap().checkpoint.manifest_json.unwrap();
+        assert_eq!(saved["defaults"]["ui_mode"], "task");
+        assert_eq!(saved["defaults"]["web_model"], "Default");
+        assert_eq!(saved["tasks"][0]["web_model"], json!(["First", "Second"]));
+        assert!(saved["tasks"][0].get("model").is_none());
+
+        let mut invalid = args.manifest;
+        invalid["tasks"][0]["task_reasoning"] = json!("deep");
+        let err = prepare(serde_json::from_value(invalid.clone()).unwrap()).unwrap_err();
+        assert!(err.contains("mutually exclusive"));
+        invalid["tasks"][0]["web_model"] = json!("Duplicate");
+        assert!(serde_json::from_value::<BatchManifest>(invalid).is_err());
+    }
 
     #[tokio::test]
     async fn enrich_counts_cancelled_metrics_path_and_bounds_whole_payload() {

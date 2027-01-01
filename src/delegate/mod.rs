@@ -37,7 +37,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::cdp::{CdpClient, CdpTarget, list_targets};
-use crate::gemini_dom::{DomSelectors, PageProbe, probe_page};
+use crate::gemini_dom::{DomSelectors, PageProbe};
 use crate::local_http::{get_json, post_json};
 use crate::sandbox::strip_verbatim_prefix;
 use crate::task_bus::{TaskStatus, TaskTemplate};
@@ -438,8 +438,8 @@ pub async fn probe_cdp_status(
         && let Some(ws_url) = &tab.web_socket_debugger_url
     {
         match CdpClient::connect(ws_url, Duration::from_secs(5)).await {
-            Ok(cdp) => match probe_page(&cdp, &selectors).await {
-                Ok(probe) => probe_result = Some(probe),
+            Ok(mut cdp) => match monitor::observe_page(&mut cdp, &selectors).await {
+                Ok(observation) => probe_result = Some(observation.value),
                 Err(err) => {
                     crate::error_log::record_dom_error("probe_cdp", &err);
                     probe_error = Some(err.to_string());

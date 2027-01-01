@@ -30,6 +30,11 @@ use tokio_util::sync::CancellationToken;
 use super::server::{LocalAppState, WorkspaceManager, task_bus_status};
 use gemlatch::git_diff::resolve_git_head;
 
+#[path = "managed/efficiency.rs"]
+mod efficiency;
+#[path = "managed/resume.rs"]
+mod resume;
+
 type HttpError = (StatusCode, Json<Value>);
 type HttpResult<T> = Result<T, HttpError>;
 
@@ -1348,6 +1353,8 @@ struct BatchSubmitRequest {
     #[serde(default)]
     idempotency_key: Option<String>,
     #[serde(default)]
+    adaptive_parallelism: Option<bool>,
+    #[serde(default)]
     origin: BatchOrigin,
     #[serde(default)]
     workspace_root: Option<PathBuf>,
@@ -1860,8 +1867,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                                 })?;
                         }
                     }
-                    let policy =
-                        AdvicePolicy::from_environment(state.manager.max_global_workers);
+                    let policy = efficiency::adaptive_policy(&runtime, state.manager.max_global_workers);
                     let cooldowns = runtime.cooldowns().map_err(internal)?;
                     let advice = advise(
                         &prepared.manifest,
@@ -2019,14 +2025,19 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         manifest.batch_id = Some(format!("batch_idem_{}", &key_hash[..24]));
                     }
                     let idempotency = if let Some(key_hash) = idempotency_key_hash {
-                            let request_hash = serde_json::to_vec(&json!({
+                            let mut request_identity = json!({
                                 "manifest": &manifest,
                                 "max_parallel": request.max_parallel,
                                 "base_ref": &request.base_ref,
                                 "stop_on_error": request.stop_on_error,
                                 "cdp_port": request.cdp_port,
                                 "workspace_root": strip_verbatim_prefix(&top_level_root),
-                            })).map(|bytes| {
+                            });
+                            // Keep pre-upgrade hashes stable for legacy/false callers.
+                            if request.adaptive_parallelism.unwrap_or(false) {
+                                request_identity["adaptive_parallelism"] = true.into();
+                            }
+                            let request_hash = serde_json::to_vec(&request_identity).map(|bytes| {
                                 use sha2::{Digest, Sha256};
                                 Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>()
                             })
@@ -2118,8 +2129,38 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     }
                     let mut checkpoint = prepared.checkpoint;
                     checkpoint.origin = request.origin;
-                    if let Some(manifest) = checkpoint.manifest_json.as_mut() {
-                        state.manager.current_tools().redactor().redact_value(manifest);
+                    let redactions = if let Some(manifest) = checkpoint.manifest_json.as_mut() {
+                        state.manager.current_tools().redactor().redact_value(manifest)
+                    } else { 0 };
+                    if redactions == 0 && let Some(existing) = efficiency::active_duplicate(&runtime, &checkpoint).map_err(internal)? {
+                        if let Some((key_hash, request_hash)) = &idempotency {
+                            runtime.set_batch_idempotency_record(key_hash, &gemlatch::runtime_state::BatchIdempotencyRecord {
+                                request_hash: request_hash.clone(), batch_id: existing.batch_id.clone(),
+                                created_at: gemlatch::clock::Utc::now().to_rfc3339(),
+                            }).map_err(internal)?;
+                        }
+                        let token = RuntimeState::batch_state_token(&existing);
+                        let checkpoint_path = runtime.batch_checkpoint_path(&existing.batch_id).map_err(internal)?;
+                        drop(update);
+                        return Ok(Json(json!({"batch_id":existing.batch_id,"status":existing.status,"origin":existing.origin,
+                            "max_parallel":existing.max_parallel,"revision":existing.revision,"checkpoint_path":strip_verbatim_prefix(checkpoint_path),
+                            "token":token.clone(),"next_token":token,"idempotent_replay":true,"semantic_duplicate":true})));
+                    }
+                    // Apply the optional adaptive cap to scheduling, not the immutable
+                    // original manifest/isolation contract or the idempotency identity.
+                    let requested_parallel = checkpoint.max_parallel;
+                    let adaptive_applied = request.adaptive_parallelism.unwrap_or(false);
+                    checkpoint.adaptive_parallelism = adaptive_applied;
+                    if adaptive_applied {
+                        let cooldowns = runtime.cooldowns().map_err(internal)?;
+                        let policy = efficiency::adaptive_policy(&runtime, state.manager.max_global_workers);
+                        let advice = advise(&prepared.manifest, Some(requested_parallel), &cooldowns, &policy)
+                            .map_err(|msg| error(StatusCode::BAD_REQUEST, "invalid_batch_manifest", msg))?;
+                        if advice.recommended_max_parallel == 0 || !advice.blocked_tasks.is_empty() {
+                            return Err(error(StatusCode::TOO_MANY_REQUESTS, "model_cooldown",
+                                format!("Adaptive scheduler paused before dispatch; model cooldown applies to {} task(s). Respect provider cooldown and retry the original request later.", advice.blocked_tasks.len())));
+                        }
+                        checkpoint.max_parallel = advice.recommended_max_parallel.min(requested_parallel).max(1);
                     }
                     runtime
                         .prepare_batch_manifest(&mut checkpoint)
@@ -2209,11 +2250,14 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         "token": token.clone(),
                         "next_token": token,
                         "idempotent_replay": false,
+                        "adaptive_parallelism": adaptive_applied,
+                        "requested_max_parallel": requested_parallel,
                     })))
                 },
             )
             .layer(DefaultBodyLimit::max(gemlatch::budgets::HTTP_BODY_BYTES)),
         )
+        .route("/local/batches/{batch_id}/resume", post(resume::resume_batch))
         .route(
             "/local/batches/{batch_id}/wait",
             get(

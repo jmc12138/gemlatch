@@ -207,6 +207,7 @@ fn health_names_match_loopback_mcp_tools_for_all_startup_capabilities() {
         "batch_list",
         "workspace_switch",
         "batch_concurrency_advice",
+        "context_delta", "tab_list", "tab_open", "tab_close", "task_status", "health_check", "usage_diagnostics", "batch_resume",
     ];
     for mask in 0..8 {
         let (delegate, shell, image) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
@@ -375,13 +376,13 @@ fn delegate_flag_controls_tool_count_and_rejects_when_disabled() {
     let full_delegate = TestServer::spawn(true, true);
     let (_, health_body) = http_request(full_delegate.port, "GET", "/health", &[], None).unwrap();
     let health: Value = serde_json::from_str(&health_body).unwrap();
-    assert_eq!(health["tools"], 19);
+    assert_eq!(health["tools"], 27);
     assert_eq!(health["delegate"], true);
     let tools = full_delegate.rpc("tools/list", None)["result"]["tools"]
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 19);
+    assert_eq!(tools.len(), 27);
     let get_tool = tools
         .iter()
         .find(|t| t["name"] == "get_pending_task")
@@ -629,7 +630,7 @@ fn allowlist_enable_delegate_true_exposes_delegate_and_orchestration_tools() {
         enable_delegate: tools.enable_delegate(),
         allow_read_image: false,
     });
-    assert_eq!(defs.len(), 18);
+    assert_eq!(defs.len(), 26);
 }
 
 #[test]

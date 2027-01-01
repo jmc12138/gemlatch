@@ -58,6 +58,12 @@ pub(super) fn extract_approval_tool(reply: &str) -> Option<String> {
 }
 
 const DEFAULT_READY_TIMEOUT_SEC: u64 = 60;
+const MISSING_GATE_HYDRATION_GRACE: Duration = Duration::from_secs(20);
+
+fn missing_gate_grace_elapsed(elapsed: Duration, ready_timeout: Duration) -> bool {
+    // Respect a caller-shortened overall readiness deadline; start explicit gate verification only after the bounded grace.
+    elapsed >= MISSING_GATE_HYDRATION_GRACE.min(ready_timeout)
+}
 
 pub(super) fn parse_ready_timeout_secs(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
@@ -514,6 +520,33 @@ pub(super) async fn execute_delegate_internal(
     Box::pin(execute_prepared(prepared)).await
 }
 
+// Apply installation defaults only after item/CLI/defaults/environment resolution.
+pub(super) fn apply_model_policy(opts: &mut DelegateOptions) {
+    // The local Task workflow defaults to Neon, independent of prompt type.
+    // Explicit model and reasoning selections remain authoritative.
+    if opts.ui_mode.is_none() {
+        opts.ui_mode = Some("task".to_owned());
+    }
+    if let Some(reasoning) = opts.task_reasoning {
+        let reasoning = reasoning.resolve(&opts.prompt);
+        opts.task_reasoning = Some(reasoning);
+        opts.ui_mode = Some("task".to_owned());
+        opts.web_model_candidates = reasoning
+            .web_model_candidates()
+            .iter()
+            .map(|model| (*model).to_owned())
+            .collect();
+    } else if ui_mode_matches(opts.ui_mode.as_deref(), "task")
+        && opts.web_model_candidates.is_empty()
+    {
+        opts.web_model_candidates.push("Neon".into());
+        // Review dispatch relies on this source to protect the primary task ID.
+        if opts.model_source.as_deref() != Some("review") {
+            opts.model_source = Some("default-neon".into());
+        }
+    }
+}
+
 pub(super) async fn prepare_delegate(
     mut opts: DelegateOptions,
 ) -> Result<PreparedDelegate, DelegateError> {
@@ -574,25 +607,7 @@ pub(super) async fn prepare_delegate(
         };
         opts.model_source = Some(source.into());
     }
-    if opts.task_reasoning.is_none()
-        && opts.web_model_candidates.is_empty()
-        && opts
-            .ui_mode
-            .as_deref()
-            .is_some_and(|mode| ui_mode_matches(Some(mode), "task"))
-    {
-        opts.task_reasoning = Some(super::TaskReasoning::Auto);
-    }
-    if let Some(reasoning) = opts.task_reasoning {
-        let reasoning = reasoning.resolve(&opts.prompt);
-        opts.task_reasoning = Some(reasoning);
-        opts.ui_mode = Some("task".to_owned());
-        opts.web_model_candidates = reasoning
-            .web_model_candidates()
-            .iter()
-            .map(|model| (*model).to_owned())
-            .collect();
-    }
+    apply_model_policy(&mut opts);
     let mut selectors = DomSelectors::load_optional(opts.selectors_path.as_deref())
         .map_err(|err| DelegateError::new(DelegateErrorKind::LocalError, err.to_string()))?;
 
@@ -1033,6 +1048,11 @@ pub(super) async fn execute_prepared(
             return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable, err));
         }
     };
+    // Record origin while the target lease is held. Failure disables later host cleanup;
+    // it does not interrupt dispatch or convert an adopted user tab into a managed tab.
+    let _ = super::cdp_lease::remember_managed_tab(
+        opts.cdp_port, &target.id, Some(&task_id), opts.batch_id.as_deref(), opened_new_tab,
+    );
     let Some(ws_url) = target.web_socket_debugger_url.as_deref() else {
         if opened_new_tab {
             let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
@@ -1465,7 +1485,7 @@ impl DelegatePage<'_> {
                         break baseline;
                     }
                     let first_seen = *complete_without_gates_since.get_or_insert_with(Instant::now);
-                    if first_seen.elapsed() >= Duration::from_secs(5) {
+                    if missing_gate_grace_elapsed(first_seen.elapsed(), ready_timeout) {
                         let baseline = ReplyBaseline::from(&probe);
                         web_meta.ui_mode = probe.ui_mode;
                         web_meta.web_model = probe.web_model;
@@ -1488,6 +1508,7 @@ impl DelegatePage<'_> {
                 }
             } else {
                 interactive_ready_streak = 0;
+                complete_without_gates_since = None;
             }
             if Instant::now() >= ready_deadline {
                 return Err(StartError::Delegate(DelegateError::new(
@@ -2908,6 +2929,15 @@ mod tests {
         AcceptanceDeadline, Duration, HumanBlock, Instant, McpHeartbeat, PageProbe, ReplyStability,
         desktop_notify_disabled,
     };
+
+    #[test]
+    fn missing_gate_grace_is_bounded_and_allows_slow_controls() {
+        use super::missing_gate_grace_elapsed;
+        assert!(!missing_gate_grace_elapsed(Duration::from_secs(5), Duration::from_secs(60)));
+        assert!(!missing_gate_grace_elapsed(Duration::from_secs(19), Duration::from_secs(60)));
+        assert!(missing_gate_grace_elapsed(Duration::from_secs(20), Duration::from_secs(60)));
+        assert!(missing_gate_grace_elapsed(Duration::from_secs(3), Duration::from_secs(3)));
+    }
 
     #[test]
     fn healthy_acceptance_extends_deadline_without_heartbeat_renewal() {

@@ -155,9 +155,17 @@ pub struct ReportTaskDoneArgs {
 pub struct BatchSubmitArgs {
     /// Inline batch manifest object. Supply task prompts directly; task_file and
     /// non-@ attachments are rejected by this MCP submission path.
+    /// Set ui_mode="task" and model (alias of web_model, a name or ordered list
+    /// of Gemini Web options) in defaults or tasks[]. A task overrides defaults.
+    /// Alternatively set task_reasoning (auto/everyday/deep) at that level.
+    /// mode controls new/continue, not the Gemini UI.
     pub manifest: serde_json::Value,
     /// Override manifest.max_parallel (1..=8).
     pub max_parallel: Option<usize>,
+    /// Opt into applying safe concurrency advice and recent outcomes (never exceeds the requested cap).
+    /// Omit or false to retain legacy fixed concurrency.
+    #[serde(default)]
+    pub adaptive_parallelism: Option<bool>,
     /// Override the manifest base_ref used to pin isolated task worktrees.
     pub base_ref: Option<String>,
     /// Stop launching independent work after a non-blocking task failure.

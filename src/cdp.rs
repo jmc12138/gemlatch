@@ -62,11 +62,35 @@ pub struct CdpTarget {
     pub web_socket_debugger_url: Option<String>,
 }
 
+/// Only opt in on installations with a remote browser bridge. Local Chrome
+/// and all non-CDP polling retain their existing latency budgets.
+pub(crate) fn remote_bridge() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("GEMLATCH_REMOTE_CDP").map_or_else(
+            || std::env::current_exe().is_ok_and(|exe| {
+                exe.with_file_name("remote-cdp.enabled").is_file()
+            }),
+            |v| v == "1",
+        )
+    })
+}
+
+pub(crate) fn bridge_timeout(local: Duration) -> Duration {
+    if remote_bridge() {
+        local.max(Duration::from_secs(60))
+    } else {
+        local
+    }
+}
+
 pub async fn list_targets(cdp_port: u16, timeout: Duration) -> Result<Vec<CdpTarget>, CdpError> {
+    let timeout = bridge_timeout(timeout);
     Ok(get_json(cdp_port, "/json/list", timeout).await?)
 }
 
 pub async fn open_tab(cdp_port: u16, url: &str, timeout: Duration) -> Result<CdpTarget, CdpError> {
+    let timeout = bridge_timeout(timeout);
     let path = format!("/json/new?{url}");
     match put_json(cdp_port, &path, timeout).await {
         Ok(target) => Ok(target),
@@ -192,6 +216,7 @@ pub struct CdpClient {
 impl CdpClient {
     pub async fn connect(ws_url: &str, connect_timeout: Duration) -> Result<Self, CdpError> {
         validate_loopback_ws(ws_url)?;
+        let connect_timeout = bridge_timeout(connect_timeout);
         let (ws_stream, _) = tokio::time::timeout(
             connect_timeout,
             tokio_tungstenite::connect_async_with_config(
@@ -332,6 +357,9 @@ impl CdpClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, CdpError> {
+        // Waiting longer is safe for a slow link. Do not replay UI operations
+        // if a response (in particular, a send acknowledgement) was lost.
+        let timeout = bridge_timeout(timeout);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (resp_tx, resp_rx) = oneshot::channel();
         {

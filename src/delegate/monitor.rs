@@ -23,30 +23,40 @@ pub(super) struct Observation<T> {
 }
 
 async fn retry_read<T, E>(
+    remote_cdp: bool,
     mut read: impl AsyncFnMut(bool, Duration) -> Result<T, E>,
     is_transient: impl Fn(&E) -> bool,
     timed_out: impl Fn(Duration) -> E,
 ) -> Result<Observation<T>, E> {
+    let (initial, retry, grace) = if remote_cdp {
+        (
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(125),
+        )
+    } else {
+        (INITIAL_TIMEOUT, RETRY_TIMEOUT, GRACE)
+    };
     let run = async {
-        let mut result = timeout(INITIAL_TIMEOUT, read(false, INITIAL_TIMEOUT))
+        let mut result = timeout(initial, read(false, initial))
             .await
-            .unwrap_or_else(|_| Err(timed_out(INITIAL_TIMEOUT)));
+            .unwrap_or_else(|_| Err(timed_out(initial)));
         let mut recovered = false;
         for delay in BACKOFF {
             if !result.as_ref().err().is_some_and(&is_transient) {
                 break;
             }
             sleep(delay).await;
-            result = timeout(RETRY_TIMEOUT, read(true, RETRY_TIMEOUT))
+            result = timeout(retry, read(true, retry))
                 .await
-                .unwrap_or_else(|_| Err(timed_out(RETRY_TIMEOUT)));
+                .unwrap_or_else(|_| Err(timed_out(retry)));
             recovered = true;
         }
         result.map(|value| Observation { value, recovered })
     };
-    timeout(GRACE, run)
+    timeout(grace, run)
         .await
-        .unwrap_or_else(|_| Err(timed_out(GRACE)))
+        .unwrap_or_else(|_| Err(timed_out(grace)))
 }
 
 pub(super) async fn observe_task(
@@ -55,6 +65,7 @@ pub(super) async fn observe_task(
 ) -> Result<Observation<TaskEnvelope>, LocalHttpError> {
     // Keep the transport futures off the CLI stack while the watchdog awaits both.
     Box::pin(retry_read(
+        false,
         async |_, limit| get_json(port, path, limit).await,
         |err| {
             matches!(
@@ -94,6 +105,7 @@ async fn observe_cdp<T>(
     mut probe: impl AsyncFnMut(&CdpClient) -> Result<T, DomError>,
 ) -> Result<Observation<T>, DomError> {
     Box::pin(retry_read(
+        crate::cdp::remote_bridge(),
         async |reconnect, limit| {
             if reconnect {
                 cdp.reconnect_for_observation(limit).await?;

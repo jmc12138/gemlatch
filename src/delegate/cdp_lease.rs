@@ -48,6 +48,96 @@ fn sha256_hex(input: &str) -> String {
         .collect()
 }
 
+/// Durable origin of a tab; a merely adopted page is never considered managed.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagedTabOrigin {
+    pub cdp_port: u16,
+    pub target_id: String,
+    pub task_id: Option<String>,
+    pub batch_id: Option<String>,
+}
+
+fn managed_tab_path(cdp_port: u16, target_id: &str) -> io::Result<PathBuf> {
+    if target_id.is_empty() || target_id.len() > 256 {
+        return Err(io::Error::other("invalid target id"));
+    }
+    let dir = make_directory(&default_lease_dir(cdp_port))?;
+    let dir = make_directory(&dir.join("managed-tabs"))?;
+    Ok(dir.join(format!("{}.json", sha256_hex(target_id))))
+}
+
+pub(crate) fn managed_tab_origin(cdp_port: u16, target_id: &str) -> io::Result<Option<ManagedTabOrigin>> {
+    let path = managed_tab_path(cdp_port, target_id)?;
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !metadata.file_type().is_file() || metadata.len() > MAX_LEASE_RECORD_BYTES as u64 {
+        return Err(io::Error::other("invalid managed tab record"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x0400 != 0 {
+            return Err(io::Error::other("invalid managed tab record link"));
+        }
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(MAX_LEASE_RECORD_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_LEASE_RECORD_BYTES {
+        return Err(io::Error::other("invalid managed tab record size"));
+    }
+    let origin: ManagedTabOrigin = serde_json::from_slice(&bytes)?;
+    if origin.cdp_port != cdp_port || origin.target_id != target_id {
+        return Err(io::Error::other("invalid managed tab record identity"));
+    }
+    if let Some(task_id) = origin.task_id.as_deref() {
+        validate_task_id(task_id)?;
+    } else if origin.batch_id.is_some() {
+        return Err(io::Error::other("managed tab record has batch without task"));
+    }
+    if let Some(batch_id) = origin.batch_id.as_deref() {
+        crate::runtime_state::validate_batch_id(batch_id)?;
+    }
+    Ok(Some(origin))
+}
+
+/// Caller must hold the tab lease. Mark brand-new tabs or advance the origin of
+/// an already-managed tab; do not convert user-owned pages into managed pages.
+pub(crate) fn remember_managed_tab(
+    cdp_port: u16,
+    target_id: &str,
+    task_id: Option<&str>,
+    batch_id: Option<&str>,
+    opened_new_tab: bool,
+) -> io::Result<()> {
+    if !opened_new_tab && managed_tab_origin(cdp_port, target_id)?.is_none() {
+        return Ok(());
+    }
+    if let Some(id) = task_id { validate_task_id(id)?; }
+    if let Some(id) = batch_id { crate::runtime_state::validate_batch_id(id)?; }
+    if task_id.is_none() && batch_id.is_some() {
+        return Err(io::Error::other("managed tab cannot have batch without task"));
+    }
+    let path = managed_tab_path(cdp_port, target_id)?;
+    let origin = ManagedTabOrigin {
+        cdp_port,
+        target_id: target_id.to_owned(),
+        task_id: task_id.map(str::to_owned),
+        batch_id: batch_id.map(str::to_owned),
+    };
+    write_json(&path, &origin)
+}
+
+/// Metadata presence is conservative for inspection only (not proof a lease is
+/// live). Closing additionally takes the actual exclusive cross-process lease.
+pub(crate) fn tab_lease_record_present(cdp_port: u16, target_id: &str) -> bool {
+    let path = default_lease_dir(cdp_port).join(format!("{}.json", sha256_hex(target_id)));
+    !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
 struct InProcessTargetReservation {
     key: Option<(PathBuf, String)>,
 }

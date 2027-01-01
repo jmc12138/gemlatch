@@ -176,6 +176,15 @@ function modeControlLabel(el) {
         const full = raw.replace(/\s+/g, ' ').toLowerCase();
         if (/\b(?:new chat|temporary chat)\b/.test(full)) return null;
     }
+    // The observed zh-CN/zh-TW landing controls use exact localized labels.
+    // Do not infer modes from page headings, model names, or arbitrary prompt text.
+    const localizedMode = (label) => {
+        const v = label.replace(/\s+/g, '');
+        const normalized = v.replace(/^(?:\u5207\u6362\u5230|\u5207\u63db\u5230|\u9009\u62e9|\u9078\u64c7|\u4f7f\u7528)/u, '');
+        if (/^(?:\u4efb\u52a1|\u4efb\u52d9)(?:\u6a21\u5f0f)?$/u.test(normalized)) return 'task';
+        if (/^(?:\u5bf9\u8bdd|\u5c0d\u8a71)(?:\u6a21\u5f0f)?$/u.test(normalized)) return 'chat';
+        return null;
+    };
     const modeRe = /^(?:(?:switch to|select|use) )?(chat|task)(?: mode)?$/i;
     const badgeRe = /^(?:\(?beta\)?|\(?new\)?|\(?preview\)?|\(?experimental\)?|labs)$/i;
     const singleLineRe = /^(?:[a-z]+_[a-z0-9_]+ )?(?:(?:switch to|select|use) )?(chat|task)(?: mode)?(?: (?:\(?beta\)?|\(?new\)?|\(?preview\)?|\(?experimental\)?|labs))?$/i;
@@ -183,15 +192,18 @@ function modeControlLabel(el) {
         const full = raw.replace(/\s+/g, ' ');
         const fullMatch = singleLineRe.exec(full);
         if (fullMatch) return fullMatch[1].toLowerCase();
+        const localized = localizedMode(full);
+        if (localized) return localized;
         const lines = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
         if (lines.length > 1 && lines.length <= 4) {
             let foundMode = null;
             let valid = true;
             for (const line of lines) {
                 const m = modeRe.exec(line);
-                if (m) {
-                    if (foundMode && foundMode !== m[1].toLowerCase()) { valid = false; break; }
-                    foundMode = m[1].toLowerCase();
+                const lineMode = m ? m[1].toLowerCase() : localizedMode(line);
+                if (lineMode) {
+                    if (foundMode && foundMode !== lineMode) { valid = false; break; }
+                    foundMode = lineMode;
                     continue;
                 }
                 if (badgeRe.test(line)) continue;

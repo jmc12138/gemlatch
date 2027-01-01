@@ -3198,6 +3198,8 @@ async fn new_chat_reuses_idle_fresh_app_tab_and_accepts_interactive_ready_state(
                                     "ui_mode": "task",
                                     "web_model": "Hydrogen"
                                 })
+                            } else if expr.contains("seen.add(label)") {
+                                json!(["Hydrogen"])
                             } else if expr.contains("send_button") {
                                 sent = true;
                                 json!(true)

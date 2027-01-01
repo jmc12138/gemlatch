@@ -41,7 +41,7 @@ pub enum DomError {
         observed: Option<String>,
     },
     #[error(
-        "failed to select any requested Gemini Web model {requested:?} (available: {available:?}, observed: {observed:?})"
+        "Gemini Web model unavailable or not selected: requested {requested:?}, observed {observed:?}, menu {available:?}. No prompt was sent."
     )]
     ModelCandidatesMismatch {
         requested: Vec<String>,
@@ -1101,7 +1101,7 @@ pub fn ui_mode_matches(observed: Option<&str>, expected: &str) -> bool {
 pub fn web_model_matches(observed: Option<&str>, expected: &str) -> bool {
     let exp_tokens = normalized_tokens(expected);
     if exp_tokens.is_empty() {
-        return true;
+        return false;
     }
     let Some(obs) = observed else {
         return false;
@@ -1170,6 +1170,7 @@ async fn locate_model_picker_point(
 const DISABLED_OPTION_HELPER: &str = r#"const isDisabledOption = (el) => {
     if (!el) return true;
     if (el.disabled === true || el.hasAttribute('disabled')) return true;
+    if (/\blimit\s+resets\b/i.test(el.innerText || el.getAttribute('aria-label') || '')) return true;
     if (el.getAttribute('aria-disabled') === 'true') return true;
     if (el.classList && (el.classList.contains('mat-mdc-menu-item-disabled') || el.classList.contains('disabled'))) return true;
     if (el.closest && el.closest('[hidden], [aria-hidden="true"], [inert]')) return true;
@@ -1249,15 +1250,15 @@ pub async fn ensure_ui_mode(
         return Ok(initial.ui_mode.unwrap_or_else(|| expected_mode.to_owned()));
     }
     cdp.bring_to_front().await?;
-    for attempt in 0..2 {
-        let dom_click = attempt == 1;
+    for attempt in 0..3 {
+        let dom_click = attempt % 2 == 1;
         if let Some((x, y)) =
             locate_mode_button_point(cdp, selectors, expected_mode, dom_click).await?
             && !dom_click
         {
             cdp.mouse_click(x, y).await?;
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(200)).await;
             let probe = probe_unblocked_page(cdp, selectors).await?;
@@ -1462,20 +1463,18 @@ pub async fn ensure_web_model_candidates(
     selectors: &DomSelectors,
     candidates: &[String],
 ) -> Result<String, DomError> {
-    let Some(first) = candidates.first() else {
+    if candidates.is_empty() {
         return Ok(String::new());
-    };
-    let initial = probe_unblocked_page(cdp, selectors).await?;
-    if web_model_matches(initial.web_model.as_deref(), first) {
-        return Ok(initial.web_model.unwrap_or_else(|| first.clone()));
     }
+    // A stale current label can outlive the model's quota. Verify the live menu
+    // even for the first choice, and never re-admit disabled entries on retry.
+    probe_unblocked_page(cdp, selectors).await?;
     cdp.bring_to_front().await?;
     let option_states = open_model_picker_options(cdp, selectors).await?;
-    let last_available: Vec<String> = option_states.iter().map(|o| o.label.clone()).collect();
     let matching_candidates = pick_selectable_candidates(candidates, &option_states);
     let mut menu_open = !option_states.is_empty();
 
-    for chosen in matching_candidates {
+    for &chosen in &matching_candidates {
         let current = probe_unblocked_page(cdp, selectors).await?;
         if web_model_matches(current.web_model.as_deref(), chosen) {
             if menu_open {
@@ -1519,14 +1518,13 @@ pub async fn ensure_web_model_candidates(
         let _ = cdp.press_key("Escape", "Escape", 27).await;
     }
     let final_probe = probe_unblocked_page(cdp, selectors).await?;
-    if !last_available.is_empty()
-        && let Some(already) = candidates
-            .iter()
-            .find(|cand| web_model_matches(final_probe.web_model.as_deref(), cand))
+    if let Some(already) = matching_candidates
+        .into_iter()
+        .find(|cand| web_model_matches(final_probe.web_model.as_deref(), cand))
     {
-        return Ok(final_probe.web_model.unwrap_or_else(|| already.clone()));
+        return Ok(final_probe.web_model.unwrap_or_else(|| already.to_owned()));
     }
-    if final_probe.web_model.is_none() && last_available.is_empty() {
+    if final_probe.web_model.is_none() && option_states.is_empty() {
         return Err(DomError::ModelUnverifiable {
             requested: candidates.to_vec(),
             ui_mode: final_probe.ui_mode,
@@ -1534,7 +1532,16 @@ pub async fn ensure_web_model_candidates(
     }
     Err(DomError::ModelCandidatesMismatch {
         requested: candidates.to_vec(),
-        available: last_available,
+        available: option_states
+            .into_iter()
+            .map(|option| {
+                if option.disabled {
+                    format!("{} (disabled)", option.label)
+                } else {
+                    option.label
+                }
+            })
+            .collect(),
         observed: final_probe.web_model,
     })
 }
@@ -1990,6 +1997,7 @@ mod tests {
         assert!(!web_model_matches(Some("Neon"), "Hydrogen"));
         assert!(!web_model_matches(Some("Neon Medium"), "Hydrogen"));
         assert!(!web_model_matches(None, "Hydrogen"));
+        assert!(!web_model_matches(Some("Auto"), "???"));
     }
 
     #[test]
@@ -2080,6 +2088,8 @@ attachment_preview = [".my-preview"]
                 disabled: false,
             },
         ];
+        assert!(pick_selectable_candidates(&candidates[..1], &options).is_empty());
+        assert!(pick_selectable_candidates(&["Missing".into()], &options).is_empty());
         assert_eq!(
             pick_selectable_candidates(&candidates, &options),
             vec!["Neon", "Hydrogen"]

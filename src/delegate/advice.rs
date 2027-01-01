@@ -367,6 +367,10 @@ fn model_candidates(
     item: &BatchTaskItem,
     defaults: &BatchDefaults,
 ) -> (Vec<String>, Option<TaskReasoning>) {
+    // An item reasoning preset supersedes the default model, just as in dispatch.
+    if let Some(reasoning) = item.task_reasoning {
+        return (Vec::new(), Some(reasoning));
+    }
     let explicit = item.web_model.as_ref().or(defaults.web_model.as_ref());
     if let Some(models) = explicit {
         let values = match models {
@@ -388,7 +392,15 @@ fn model_candidates(
             None,
         );
     }
-    (Vec::new(), item.task_reasoning.or(defaults.task_reasoning))
+    if defaults.task_reasoning.is_some() {
+        return (Vec::new(), defaults.task_reasoning);
+    }
+    let environment = super::environment_web_models();
+    if !environment.is_empty() {
+        return (environment, None);
+    }
+    // Match the actual Task default; avoid advising work for a cooling-down Neon model.
+    (vec!["Neon".into()], None)
 }
 
 fn model_tier(candidates: &[String], reasoning: Option<TaskReasoning>) -> ModelTier {
@@ -748,6 +760,7 @@ mod tests {
         first.web_model = Some(StringOrVec::One("Neon".into()));
         let mut second = task("second", &[]);
         second.allow_write = vec!["src/lib.rs".into()];
+        second.web_model = Some(StringOrVec::One("Helium".into()));
         let mut third = task("third", &[]);
         third.web_model = Some(StringOrVec::One("Hydrogen".into()));
         let cooldowns = BTreeMap::from([("neon".into(), 30)]);

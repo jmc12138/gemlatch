@@ -156,6 +156,16 @@ mod ready_queue_tests {
     use super::order_ready_candidates;
 
     #[test]
+    fn adaptive_wave_reduces_transport_congestion_without_killing_long_task() {
+        let slow = crate::runtime_state::BatchCheckpointItem { send_phase: "sent".into(), status: "completed".into(), metrics: crate::metrics::TaskMetrics { cdp_dispatch_wait_ms: 46_000, generation_ms: 600_000, mcp_tool_calls: 5, ..Default::default() }, ..Default::default() };
+        assert_eq!(super::adaptive_wave_cap(4, &[slow.clone()]), 4);
+        assert_eq!(super::adaptive_wave_cap(4, &[slow.clone(), slow]), 3);
+        let rate = crate::runtime_state::BatchCheckpointItem { send_phase: "sent".into(), status: "rate_limited".into(), ..Default::default() };
+        assert_eq!(super::adaptive_wave_cap(4, &[rate]), 1);
+        assert_eq!(super::adaptive_wave_cap(1, &[]), 1);
+    }
+
+    #[test]
     fn explicit_longer_estimates_start_first_with_manifest_order_ties() {
         let estimates = [None, Some(20), Some(80), Some(80), Some(0)];
         let dependents = vec![Vec::new(); estimates.len()];
@@ -218,6 +228,7 @@ pub struct BatchDefaults {
     pub workspace: Option<PathBuf>,
     pub ui_mode: Option<String>,
     pub task_reasoning: Option<TaskReasoning>,
+    #[serde(alias = "model")]
     pub web_model: Option<StringOrVec>,
     pub mention: Option<String>,
     pub timeout_sec: Option<u64>,
@@ -267,6 +278,7 @@ pub struct BatchTaskItem {
     pub timeout_sec: Option<u64>,
     #[serde(default)]
     pub ignore_approval_cards: Option<bool>,
+    #[serde(alias = "model")]
     pub web_model: Option<StringOrVec>,
     pub ui_mode: Option<String>,
     pub task_reasoning: Option<TaskReasoning>,
@@ -323,6 +335,22 @@ pub struct PreparedBatchSubmission {
     pub batch_id: String,
     pub manifest: BatchManifest,
     pub checkpoint: BatchCheckpoint,
+}
+
+/// Lower a batch's next wave when recent results show transport stalls or rate limits.
+/// Never increase above its admitted cap or interpret legitimate long Task generation as failure.
+fn adaptive_wave_cap(cap: usize, items: &[BatchCheckpointItem]) -> usize {
+    let mut recent: Vec<_> = items.iter().filter(|i| i.send_phase == "sent" &&
+        matches!(i.status.as_str(), "completed" | "failed" | "timed_out" | "rate_limited" | "completed_unreported")).collect();
+    recent.sort_by(|a,b| b.updated_at.cmp(&a.updated_at));
+    let recent = &recent[..recent.len().min(4)];
+    if recent.iter().any(|i| i.status == "rate_limited" || i.metrics.rate_limit_events > 0 ||
+        (i.status == "timed_out" && i.metrics.mcp_tool_calls == 0)) {
+        return 1;
+    }
+    let congested = recent.iter().filter(|i| i.metrics.cdp_dispatch_wait_ms > 45_000).count();
+    if congested >= 2 { return cap.saturating_sub(1).max(1); }
+    cap.max(1)
 }
 
 /// Parse the canonical `preset:<name> [args...]` syntax accepted by MCP batch
@@ -535,6 +563,98 @@ pub struct BatchCliOptions {
     pub report_path: Option<PathBuf>,
     pub format: OutputFormat,
     pub selectors_path: Option<PathBuf>,
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+    use crate::delegate::watchdog::apply_model_policy;
+    use serde_json::json;
+
+    #[test]
+    fn model_precedence_and_neon_default() {
+        let manifest = serde_json::from_value(json!({
+            "defaults": {"ui_mode": "task", "model": "Default"},
+            "tasks": [
+                {"prompt": "a", "model": ["New Model", "Other"]},
+                {"prompt": "b", "task_reasoning": "deep"},
+                {"prompt": "c"},
+                {"prompt": "d", "mode": "continue"},
+                {"prompt": "e", "ui_mode": "chat", "web_model": "Explicit"}
+            ]
+        })).unwrap();
+        let dir = Path::new(".");
+        let plan = validate_and_plan_manifest(manifest, None, None, false, false, false, dir, 0)
+            .unwrap();
+        let options = |index: usize, cli_models: &[String], defaults: &[String], env: &[String]| {
+            let cli = BatchCliOptions {
+                batch_file: None,
+                resume: None,
+                max_parallel: None,
+                base_ref: None,
+                export_patch_only: false,
+                share_cargo_target: false,
+                port: 0,
+                cdp_port: 0,
+                mention: None,
+                ui_mode: None,
+                task_reasoning: None,
+                web_model_candidates: cli_models.to_vec(),
+                stop_on_error: false,
+                ignore_approval_cards: false,
+                max_stdout_bytes: 0,
+                report_path: None,
+                format: OutputFormat::Json,
+                selectors_path: None,
+            };
+            build_item_delegate_options(
+                &plan.tasks[index], &plan, &cli, dir, defaults, &[], env, None, None, false, None,
+            ).0
+        };
+        let cli = ["Cli".into()];
+        let default = ["Default".into()];
+        let env = ["Env".into()];
+        for (mut opts, source, mode, models) in [
+            (options(0, &cli, &default, &env), "item", "task", vec!["New Model", "Other"]),
+            (options(1, &cli, &default, &env), "item", "task", vec!["Neon"]),
+            (options(2, &cli, &default, &env), "cli", "task", vec!["Cli"]),
+            (options(2, &[], &default, &env), "defaults", "task", vec!["Default"]),
+            (options(2, &[], &[], &env), "environment", "task", vec!["Env"]),
+            (options(2, &[], &[], &[]), "default-neon", "task", vec!["Neon"]),
+            (options(4, &cli, &default, &env), "item", "chat", vec!["Explicit"]),
+        ] {
+            apply_model_policy(&mut opts);
+            assert_eq!(opts.model_source.as_deref(), Some(source));
+            assert_eq!(opts.ui_mode.as_deref(), Some(mode));
+            assert_eq!(opts.web_model_candidates, models);
+        }
+
+        let mut fresh = options(2, &[], &[], &[]);
+        fresh.ui_mode = None;
+        apply_model_policy(&mut fresh);
+        assert_eq!(fresh.ui_mode.as_deref(), Some("task"));
+        assert_eq!(fresh.web_model_candidates, ["Neon"]);
+        assert_eq!(fresh.model_source.as_deref(), Some("default-neon"));
+
+        let mut from_env = options(2, &[], &[], &env);
+        from_env.ui_mode = None;
+        apply_model_policy(&mut from_env);
+        assert_eq!(from_env.ui_mode.as_deref(), Some("task"));
+        assert_eq!(from_env.web_model_candidates, ["Env"]);
+
+        let mut resume = options(3, &[], &[], &[]);
+        resume.ui_mode = None;
+        apply_model_policy(&mut resume);
+        assert_eq!(resume.ui_mode.as_deref(), Some("task"));
+        assert_eq!(resume.web_model_candidates, ["Neon"]);
+
+        let mut explicit_chat = options(4, &[], &[], &[]);
+        explicit_chat.web_model_candidates.clear();
+        explicit_chat.task_reasoning = None;
+        apply_model_policy(&mut explicit_chat);
+        assert_eq!(explicit_chat.ui_mode.as_deref(), Some("chat"));
+        assert!(explicit_chat.web_model_candidates.is_empty());
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2755,7 +2875,10 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 && stop_launching_reason.is_none()
                 && !cancelled_by_user
             {
-                let slots = plan.max_parallel - join_set.len();
+                let wave_cap = if checkpoint.adaptive_parallelism {
+                    adaptive_wave_cap(plan.max_parallel, &checkpoint.items)
+                } else { plan.max_parallel };
+                let slots = wave_cap.saturating_sub(join_set.len());
                 let mut candidates = Vec::new();
                 for (idx, task) in plan.tasks.iter().enumerate() {
                     if !matches!(states[idx], SlotState::Pending)

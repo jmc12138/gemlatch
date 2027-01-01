@@ -213,6 +213,9 @@ pub struct BatchCheckpoint {
     #[serde(default)]
     pub origin: BatchOrigin,
     pub max_parallel: usize,
+    /// Opted-in adaptive wave scheduling; false omitted for legacy checkpoint compatibility.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive_parallelism: bool,
     pub base_head: Option<String>,
     pub workspace_root: Option<PathBuf>,
     pub scheduler_pid: Option<u32>,
@@ -899,6 +902,27 @@ impl RuntimeState {
             }
         }
         Ok(summaries)
+    }
+
+    /// Active durable batch IDs; uses the bounded/cached progress summaries.
+    pub fn active_batch_ids(&self) -> io::Result<Vec<String>> {
+        Ok(self.list_batch_summaries()?.into_iter()
+            .filter(|summary| matches!(summary.status.as_str(), "queued" | "running"))
+            .map(|summary| summary.batch_id)
+            .collect())
+    }
+
+    /// Recent progress records, without hydrating large saved manifests.
+    pub fn recent_batch_progress(&self, limit: usize) -> io::Result<Vec<BatchCheckpoint>> {
+        let mut summaries = self.list_batch_summaries()?;
+        summaries.sort_by(|a,b| b.updated_at.cmp(&a.updated_at));
+        let mut results = Vec::new();
+        for summary in summaries.into_iter().filter(|s| s.status != "unreadable").take(limit.clamp(1, 32)) {
+            if let Some(checkpoint) = self.batch_progress(&summary.batch_id)? {
+                results.push(checkpoint);
+            }
+        }
+        Ok(results)
     }
 
     fn cached_batch_summary(

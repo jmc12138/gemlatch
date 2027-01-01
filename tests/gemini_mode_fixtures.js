@@ -111,6 +111,23 @@ assert.equal(
     'aria-label Turn on temporary chat must be rejected even if innerText is Chat',
 );
 
+// Observed localized landing controls: exact labels or a material icon line only.
+assert.equal(helpers.modeControlLabel(new Element('button', {}, '\u4efb\u52a1')), 'task');
+assert.equal(helpers.modeControlLabel(new Element('button', {}, '\u4efb\u52d9')), 'task');
+assert.equal(helpers.modeControlLabel(new Element('button', {}, '\u5bf9\u8bdd')), 'chat');
+assert.equal(helpers.modeControlLabel(new Element('button', {}, '\u5c0d\u8a71')), 'chat');
+assert.equal(helpers.modeControlLabel(new Element('button', { 'aria-label': '\u5207\u6362\u5230\u4efb\u52a1\u6a21\u5f0f' })), 'task');
+assert.equal(helpers.modeControlLabel(new Element('button', {}, 'assignment\n\u4efb\u52a1')), 'task');
+assert.equal(helpers.modeControlLabel(new Element('button', {}, '\u65b0\u5efa\u4efb\u52a1')), null);
+assert.equal(helpers.modeControlLabel(new Element('button', {}, '\u4efb\u52a1\u5217\u8868')), null);
+const localizedChat = new Element('button', {'aria-pressed':'false'}, '\u5bf9\u8bdd');
+const localizedTask = new Element('button', {'aria-pressed':'true'}, '\u4efb\u52a1');
+const localizedMain = new Element('main', {}, '', [new Element('div', {role:'textbox'}, ''), localizedChat, localizedTask]);
+const previousDoc = context.document;
+context.document = makeDocument(new Element('body', {}, '', [localizedMain]));
+const localizedModes = helpers.findModeControls([], localizedMain.children[0]);
+assert.equal(JSON.stringify(localizedModes.map(c => [c.mode,c.active])), JSON.stringify([['chat',false],['task',true]]));
+context.document = previousDoc;
 // gem-segmented-button-selected without aria-pressed.
 delete controls[0].attrs['aria-pressed'];
 delete controls[1].attrs['aria-pressed'];

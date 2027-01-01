@@ -22,6 +22,10 @@ use crate::write_fence::WriteFence;
 
 mod args;
 mod batch_tools;
+mod context_delta;
+mod observability;
+mod resume_tools;
+mod tab_tools;
 mod exec_delegate;
 mod helpers;
 mod patch;
@@ -369,6 +373,17 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 )
                 .with_raw_output_schema(Arc::new(batch_receipt_output_schema()))
             }
+            fn control<A: JsonSchema>(name: &'static str, description: &'static str, read_only: bool) -> Tool {
+                let mut schema = schemars::schema_for!(A).to_value();
+                normalize_mcp_input_schema(&mut schema);
+                Tool::new(name, description, schema.as_object().expect("argument schema is an object").clone())
+                    .with_annotations(ToolAnnotations::new().read_only(read_only).destructive(!read_only))
+            }
+            let mut delta_schema = schemars::schema_for!(context_delta::ContextDeltaArgs).to_value();
+            inject_task_id_property(&mut delta_schema);
+            normalize_mcp_input_schema(&mut delta_schema);
+            let delta_tool = Tool::new("context_delta", "Read up to eight authorized files using redacted SHA-256 fingerprints. Supply known_sha256 from a prior delta call; unchanged text is not retransmitted. Changed whole text is returned only when it fits the bounded response; no mutations, no raw secret hashes.", delta_schema.as_object().expect("argument schema is an object").clone())
+                .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true));
             let mut get_schema = schemars::schema_for!(GetPendingTaskArgs).to_value();
             normalize_mcp_input_schema(&mut get_schema);
             let get_tool = Tool::new(
@@ -441,6 +456,14 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                     true,
                 ),
                 switch_tool,
+                delta_tool,
+                control::<tab_tools::TabListArgs>("tab_list", "Host-only: list Gemini tabs, durable managed ownership, task and lease status; optionally inspect page readiness. Other browser tabs are excluded.", true),
+                control::<tab_tools::TabOpenArgs>("tab_open", "Host-only: open or reuse a Gemini landing tab within the slot cap. Optional recycle uses exact completed task, batch, target, and default dry-run to navigate a verified completed chat back to a landing without deleting history or closing unowned tabs. Never sends prompts or accepts approvals.", false),
+                control::<tab_tools::TabCloseArgs>("tab_close", "Host-only: preview or close an exact, verified GemLatch-owned terminal or unused idle tab. Preview is default; active, drafted, unverified, paused-owner and human-confirmation tabs are preserved.", false),
+                control::<observability::TaskStatusArgs>("task_status", "Host-only: inspect one exact task or active task summaries with dispatch state, heartbeat, recent tool counts and progress; omits task prompts and secrets.", true),
+                control::<observability::HealthCheckArgs>("health_check", "Host-only: bounded gateway, CDP, slot and local endpoint checks. Distinguishes untested public callback reachability; no fabricated quota.", true),
+                control::<observability::UsageDiagnosticsArgs>("usage_diagnostics", "Host-only: bounded recent batch/task efficiency metrics, success/timeout/rate-limit distribution and measured MCP/context bytes. Not an official Gemini quota balance.", true),
+                control::<resume_tools::BatchResumeArgs>("batch_resume", "Host-only: preview safe recovery of a known paused local-host batch. Actual resume requires the current dry-run revision and state token; preserves completed/sent/ambiguous tasks and rejects unsafe replay.", false),
             ]
         });
         tools.extend(DELEGATE_DEFINITIONS.iter().cloned());
@@ -610,6 +633,10 @@ pub struct McpServer {
     endpoint_role: crate::local_request::RequestRole,
 }
 
+fn is_local_control_tool(name: &str) -> bool {
+    matches!(name, "tab_list"|"tab_open"|"tab_close"|"task_status"|"health_check"|"usage_diagnostics"|"batch_resume")
+}
+
 fn is_read_only_code_tool(name: &str) -> bool {
     matches!(
         name,
@@ -620,6 +647,7 @@ fn is_read_only_code_tool(name: &str) -> bool {
             | "batch_read"
             | "git_diff"
             | "read_image"
+            | "context_delta"
     )
 }
 
@@ -830,9 +858,10 @@ impl McpServer {
             .iter()
             .filter(|tool| match role {
                 RequestRole::LocalHost => true,
-                RequestRole::WebLead => !is_worker_delegate_tool(tool.name.as_ref()),
+                RequestRole::WebLead => !is_worker_delegate_tool(tool.name.as_ref()) && !is_local_control_tool(tool.name.as_ref()),
                 RequestRole::Worker => {
                     !is_batch_orchestration_tool(tool.name.as_ref())
+                        && !is_local_control_tool(tool.name.as_ref())
                         && !is_lead_aux_tool(tool.name.as_ref())
                 }
             })
@@ -943,6 +972,8 @@ impl McpServer {
         }
         if (is_worker_delegate_tool(name)
             || is_batch_orchestration_tool(name)
+            || is_local_control_tool(name)
+            || name == "context_delta"
             || is_lead_aux_tool(name))
             && !self.enable_delegate
         {
@@ -969,6 +1000,18 @@ impl McpServer {
                 "unknown tool",
                 None,
             ));
+        }
+        if is_local_control_tool(name) {
+            if role != RequestRole::LocalHost {
+                return Ok(ToolOutput::failure("host-only control tool; Worker and Web Lead cannot use it", true).into_result().into());
+            }
+            let output = match name {
+                "tab_list" | "tab_open" | "tab_close" => tab_tools::call(self.local_port, request, client_cancel).await,
+                "task_status" | "health_check" | "usage_diagnostics" => observability::call(self.local_port, request, client_cancel).await,
+                "batch_resume" => resume_tools::call(self.local_port, role, request, client_cancel).await,
+                _ => ToolOutput::failure("unknown control tool", true),
+            };
+            return Ok(output.into_result().into());
         }
         if is_batch_orchestration_tool(name) || is_lead_aux_tool(name) {
             if role == RequestRole::Worker {
@@ -1059,7 +1102,7 @@ impl McpServer {
         let is_shell = request.name == "shell_exec";
         let uses_json = matches!(
             request.name.as_ref(),
-            "shell_exec" | "get_pending_task" | "report_task_done"
+            "shell_exec" | "get_pending_task" | "report_task_done" | "context_delta"
         );
         let requested_task_id = if let Some(args) = request.arguments.as_mut() {
             match args.get("task_id") {
@@ -1606,6 +1649,9 @@ async fn dispatch_tool(
     cancel: CancellationToken,
     lead_main_repo: bool,
 ) -> Result<ToolOutput, McpError> {
+    if request.name == "context_delta" {
+        return Ok(context_delta::call(&core, request, cancel).await);
+    }
     let args = request.arguments;
     Ok(match request.name.as_ref() {
         "workspace_snapshot" => text_output(
@@ -1675,6 +1721,12 @@ impl ServerHandler for McpServer {
         } else if self.enable_delegate {
             instructions.push_str(DELEGATE_INSTRUCTIONS);
         }
+        if self.enable_delegate {
+            instructions.push_str(" Reuse context_delta fingerprints for unchanged authorized files instead of rereading full content.");
+            if self.endpoint_role != RequestRole::WebLead {
+                instructions.push_str(" Verified LocalHost-only tools: health_check and task_status inspect readiness and heartbeats; tab_list/tab_close manage verified idle owned pages (dry run first); batch_resume previews and resumes a paused checkpoint without replay; usage_diagnostics reports local efficiency, not provider quota. Use adaptive_parallelism on new batches to apply measured concurrency advice. An equivalent active manifest can return an existing batch ID; wait rather than resubmit.");
+            }
+        }
         let core = self.core();
         if let Some(branch) = &core.isolation_branch {
             instructions.push_str(&format!(
@@ -1721,7 +1773,8 @@ impl ServerHandler for McpServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        if self.endpoint_role == RequestRole::WebLead && is_worker_delegate_tool(name) {
+        if (self.endpoint_role == RequestRole::WebLead && is_worker_delegate_tool(name))
+            || (self.endpoint_role == RequestRole::WebLead && is_local_control_tool(name)) {
             return None;
         }
         self.definitions

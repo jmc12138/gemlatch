@@ -1135,6 +1135,10 @@ mod mcp_tests {
         });
         assert!(!defs.is_empty());
         for tool in &defs {
+            if tool.name.as_ref() == "tab_open" && tool.input_schema.get("properties").is_none() {
+                assert_eq!(tool.input_schema.get("type").and_then(|v| v.as_str()), Some("object"));
+                continue;
+            }
             let props = tool
                 .input_schema
                 .get("properties")
@@ -1183,17 +1187,28 @@ mod mcp_tests {
                     "host batch tool {} must not inherit the worker task_id",
                     tool.name
                 );
-            } else if tool.name.as_ref() == "workspace_switch" {
-                assert!(
-                    !props.contains_key("task_id"),
-                    "lead tool workspace_switch must not inherit the worker task_id"
-                );
+            } else if tool.name.as_ref() == "workspace_switch" || super::super::is_local_control_tool(tool.name.as_ref()) {
+                // task_status intentionally takes an exact lookup ID; all other control tools have no worker route.
+                assert_eq!(props.contains_key("task_id"), tool.name.as_ref() == "task_status",
+                    "host control {} task_id schema mismatch",tool.name);
             } else {
                 assert!(
                     props.contains_key("task_id"),
                     "worker tool {} missing task_id in inputSchema.properties",
                     tool.name
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn privileged_controls_fail_closed_for_worker_and_web_lead() {
+        let (_dir, server, _bus) = delegate_server();
+        for role in [crate::local_request::RequestRole::Worker, crate::local_request::RequestRole::WebLead] {
+            for name in ["tab_list", "tab_open", "tab_close", "task_status", "health_check", "usage_diagnostics", "batch_resume"] {
+                let result = server.guarded_call_as(CallToolRequestParams::new(name), CancellationToken::new(), role).await.unwrap();
+                let wire = serde_json::to_value(ServerResult::from(result)).unwrap();
+                assert_eq!(wire["isError"], true, "privileged control {name} reached {role:?}");
             }
         }
     }
@@ -1471,6 +1486,13 @@ mod mcp_tests {
             );
         }
 
+        for control in ["tab_list","tab_open","tab_close","task_status","health_check","usage_diagnostics","batch_resume"] {
+            assert!(local.iter().any(|n| n == control));
+            for role in [RequestRole::Worker, RequestRole::WebLead] {
+                assert!(!names(role).iter().any(|n| n == control), "privileged tool leaked to {role:?}");
+            }
+        }
+        assert!(names(RequestRole::Worker).iter().any(|n| n == "context_delta"));
         let lead_tools = server.tools_for_role(RequestRole::WebLead);
         let lead: Vec<String> = lead_tools.iter().map(|t| t.name.to_string()).collect();
         for expected in [
