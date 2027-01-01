@@ -1,0 +1,9 @@
+# Managed Lead: structured response recovery
+
+The gateway first parses the exact Gemini report using strict JSON, then performs lossless syntax normalization (literal whitespace and invalid backslash escapes inside strings). If parsing still fails, configured GLM 5.3 Flash receives the entire original response as untrusted data through the existing Anthropic-compatible endpoint. GLM is forced to return only a normalized JSON object or an inability to recover. No shell, MCP tools, browser actions, new tasks or independent review decisions are available to the repair model.
+
+Opt in with GEMLATCH_GLM_REPAIR_SETTINGS pointing to an operator-owned Claude settings.json containing env.ANTHROPIC_BASE_URL and an existing GLM credential. The gateway uses HTTPS with no redirects; credentials stay in memory and are not included in any task report or arguments. The original report is never changed. Successful normalized responses are cached by exact original report SHA-256 and schema kind under the native Job directory, so replay uses the same data without another GLM call. The gateway sends complete reports up to 256 KiB, never truncates over-limit data, and pauses on network error, invalid output or ambiguous decisions instead of blind retries.
+
+Normalized output is subject to source-evidence, decision and task-identity checks, strict typed schema, and the existing path scopes, independent review and artifact checks. A format repair cannot turn revise or blocked into pass, invent a task, or change whether a campaign is completed. Unsupported output fails closed for operator review.
+
+Existing stage request prompts are unchanged: altering a persisted request hash during an upgrade would prevent safe resume. New configuration is exposed by job_health.glm_json_repair. Live testing is opt-in using the ignored synthetic report test; no real report is required for testing.

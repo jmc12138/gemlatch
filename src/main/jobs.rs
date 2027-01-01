@@ -3,6 +3,8 @@
 mod model;
 #[path = "jobs/staging.rs"]
 mod staging;
+#[path = "jobs/format_repair.rs"]
+mod format_repair;
 use super::server::{LocalAppState, WorkspaceManager};
 use axum::{Router, Json, extract::State, routing::post, http::StatusCode, response::{IntoResponse,Response}};
 use gemlatch::{runtime_state::{RuntimeState,BatchCheckpoint,BatchCheckpointItem},local_http::post_json};
@@ -462,6 +464,31 @@ impl JobEngine{
   for a in artifacts{j.artifacts.insert(a.path.clone(),a);}
   state.published=true;j.works.insert(name.into(),state.clone());self.save(j)?;Ok(state.reports)
  }
+
+ async fn parse_structured<T:serde::de::DeserializeOwned>(&self,j:&Job,kind:format_repair::Kind,raw:&str)->Res<T>{
+  let original=match model::parse_json::<T>(raw){Ok(v)=>return Ok(v),Err(e)=>e};
+  self.check_cancel(j)?;
+  let raw_sha=model::hash(raw.as_bytes());
+  let path=self.path(&j.job_id)?;
+  let parent=path.parent().ok_or("missing job directory")?;
+  let cache=parent.join(format!("format-recovery-{}-{}.json",kind.name(),raw_sha));
+  if cache.exists(){
+   let record:Value=read_json(&cache)?;
+   if record["raw_sha256"].as_str()!=Some(raw_sha.as_str())||record["kind"]!=kind.name()||record["model"]!=format_repair::MODEL{return Err("GLM format recovery cache identity mismatch".into());}
+   let value=record["normalized"].clone();format_repair::verify(kind,raw,&value)?;
+   return serde_json::from_value(value).map_err(|_|"cached GLM format recovery schema mismatch".into());
+  }
+  let value=tokio::select!{
+   _=self.shutdown.cancelled()=>return Err("gateway shutting down".into()),
+   result=format_repair::recover(kind,raw)=>result.map_err(|e|format!("{original}; GLM format fallback: {e}"))?
+  };
+  self.check_cancel(j)?;
+  format_repair::verify(kind,raw,&value)?;
+  let parsed=serde_json::from_value(value.clone()).map_err(|_|"GLM format recovery typed schema mismatch")?;
+  atomic(&cache,&json!({"kind":kind.name(),"raw_sha256":raw_sha,"model":format_repair::MODEL,"normalized":value,"created_at":now()}))?;
+  Ok(parsed)
+ }
+
  async fn review_wave(&self,j:&mut Job,label:&str,tasks:&[Task],reports:&[Report])->Res<()>{
   let root=j.request.workspace.clone();let mut pending:Vec<Task>=tasks.to_vec();
   for attempt in 0..=2{
@@ -475,7 +502,7 @@ impl JobEngine{
    let mut fixes=vec![];let mut next=vec![];
    for(idx,t)in pending.iter().enumerate(){
     let r=rs.iter().find(|x|x.id==format!("review{idx}")).ok_or("missing per-task review")?;
-    let verdict=model::validate_review(model::parse_json::<Review>(&r.summary)?,&t.write_paths)?;
+    let verdict=model::validate_review(self.parse_structured::<Review>(j,format_repair::Kind::Review,&r.summary).await?,&t.write_paths)?;
     j.reviews.insert(format!("{label}-{}-v{attempt}",t.id),verdict.clone());self.save(j)?;
     match verdict.verdict.as_str(){"pass"=>{},"revise" if attempt<2=>{let mut correction=t.clone();correction.prompt=format!("Repair independent review: {}. {}",verdict.summary,verdict.repair_prompt);correction.write_paths=verdict.write_paths;fixes.push(correction);next.push(t.clone());},_=>return Err(format!("independent review did not pass: {}",bounded(&verdict.summary,500)))}
    }
@@ -509,7 +536,7 @@ impl JobEngine{
        if cp.status!="completed"||cp.items.len()!=1||cp.items[0].id!="lead"||!confirmed_complete(&cp.items[0]){return Err("saved planner identity invalid; no replay".into());}
        self.report(&cp,&root)?
       }else{self.stage(j,&name,&root,vec![model::task_json(&task,corrected,false,j.request.task_timeout_sec)],1).await?.0};
-      match model::parse_json::<Plan>(&reports[0].summary).and_then(|p|model::validate_plan(p,&root)){
+      match model::validate_plan(self.parse_structured::<Plan>(j,format_repair::Kind::Plan,&reports[0].summary).await?,&root){
        Ok(plan)=>{valid=Some(plan);break;},Err(err)=>{last_error=err;}
       }
     }
@@ -533,7 +560,7 @@ impl JobEngine{
     let prompt=format!("{}\nFINAL CAMPAIGN AUDIT: inspect the user's complete requirements, inventory and actual outputs, not just prior claims. Is EVERY required unit complete?\nREQUEST:\n{}\nPREVIOUS ROUNDS:\n{}\nTHIS ROUND:\n{}\nArtifacts:\n{}",model::REVIEWER,j.request.prompt,bounded(&j.round_history.join("\n"),10000),bounded(&summary,5000),bounded(&j.artifacts.keys().cloned().collect::<Vec<_>>().join("\n"),12000));
     let task=Task{id:"finalreview".into(),prompt:prompt.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};
     let (rs,_)=self.stage(j,&format!("c{}-final",j.round),&root,vec![model::task_json(&task,prompt,false,j.request.task_timeout_sec)],1).await?;
-    let final_review=model::parse_json::<Review>(&rs[0].summary)?;
+    let final_review=self.parse_structured::<Review>(j,format_repair::Kind::Review,&rs[0].summary).await?;
     if !matches!(final_review.verdict.as_str(),"pass"|"revise"|"blocked")||final_review.summary.trim().is_empty(){return Err("invalid final review".into());}
     j.final_review=Some(final_review.clone());self.save(j)?;
     if final_review.verdict=="pass"{
@@ -571,7 +598,7 @@ async fn dispatch(engine:&Arc<JobEngine>,name:&str,a:Value)->Res<Value>{
   "job_wait"=>engine.wait(jid()?,a["after_revision"].as_u64(),a["timeout_ms"].as_u64().unwrap_or(30000)).await,
   "job_cancel"=>engine.cancel(jid()?),"job_result"=>engine.result(jid()?),
   "job_list"=>{let all=engine.list()?;let total=all.len();let offset=a["offset"].as_u64().unwrap_or(0).min(total as u64)as usize;let limit=a["limit"].as_u64().unwrap_or(100).clamp(1,200)as usize;Ok(json!({"jobs":all.into_iter().rev().skip(offset).take(limit).collect::<Vec<_>>(),"total":total,"next_offset":(offset+limit<total).then_some(offset+limit)}))},
-  "job_health"=>{let t=engine.manager.current_tools();Ok(json!({"status":"ok","engine":"rust_native","dedicated_browser_pool":std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v|v=="1"),"workspace":t.root(),"active_job":engine.active(),"worker_cap":engine.manager.max_global_workers,"shell_exec":engine.manager.allow_shell_exec,"active_tasks":t.task_bus().map(|b|b.active_task_ids()).unwrap_or_default(),"legacy_active_batches":engine.active_batches(engine.owner.lock().expect("job owner lock").batch.as_deref())?}))},
+  "job_health"=>{let t=engine.manager.current_tools();Ok(json!({"status":"ok","engine":"rust_native","glm_json_repair":std::env::var_os(format_repair::CONFIG).is_some(),"dedicated_browser_pool":std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v|v=="1"),"workspace":t.root(),"active_job":engine.active(),"worker_cap":engine.manager.max_global_workers,"shell_exec":engine.manager.allow_shell_exec,"active_tasks":t.task_bus().map(|b|b.active_task_ids()).unwrap_or_default(),"legacy_active_batches":engine.active_batches(engine.owner.lock().expect("job owner lock").batch.as_deref())?}))},
   "job_resume"=>engine.resume(jid()?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64()),
   "job_repair"=>engine.correct(jid()?,a["failed_id"].as_str().ok_or("failed_id required")?,a["instruction"].as_str().ok_or("instruction required")?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64(),a["expected_batch_state_token"].as_str()),
   _=>Err("unknown job tool".into())
