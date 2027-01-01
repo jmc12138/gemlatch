@@ -201,9 +201,14 @@ fn escaped_summary_matches(source: &str, model: &str) -> bool {
     rest.is_empty()
 }
 
-fn source_summary_fallback(kind: Kind, raw: &str, mut model: Value) -> Res<Value> {
+fn proved_source(kind: Kind, raw: &str) -> Res<Value> {
     let source = strict_object(kind, &source_object_candidate(raw)?)?;
     verify(kind, raw, &source)?;
+    Ok(source)
+}
+
+fn source_summary_fallback(kind: Kind, raw: &str, mut model: Value) -> Res<Value> {
+    let source = proved_source(kind, raw)?;
     let matches = source["summary"].as_str().zip(model["summary"].as_str())
         .is_some_and(|(original, returned)| escaped_summary_matches(original, returned));
     if matches {
@@ -226,6 +231,42 @@ fn extract(kind:Kind,raw:&str,response:&Value)->Res<Value>{
     if verify(kind, raw, &v).is_ok() { return Ok(v); }
     source_summary_fallback(kind, raw, v)
 }
+fn transport_source_fallback(kind: Kind, raw: &str, reason: &str) -> Res<Value> {
+    let source = proved_source(kind, raw).map_err(|e| format!("{reason}; {e}"))?;
+    let terminal = match kind {
+        Kind::Review => {
+            let review: model::Review = serde_json::from_value(source.clone()).map_err(|e| e.to_string())?;
+            matches!(review.verdict.as_str(), "pass" | "blocked")
+                && review.repair_prompt.is_empty() && review.write_paths.is_empty()
+        }
+        Kind::Plan => {
+            let plan: model::Plan = serde_json::from_value(source.clone()).map_err(|e| e.to_string())?;
+            plan.campaign_complete && plan.tasks.is_empty()
+        }
+    };
+    if !terminal {
+        return Err(format!("{reason}; source-only recovery cannot authorize further tasks or repairs"));
+    }
+    Ok(source)
+}
+
+fn interrupted_response(kind: Kind, raw: &str, bytes: &[u8]) -> Res<Value> {
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(response) => extract(kind, raw, &response),
+        Err(e) if e.is_eof() => {
+            let possible_decision = bytes.contains(&b'\\')
+                || [b"\"input\"".as_slice(), b"\"unable\"".as_slice(),
+                    b"\"normalized_json\"".as_slice(), b"\"stop_reason\"".as_slice()]
+                    .iter().any(|key| bytes.windows(key.len()).any(|part| part == *key));
+            if possible_decision {
+                return Err("GLM recovery response interrupted after a possible model decision".into());
+            }
+            transport_source_fallback(kind, raw, "GLM recovery response interrupted")
+        }
+        Err(_) => Err("GLM recovery API response is malformed".into()),
+    }
+}
+
 pub(super) async fn recover(kind:Kind,raw:&str)->Res<Value>{
     if raw.len()>MAX_INPUT{return Err("complete Gemini report exceeds GLM recovery input budget; not truncated or sent".into());}
     let config=std::env::var_os(CONFIG).map(PathBuf::from).ok_or("GLM format recovery not configured")?;
@@ -244,11 +285,25 @@ pub(super) async fn recover(kind:Kind,raw:&str)->Res<Value>{
     if let Some(token)=env["ANTHROPIC_AUTH_TOKEN"].as_str().filter(|t|!t.is_empty()){req=req.bearer_auth(token);}
     else if let Some(key)=env["ANTHROPIC_API_KEY"].as_str().filter(|t|!t.is_empty()){req=req.header("x-api-key",key);}
     else{return Err("GLM recovery credential missing".into());}
-    let mut response=req.send().await.map_err(|_|"GLM recovery network request failed or timed out")?;
+    let mut response=match req.send().await {
+        Ok(response) => response,
+        Err(e) if e.is_timeout() || e.is_connect() || e.is_request() => {
+            return transport_source_fallback(kind, raw, "GLM recovery network request failed or timed out");
+        }
+        Err(_) => return Err("GLM recovery request failed".into()),
+    };
     if !response.status().is_success(){return Err(format!("GLM recovery HTTP {}",response.status().as_u16()));}
     if response.content_length().is_some_and(|n|n>MAX_OUTPUT as u64){return Err("GLM recovery response exceeds output budget".into());}
     let mut bytes=Vec::new();
-    while let Some(chunk)=response.chunk().await.map_err(|_|"GLM recovery response interrupted")?{
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(e) if e.is_timeout() || e.is_body() || e.is_decode() => {
+                return interrupted_response(kind, raw, &bytes);
+            }
+            Err(_) => return Err("GLM recovery response interrupted".into()),
+        };
         if bytes.len()+chunk.len()>MAX_OUTPUT{return Err("GLM recovery response exceeds output budget".into());}
         bytes.extend_from_slice(&chunk);
     }
@@ -456,6 +511,65 @@ mod tests{
             let mut bad = escaped.clone();
             bad["tasks"][0][field] = value;
             assert!(extract(Kind::Plan, raw, &mock(bad)).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn network_source_fallback_requires_exact_non_dispatching_report() {
+        let raw = r#"{"verdict":"pass","summary":"Independently inspected input.txt: content "11 21" (expected sum=32); result.txt exists with exact UTF-8 text "sum=32\n", 7 bytes, 1 line, LF (no CR/BOM).","repair_prompt":"","write_paths":[]}"#;
+        let summary = "Independently inspected input.txt: content \"11 21\" (expected sum=32); result.txt exists with exact UTF-8 text \"sum=32\n\", 7 bytes, 1 line, LF (no CR/BOM).";
+        let exact = json!({"verdict":"pass","summary":summary,"repair_prompt":"","write_paths":[]});
+        assert!(model::parse_json::<model::Review>(raw).is_err());
+        assert_eq!(transport_source_fallback(Kind::Review, raw, "timeout").unwrap(), exact);
+        let blocked = r#"{"verdict":"blocked","summary":"blocked on "external" input",}"#;
+        assert_eq!(transport_source_fallback(Kind::Review, blocked, "timeout").unwrap(),
+            json!({"verdict":"blocked","summary":"blocked on \"external\" input"}));
+        for invalid in [
+            r#"{"summary":"ok","verdict":"blocked","verdict":"pass",}"#,
+            r#"{"summary":"ok",ver\u0064ict="blocked","verdict":"pass"}"#,
+            r#"{"summary":"ok","verdict":"pass","unrecognized":true,}"#,
+            r#"{"summary":"ok","verdict":"revise","repair_prompt":"fix this","write_paths":["out"],}"#,
+            r#"{"summary":"ok","verdict":"revise","repair_prompt":"","write_paths":[],}"#,
+            r#"{"summary":"ok","verdict":"pass","repair_prompt":"fix this","write_paths":[],}"#,
+            r#"{"summary":"ok","verdict":"pass","repair_prompt":"","write_paths":["out"],}"#,
+            r#"{"summary":"ok","verdict":"blocked","write_paths":["out"],}"#,
+        ] {
+            assert!(transport_source_fallback(Kind::Review, invalid, "timeout").is_err(), "{invalid}");
+        }
+        let plan = r#"{"summary":"done","tasks":[],"campaign_complete":true,}"#;
+        assert_eq!(transport_source_fallback(Kind::Plan, plan, "timeout").unwrap(),
+            json!({"summary":"done","tasks":[],"campaign_complete":true}));
+        for pending in [
+            r#"{"summary":"pending","tasks":[],"campaign_complete":false,"continuation":"next",}"#,
+            r#"{"summary":"pending","tasks":[{"id":"a","prompt":"do this","write_paths":["out"]}],"campaign_complete":true,}"#,
+            r#"{"summary":"pending","tasks":[{"id":"a","prompt":"do this","write_paths":["out"]}],"campaign_complete":false,"continuation":"next",}"#,
+        ] {
+            assert!(transport_source_fallback(Kind::Plan, pending, "timeout").is_err(), "{pending}");
+        }
+    }
+
+    #[test]
+    fn interrupted_transport_never_overrides_received_model_decision() {
+        let raw = r#"{"summary":"done","verdict":"pass",}"#;
+        let exact = json!({"summary":"done","verdict":"pass"});
+        for early in [b"".as_slice(), b"{\"id\":\"msg\",\"content\":[".as_slice()] {
+            assert_eq!(interrupted_response(Kind::Review, raw, early).unwrap(), exact);
+        }
+        for outcome in [
+            mock(json!({"summary":"done","verdict":"blocked"})),
+            json!({"stop_reason":"tool_use","content":[{"type":"tool_use","name":"return_normalized","input":{"unable":true,"normalized_json":""}}]}),
+            json!({"stop_reason":"max_tokens","content":[]}),
+            json!({"stop_reason":"tool_use","content":[]}),
+        ] {
+            assert!(interrupted_response(Kind::Review, raw, &serde_json::to_vec(&outcome).unwrap()).is_err());
+        }
+        for partial in [
+            br#"{"content":[{"input":{"unable":true"#.as_slice(),
+            br#"{"content":[{"inpu\u0074":{"unable":true"#.as_slice(),
+            br#"{"stop_reason":"max_tokens""#.as_slice(),
+            br#"{malformed"#.as_slice(),
+        ] {
+            assert!(interrupted_response(Kind::Review, raw, partial).is_err());
         }
     }
 
