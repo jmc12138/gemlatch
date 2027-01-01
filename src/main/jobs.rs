@@ -274,7 +274,7 @@ impl JobEngine{
   let request_hash=model::hash(&serde_json::to_vec(&tasks).map_err(|e|e.to_string())?);
   let mut s=if let Some(s)=j.stages.get(name){if s.request_hash!=request_hash||s.workspace!=workspace{return Err("stage replay identity mismatch".into())}s.clone()}else{Stage{batch_id:format!("{}-{name}",j.job_id),request_hash,workspace:workspace.to_path_buf(),..Default::default()}};
   if !model::valid_id(&s.batch_id){return Err("invalid child batch id".into())}
-  if s.done{let cp=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?.ok_or("completed stage checkpoint missing")?;return Ok((s.reports.clone(),combine(&s,cp)?));}
+  if s.done{let cp=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?.ok_or("completed stage checkpoint missing")?;let combined=combine(&s,cp)?;let reports=self.report(&combined,workspace)?;return Ok((reports,combined));}
   j.active_stage=Some(name.into());j.status=if name.contains("review"){"reviewing"}else if name.contains("plan"){"planning"}else{"executing"}.into();j.stages.insert(name.into(),s.clone());self.save(j)?;
   self.set_batch(Some(s.batch_id.clone()));
   let mut prior=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?;
@@ -298,7 +298,7 @@ impl JobEngine{
    let already:BTreeSet<&str>=s.preserved.iter().map(|i|i.id.as_str()).collect();let remaining:Vec<_>=tasks.iter().filter(|t|t["id"].as_str().is_some_and(|id|!already.contains(id))).cloned().collect();
    if remaining.is_empty(){return Err("resume has no unexecuted task; inspect prior checkpoint".into());}
    let manifest=json!({"batch_id":s.batch_id,"max_parallel":parallel.min(remaining.len()),"stop_on_error":true,"workspace_root":workspace,"tasks":remaining});
-   let req=json!({"manifest":manifest,"max_parallel":manifest["max_parallel"],"workspace_root":workspace,"idempotency_key":s.batch_id,"origin":"local_host","stop_on_error":true});
+   let req=json!({"manifest":manifest,"max_parallel":manifest["max_parallel"],"workspace_root":workspace,"idempotency_key":s.batch_id,"origin":"local_host","stop_on_error":true,"adaptive_parallelism":true});
    match post_json::<Value>(self.port,"/local/batches:submit",&req,Duration::from_secs(30)).await{
     Ok(v)=>{if v["batch_id"].as_str()!=Some(s.batch_id.as_str()){return Err("gateway returned unrelated duplicate batch; no adoption".into());}},
     Err(e)=>{if self.runtime.batch_progress(&s.batch_id).map_err(|err|err.to_string())?.is_none(){return Err(format!("batch admission unconfirmed: {e}"));}}
@@ -316,7 +316,7 @@ impl JobEngine{
    if batch_terminal(&cp.status)||cp.status=="paused"{
     if cp.status!="completed" {return Err(format!("child batch {}: {}; preserved for review/resume",cp.batch_id,cp.status))}
     let combined=combine(&s,cp)?;let reports=self.report(&combined,workspace)?;
-    s.done=true;s.reports=reports.clone();j.stages.insert(name.into(),s);j.active_stage=None;self.save(j)?;self.set_batch(None);return Ok((reports,combined))
+    s.done=true;s.reports=reports.iter().cloned().map(|mut r|{r.summary=bounded(&r.summary,1800);r}).collect();j.stages.insert(name.into(),s);j.active_stage=None;self.save(j)?;self.set_batch(None);return Ok((reports,combined))
    }
    if cp.status=="running"&&cp.scheduler_pid.is_some_and(|pid|!gemlatch::runtime_state::worker_may_be_alive(pid,cp.scheduler_identity.as_deref())){return Err("batch scheduler no longer alive; no automatic replay of sent items".into());}
    if tokio::time::Instant::now()>=deadline{return Err("campaign stage deadline reached; original child is retained".into());}
@@ -346,7 +346,7 @@ impl JobEngine{
    let (reports,cp)=self.stage(j,name,&snap.path,specs,tasks.len()).await?;
    let snapshot=snap.clone();let ts=tasks.to_vec();let items=cp.items;
    let ds=tokio::task::spawn_blocking(move||staging::collect(&snapshot,&ts,&items,isolate)).await.map_err(|e|e.to_string())??;
-   state.reports=reports;state.deliveries=Some(ds);j.works.insert(name.into(),state.clone());self.save(j)?;
+   state.reports=reports.into_iter().map(|mut r|{r.summary=bounded(&r.summary,1800);r}).collect();state.deliveries=Some(ds);j.works.insert(name.into(),state.clone());self.save(j)?;
   }
   self.ensure_workspace(j,&source).await?;self.check_cancel(j)?;
   j.status="publishing".into();self.save(j)?;
@@ -389,9 +389,17 @@ impl JobEngine{
     let evidence=bounded(&j.round_history.join("\n"),10000);
     let delivered=bounded(&j.artifacts.keys().cloned().collect::<Vec<_>>().join("\n"),10000);
     let prompt=format!("{}\n{}\nVERIFIED PREVIOUS ROUNDS:\n{}\nDELIVERED FILES (do not repeat unless fixing):\n{}",model::PLANNER,j.request.prompt,evidence,delivered);
-    let task=Task{id:"lead".into(),prompt:prompt.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};
-    let (reports,_)=self.stage(j,&format!("c{}-plan",j.round),&root,vec![model::task_json(&task,prompt,false,j.request.task_timeout_sec)],1).await?;
-    let plan=model::validate_plan(model::parse_json::<Plan>(&reports[0].summary)?,&root)?;
+    let mut valid=None;let mut last_error=String::new();
+    for attempt in 0..=2 {
+      let corrected=if attempt==0{prompt.clone()}else{format!("{prompt}\nPrevious read-only planning report failed structural validation: {}. Produce a smaller valid JSON plan with at most four coarse tasks for this round if size was the problem. Never drop requirements; use campaign continuation for remaining units.",bounded(&last_error,600))};
+      let task=Task{id:"lead".into(),prompt:corrected.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};
+      let name=if attempt==0{format!("c{}-plan",j.round)}else{format!("c{}-plan-fmt{attempt}",j.round)};
+      let (reports,_)=self.stage(j,&name,&root,vec![model::task_json(&task,corrected,false,j.request.task_timeout_sec)],1).await?;
+      match model::parse_json::<Plan>(&reports[0].summary).and_then(|p|model::validate_plan(p,&root)){
+       Ok(plan)=>{valid=Some(plan);break;},Err(err)=>{last_error=err;}
+      }
+    }
+    let plan=valid.ok_or_else(||format!("planning validation failed after bounded replanning: {last_error}"))?;
     j.plan=Some(plan);j.done_tasks.clear();j.wave=0;self.save(j)?;
    }
    let plan=j.plan.clone().ok_or("missing plan")?;

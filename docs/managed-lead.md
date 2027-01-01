@@ -59,6 +59,8 @@ at most two scoped repairs. It plans another round if work remains, within
 the operator's campaign round budget. A separate final campaign review and
 artifact validation gate completion.
 
+Planner output is durable structured data, not the host prompt budget. The per-round plan limit is 256 KiB; invalid or oversized planning responses trigger up to two bounded read-only replans with compact rounds. Full child reports are stored in the existing report store and rehydrated for recovery; Job state retains compact report previews. Native admission opts into the existing adaptive concurrency mechanism where supported.
+
 Every write wave copies only declared exact read paths and pre-existing
 output preimages into a fresh private Git snapshot under the requested
 workspace's .mcp-trash/managed-lead-staging. Parallel workers use independent

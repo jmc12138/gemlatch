@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 pub(super) type Res<T> = Result<T, String>;
 pub(super) const MAX_ROUNDS: u32 = 128;
 pub(super) const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
-pub(super) const MAX_PLAN_BYTES: usize = 24 * 1024;
+// Plans are durable structured data, not the host or worker prompt budget.
+pub(super) const MAX_PLAN_BYTES: usize = 256 * 1024;
 pub(super) const MAX_PROMPT_BYTES: usize = 24 * 1024;
 
 pub(super) fn hash(bytes: &[u8]) -> String { Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect() }
@@ -93,7 +94,7 @@ pub(super) struct Review{
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
 pub(super) struct Artifact { pub path:String, pub sha256:String, pub bytes:u64 }
 pub(super) fn validate_plan(p:Plan,root:&Path)->Res<Plan>{
-    if serde_json::to_vec(&p).map_err(|e|e.to_string())?.len()>MAX_PLAN_BYTES{return Err("plan exceeds 24 KiB; use more campaign waves".into());}
+    if serde_json::to_vec(&p).map_err(|e|e.to_string())?.len()>MAX_PLAN_BYTES{return Err("plan exceeds 256 KiB; reduce the next planning round".into());}
     if p.tasks.len()>12 || (p.tasks.is_empty()&&!p.campaign_complete) {return Err("a planning wave must have 1..12 tasks, or explicitly finish the campaign".into());}
     if !p.campaign_complete&&p.continuation.trim().is_empty(){return Err("unfinished campaign requires a continuation".into());}
     let mut ids=BTreeSet::new();
@@ -161,7 +162,7 @@ pub(super) fn artifact(root:&Path,path:&str)->Res<Artifact>{
     }
     Ok(Artifact{path:path.into(),sha256:hash_file(&f)?,bytes:m.len()})
 }
-pub(super) const PLANNER:&str="You are Gemini Lead. Inspect ORIGINAL workspace using read-only MCP. The host merely forwards the user request. Plan up to 12 coarse-grained tasks for the NEXT campaign round. A campaign may have many rounds. Return ONLY JSON inside the required nonce: {\"summary\":\"round goal\",\"tasks\":[{\"id\":\"unique\",\"prompt\":\"worker instruction\",\"read_paths\":[\"exact existing input file\"],\"write_paths\":[\"exact output file\"],\"depends_on\":[],\"acceptance_note\":\"objective verification\",\"timeout_sec\":1800}],\"campaign_complete\":false,\"continuation\":\"remaining scope, follow-up next round\"}. Mark campaign_complete true only if this round will finish the ENTIRE user request; if no remaining work, tasks may be empty. Include all EXACT existing input files a writer requires: its isolated snapshot contains ONLY those files and existing declared output files. No absolute paths/globs, no protected files. Independent tasks use disjoint write scopes; dependent tasks explicitly list dependencies. Use document/chapters, never page-at-a-time. Large binary rendering can be a separate task; do not fabricate PDFs. Respect previous verified deliveries; do not redo them. User request:";
+pub(super) const PLANNER:&str="You are Gemini Lead. Inspect ORIGINAL workspace using read-only MCP. The host merely forwards the user request. Plan up to 12 concise, coarse-grained tasks for the NEXT campaign round; use shorter next rounds if you need many file paths. A campaign may have many rounds. Return ONLY JSON inside the required nonce: {\"summary\":\"round goal\",\"tasks\":[{\"id\":\"unique\",\"prompt\":\"worker instruction\",\"read_paths\":[\"exact existing input file\"],\"write_paths\":[\"exact output file\"],\"depends_on\":[],\"acceptance_note\":\"objective verification\",\"timeout_sec\":1800}],\"campaign_complete\":false,\"continuation\":\"remaining scope, follow-up next round\"}. Mark campaign_complete true only if this round will finish the ENTIRE user request; if no remaining work, tasks may be empty. Include all EXACT existing input files a writer requires: its isolated snapshot contains ONLY those files and existing declared output files. No absolute paths/globs, no protected files. Independent tasks use disjoint write scopes; dependent tasks explicitly list dependencies. Use document/chapters, never page-at-a-time. Large binary rendering can be a separate task; do not fabricate PDFs. Respect previous verified deliveries; do not redo them. User request:";
 pub(super) const REVIEWER:&str="You are an independent Gemini Reviewer. Inspect actual delivered files in original workspace and compare the input, assigned task, and user requirements. Do not edit. Return ONLY JSON inside required nonce: {\"verdict\":\"pass|revise|blocked\",\"summary\":\"specific verified facts\",\"repair_prompt\":\"if revise, exact correction\",\"write_paths\":[\"original exact paths only\"]}. Do not pass based solely on worker claims.";
 pub(super) fn task_json(t:&Task,prompt:String,isolate:bool,default_timeout:u64)->Value{
     let write=!t.write_paths.is_empty();
@@ -173,6 +174,17 @@ pub(super) fn task_json(t:&Task,prompt:String,isolate:bool,default_timeout:u64)-
 mod tests{
  use super::*;
  #[test]fn paths_and_invalid_pdf(){let d=tempfile::tempdir().unwrap();let r=fs::canonicalize(d.path()).unwrap();assert!(target(&r,"../x").is_err());assert!(rel("C:/x").is_err());assert!(rel("x/.git/y").is_err());fs::write(r.join("x.pdf"),"not a pdf").unwrap();assert!(artifact(&r,"x.pdf").is_err());}
+ #[test]fn large_path_rich_plan_is_not_limited_by_the_prompt_budget(){
+   let d=tempfile::tempdir().unwrap();let root=fs::canonicalize(d.path()).unwrap();
+   let mut tasks=vec![];
+   for i in 0..12 {
+    tasks.push(Task{id:format!("t{i}"),prompt:"context ".repeat(220),read_paths:(0..6).map(|j|format!("source/{}/{}/chapter-{j}.txt","long-file-path-".repeat(6),i)).collect(),write_paths:(0..5).map(|j|format!("output/{}/{}/chapter-{j}.zh.md","long-file-path-".repeat(6),i)).collect(),depends_on:vec![],acceptance_note:"complete".into(),acceptance_presets:vec![],timeout_sec:None});
+   }
+   let plan=Plan{summary:"plan".into(),tasks,campaign_complete:false,continuation:"next round".into()};
+   let bytes=serde_json::to_vec(&plan).unwrap().len();
+   assert!(bytes>24*1024 && bytes<MAX_PLAN_BYTES);
+   assert!(validate_plan(plan,&root).is_ok());
+ }
  #[test]fn invalid_review_scope(){let r=Review{verdict:"revise".into(),summary:"bad".into(),repair_prompt:"fix".into(),write_paths:vec!["secret".into()]};assert!(validate_review(r,&["output".into()]).is_err());}
  #[test]fn wave_respects_write_read_conflicts(){let t=|id:&str,r:&str,w:&str|Task{id:id.into(),prompt:"x".into(),read_paths:vec![r.into()],write_paths:vec![w.into()],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};let p=Plan{summary:"p".into(),tasks:vec![t("a","r","a"),t("b","a","b"),t("c","r","c")],campaign_complete:true,continuation:String::new()};assert_eq!(wave(&p,&BTreeSet::new(),4).iter().map(|x|x.id.as_str()).collect::<Vec<_>>(),vec!["a","c"]);}
 }
