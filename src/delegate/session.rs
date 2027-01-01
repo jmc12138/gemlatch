@@ -628,6 +628,161 @@ mod tab_lifecycle_tests {
     }
 }
 
+
+/// Operator-configured five long-lived conversations: one read-only Lead and
+/// four execution lanes. The file stores only exact Gemini conversation
+/// identity (no query, auth or challenge data) and the last task receipt.
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixedLane {role:String,target_id:String,#[serde(default)]chat:Option<String>,#[serde(default)]last_task_id:Option<String>}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixedLanePool {lanes:Vec<FixedLane>}
+pub(super) fn fixed_chat_lanes_enabled()->bool {
+    std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some()
+}
+fn fixed_role(batch_id:Option<&str>)->Result<&'static str,String>{
+    let id=batch_id.ok_or("fixed conversation lanes require a managed Job batch")?;
+    let re=regex::Regex::new(r"^j_[0-9a-f]{20}-c[0-9]+-(plan(?:-fmt[0-9]+)?|final|w[0-9]+(?:-v[0-9]+|-repair[0-9]+(?:-correction[0-9]+)?|-correction[0-9]+)?)(?:-r[0-9]+)?$").map_err(|_|"invalid fixed lane stage classifier")?;
+    let stage=re.captures(id).and_then(|c|c.get(1)).ok_or("fixed lanes refuse unknown or nonmanaged batch identity")?.as_str();
+    Ok(if stage.starts_with("plan")||stage=="final"||stage.contains("-v"){"lead"}else{"worker"})
+}
+pub(super) fn fixed_lane_lead(batch_id:Option<&str>)->Result<bool,String>{
+    Ok(fixed_role(batch_id)?=="lead")
+}
+fn fixed_chat_identity(url:&str)->Option<String>{
+    if !url.starts_with("https://gemini.google.com/")||!is_specific_gemini_chat_url(url){return None;}
+    Some(url.split(['?','#']).next()?.trim_end_matches('/').to_owned())
+}
+fn validate_fixed_lanes(p:&FixedLanePool)->Result<(),String>{
+    let mut ids=std::collections::BTreeSet::new();let mut chats=std::collections::BTreeSet::new();
+    if p.lanes.len()!=5||p.lanes.iter().filter(|l|l.role=="lead").count()!=1||p.lanes.iter().filter(|l|l.role=="worker").count()!=4{return Err("fixed lane config must contain exactly 1 Lead and 4 worker slots".into());}
+    for l in &p.lanes{
+        if l.target_id.len()!=32||!l.target_id.bytes().all(|b|b.is_ascii_hexdigit())||!ids.insert(l.target_id.to_ascii_lowercase()){return Err("fixed lanes contain invalid or duplicate browser targets".into());}
+        if let Some(c)=&l.chat{if fixed_chat_identity(c).as_ref()!=Some(c)||!chats.insert(c.clone()){return Err("fixed lanes contain invalid or duplicate conversation identities".into());}}
+        if let Some(t)=&l.last_task_id{validate_task_id(t).map_err(|e|e.to_string())?;}
+    }
+    Ok(())
+}
+fn read_fixed_lanes()->Result<(PathBuf,FixedLanePool),String>{
+    let path=PathBuf::from(std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").ok_or("fixed conversation configuration missing")?);
+    let m=fs::symlink_metadata(&path).map_err(|_|"fixed lane configuration inaccessible")?;
+    if !m.is_file()||m.file_type().is_symlink()||m.len()>16384{return Err("invalid fixed lane config file".into());}
+    let p:FixedLanePool=serde_json::from_slice(&fs::read(&path).map_err(|_|"fixed lane configuration read failed")?).map_err(|_|"invalid fixed lane configuration JSON")?;
+    validate_fixed_lanes(&p)?;Ok((path,p))
+}
+fn save_fixed_lanes(path:&Path,p:&FixedLanePool)->Result<(),String>{
+    validate_fixed_lanes(p)?;
+    let mut temp=NamedTempFile::new_in(path.parent().ok_or("fixed lane path has no parent")?).map_err(|e|e.to_string())?;
+    temp.write_all(&serde_json::to_vec_pretty(p).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    temp.as_file().sync_all().map_err(|e|e.to_string())?;
+    temp.persist(path).map_err(|e|e.error.to_string())?;Ok(())
+}
+fn fixed_target_index(lane:&FixedLane,live:&[CdpTarget],other_ids:&std::collections::BTreeSet<String>)->Option<usize>{
+    if let Some(chat)=&lane.chat{
+        if let Some(i)=live.iter().position(|t| t.target_type=="page"&&!other_ids.contains(&t.id)&&fixed_chat_identity(&t.url).as_ref()==Some(chat)){return Some(i);}
+    }
+    live.iter().position(|t|t.target_type=="page"&&t.id==lane.target_id)
+}
+pub(super) fn fixed_lane_prior_task(target_id:&str)->Result<Option<String>,String>{
+    let (_,p)=read_fixed_lanes()?;
+    let lane=p.lanes.iter().find(|l|l.target_id==target_id).ok_or("selected target not assigned to a fixed lane")?;
+    Ok(lane.last_task_id.clone())
+}
+pub(super) async fn persist_fixed_lane_chat(cdp_port:u16,target_id:&str,task_id:&str,url:&str)->Result<(),String>{
+    if !fixed_chat_lanes_enabled(){return Ok(());}
+    let chat=fixed_chat_identity(url).ok_or("fixed lane task did not report a specific Gemini conversation")?;
+    validate_task_id(task_id).map_err(|e|e.to_string())?;
+    let _guard=CdpUiDispatchGuard::acquire(cdp_port,Duration::from_secs(30)).await.map_err(|e|e.to_string())?;
+    let (path,mut p)=read_fixed_lanes()?;
+    let lane=p.lanes.iter_mut().find(|l|l.target_id==target_id).ok_or("fixed lane target no longer exists")?;
+    lane.chat=Some(chat);lane.last_task_id=Some(task_id.to_owned());
+    save_fixed_lanes(&path,&p)
+}
+fn fixed_pool_block(p:&PageProbe)->Option<&'static str>{
+    pool_human_pause(p).or(if p.rate_limited{Some("rate limited; wait normally")}else if !p.logged_in{Some("sign-in requires human action")}else{None})
+}
+#[allow(clippy::too_many_arguments)]
+async fn select_fixed_lane(gateway_port:u16,cdp_port:u16,batch_id:Option<&str>,preferred:Option<&str>,selectors:&DomSelectors,task_id:&str,ttl_sec:u64,lock_timeout:Duration,wait:Duration)->Result<(CdpTarget,bool,bool,CdpTargetLease),String>{
+    let role=fixed_role(batch_id)?;
+    let deadline=tokio::time::Instant::now()+wait;
+    let strict=cleanup_selectors(selectors);
+    loop{
+        let guard=CdpUiDispatchGuard::acquire(cdp_port,lock_timeout).await.map_err(|e|format!("fixed lane UI lock: {e}"))?;
+        let live=list_targets(cdp_port,Duration::from_secs(5)).await.map_err(|e|format!("cannot refresh fixed lanes: {e}"))?;
+        let (path,mut pool)=read_fixed_lanes()?;
+        // Preflight all designated live lanes; a human gate is never a reason
+        // to select another slot. Unrelated extra browser tabs are not adopted.
+        let mut candidates=vec![];let mut used=std::collections::BTreeSet::new();
+        for (idx,lane) in pool.lanes.iter().enumerate(){
+            let others=pool.lanes.iter().enumerate().filter(|(n,_)|*n!=idx).map(|(_,l)|l.target_id.clone()).collect();
+            let Some(i)=fixed_target_index(lane,&live,&others)else{continue;};
+            let t=&live[i];
+            if !used.insert(t.id.clone()){return Err("fixed lane target collision".into());}
+            if t.url.contains("accounts.google.com/")||t.url.contains("/sorry/"){return Err("Gemini pool human action required: fixed lane requires sign-in or verification".into());}
+            if pool_landing_url(&t.url).is_none(){continue;}
+            let ws=t.web_socket_debugger_url.as_deref().ok_or("fixed lane cannot be inspected")?;
+            let cdp=CdpClient::connect(ws,Duration::from_secs(5)).await.map_err(|_|"fixed lane inspection connection unavailable")?;
+            let probe=tokio::time::timeout(Duration::from_secs(5),probe_page(&cdp,&strict)).await.map_err(|_|"fixed lane inspection timed out")?.map_err(|_|"fixed lane inspection failed")?;
+            if let Some(block)=fixed_pool_block(&probe){return Err(format!("Gemini pool human action required: {block}"));}
+            if lane.role==role&&pool_idle(&probe)&&gemini_tab_urls_match(&probe.url,&t.url){
+                candidates.push((idx,t.clone(),probe));
+            }
+        }
+        // Prior conversation preference within the correct role, otherwise
+        // prefer any verified existing conversation over first-use landing.
+        candidates.sort_by_key(|(_,t,_)|(!preferred.is_some_and(|u|fixed_chat_identity(u).is_some()&&fixed_chat_identity(u)==fixed_chat_identity(&t.url)),!is_specific_gemini_chat_url(&t.url)));
+        for (idx,t,probe) in candidates{
+            let lane=&pool.lanes[idx];
+            let specific=fixed_chat_identity(&t.url);
+            let prior=probe.last_user_task_id.clone();
+            let prior_verified=if let Some(chat)=&specific{
+                let Some(pid)=prior.as_deref() else{continue;};
+                if validate_task_id(pid).is_err(){continue;}
+                // Only reuse exact previously recorded task conversation, or
+                // operator-authorized exact corrective continuation of a
+                // terminal business needs_input. No unknown user prompts.
+                let origin=managed_tab_origin(cdp_port,&t.id).ok().flatten();
+                if lane.last_task_id.as_deref()!=Some(pid)&&origin.as_ref().and_then(|v|v.task_id.as_deref())!=Some(pid){continue;}
+                if lane.chat.as_ref().is_some_and(|c|c!=chat){continue;}
+                let Ok(v)=get_json::<Value>(gateway_port,&format!("/local/tasks/{pid}"),Duration::from_secs(5)).await else{continue;};
+                let r=&v["delegate_report"];
+                let identity=v["task"]["task_id"].as_str()==Some(pid)&&r["task_id"].as_str()==Some(pid)
+                    &&r["chat_url"].as_str().and_then(fixed_chat_identity).as_ref()==Some(chat)&&r["action_required"].is_null();
+                let complete=v["task"]["status"]=="completed"&&r["status"]=="completed"&&r["exit_code"].as_i64()==Some(0);
+                let correction=preferred.is_some_and(|u|fixed_chat_identity(u).as_ref()==Some(chat))&&v["task"]["status"]=="needs_input"&&r["status"]=="needs_input"&&r["exit_code"].as_i64()==Some(3);
+                identity&&(complete||correction)
+            }else{pool_fresh(&probe)};
+            if !prior_verified{continue;}
+            let lease=match CdpTargetLease::try_acquire(cdp_port,&t.id,task_id,batch_id,ttl_sec){Ok(Some(l))=>l,Ok(None)=>continue,Err(e)=>return Err(format!("fixed conversation lease: {e}"))};
+            let l=&mut pool.lanes[idx];l.target_id=t.id.clone();l.chat=specific.clone();l.last_task_id=prior;
+            save_fixed_lanes(&path,&pool)?;
+            return Ok((t,specific.is_some(),false,lease));
+        }
+        drop(guard);
+        if tokio::time::Instant::now()>=deadline{return Err(format!("no verified idle {role} conversation in the five fixed lanes; no other chat opened"));}
+        tokio::time::sleep(Duration::from_millis(750)).await;
+    }
+}
+#[cfg(test)]
+mod fixed_lane_tests{
+    use super::*;
+    #[test]fn exact_managed_roles(){
+        let j="j_0123456789abcdef0123";
+        for x in ["c2-plan","c2-plan-fmt1-r2","c2-w3-v0","c2-w3-v1-r1","c2-final"]{assert_eq!(fixed_role(Some(&format!("{j}-{x}"))).unwrap(),"lead");}
+        for x in ["c2-w3","c2-w3-repair1","c2-w3-repair1-correction1-r1"]{assert_eq!(fixed_role(Some(&format!("{j}-{x}"))).unwrap(),"worker");}
+        assert!(fixed_role(Some("other")).is_err());
+    }
+    #[test]fn lane_config_and_query_free_identity(){
+        let mut p=FixedLanePool{lanes:(0..5).map(|i|FixedLane{role:if i==0{"lead"}else{"worker"}.into(),target_id:format!("{i:032x}"),chat:None,last_task_id:None}).collect()};
+        assert!(validate_fixed_lanes(&p).is_ok());
+        p.lanes[0].chat=fixed_chat_identity("https://gemini.google.com/app/abc?hl=en");
+        assert_eq!(p.lanes[0].chat.as_deref(),Some("https://gemini.google.com/app/abc"));
+        p.lanes[1].chat=p.lanes[0].chat.clone();assert!(validate_fixed_lanes(&p).is_err());
+        assert!(fixed_chat_identity("https://gemini.google.com/app").is_none());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn select_or_open_leased_tab(
     gateway_port: u16,
@@ -644,6 +799,7 @@ pub(super) async fn select_or_open_leased_tab(
     ui_lock_timeout: Duration,
     slot_wait_timeout: Duration,
 ) -> Result<(CdpTarget, bool, bool, CdpTargetLease), String> {
+    if fixed_chat_lanes_enabled(){return select_fixed_lane(gateway_port,cdp_port,batch_id,tab_url,selectors,task_id,ttl_sec,ui_lock_timeout,slot_wait_timeout).await;}
     let pages: Vec<&CdpTarget> = targets
         .iter()
         .filter(|t| t.target_type == "page" && t.web_socket_debugger_url.is_some())

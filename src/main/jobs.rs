@@ -228,7 +228,7 @@ impl JobEngine{
  fn correction_tasks(&self,j:&Job,stage:&str)->Res<Vec<Task>>{
   let label=format!("c{}-w{}",j.round,j.wave);
   let plan=j.plan.as_ref().ok_or("missing original plan")?;
-  let mut pending=model::wave(plan,&j.done_tasks,j.request.max_parallel.min(self.manager.max_global_workers));
+  let mut pending=model::wave(plan,&j.done_tasks,j.request.max_parallel.min(self.manager.max_global_workers).min(if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){4}else{usize::MAX}));
   if stage==label{return Ok(pending);}
   let attempt=stage.strip_prefix(&format!("{label}-repair")).and_then(|s|s.parse::<u32>().ok()).filter(|n|*n<=1).ok_or("not an original write or bounded review repair stage")?;
   for n in 0..=attempt{
@@ -550,7 +550,7 @@ impl JobEngine{
     let prompt=format!("{}\nUSER REQUEST:\n{}\nASSIGNED TASK:\n{}\nExpected files: {:?}\nInput paths: {:?}\nWorker claims: {}",model::REVIEWER,j.request.prompt,t.prompt,t.write_paths,t.read_paths,summary);
     model::task_json(&Task{id:format!("review{idx}"),prompt:prompt.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None},prompt,false,j.request.task_timeout_sec)
    }).collect();
-   let (rs,_)=self.stage(j,&review_name,&root,specs,pending.len()).await?;
+   let (rs,_)=self.stage(j,&review_name,&root,specs,if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){1}else{pending.len()}).await?;
    let mut fixes=vec![];let mut next=vec![];
    for(idx,t)in pending.iter().enumerate(){
     let r=rs.iter().find(|x|x.id==format!("review{idx}")).ok_or("missing per-task review")?;
@@ -597,7 +597,7 @@ impl JobEngine{
    }
    let plan=j.plan.clone().ok_or("missing plan")?;
    while j.done_tasks.len()<plan.tasks.len(){
-    let selected=model::wave(&plan,&j.done_tasks,j.request.max_parallel.min(self.manager.max_global_workers));
+    let selected=model::wave(&plan,&j.done_tasks,j.request.max_parallel.min(self.manager.max_global_workers).min(if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){4}else{usize::MAX}));
     if selected.is_empty(){return Err("campaign dependency deadlock".into())}
     let label=format!("c{}-w{}",j.round,j.wave);
     let reports=self.work(j,&label,&selected).await?;
@@ -650,7 +650,7 @@ async fn dispatch(engine:&Arc<JobEngine>,name:&str,a:Value)->Res<Value>{
   "job_wait"=>engine.wait(jid()?,a["after_revision"].as_u64(),a["timeout_ms"].as_u64().unwrap_or(30000)).await,
   "job_cancel"=>engine.cancel(jid()?),"job_result"=>engine.result(jid()?),
   "job_list"=>{let all=engine.list()?;let total=all.len();let offset=a["offset"].as_u64().unwrap_or(0).min(total as u64)as usize;let limit=a["limit"].as_u64().unwrap_or(100).clamp(1,200)as usize;Ok(json!({"jobs":all.into_iter().rev().skip(offset).take(limit).collect::<Vec<_>>(),"total":total,"next_offset":(offset+limit<total).then_some(offset+limit)}))},
-  "job_health"=>{let t=engine.manager.current_tools();Ok(json!({"status":"ok","engine":"rust_native","glm_json_repair":std::env::var_os(format_repair::CONFIG).is_some(),"dedicated_browser_pool":std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v|v=="1"),"workspace":t.root(),"active_job":engine.active(),"worker_cap":engine.manager.max_global_workers,"shell_exec":engine.manager.allow_shell_exec,"active_tasks":t.task_bus().map(|b|b.active_task_ids()).unwrap_or_default(),"legacy_active_batches":engine.active_batches(engine.owner.lock().expect("job owner lock").batch.as_deref())?}))},
+  "job_health"=>{let t=engine.manager.current_tools();Ok(json!({"status":"ok","engine":"rust_native","glm_json_repair":std::env::var_os(format_repair::CONFIG).is_some(),"fixed_conversation_lanes":std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(),"execution_worker_cap":engine.manager.max_global_workers.min(if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){4}else{usize::MAX}),"lead_lane_cap":if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){1}else{0},"dedicated_browser_pool":std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v|v=="1"),"workspace":t.root(),"active_job":engine.active(),"worker_cap":engine.manager.max_global_workers,"shell_exec":engine.manager.allow_shell_exec,"active_tasks":t.task_bus().map(|b|b.active_task_ids()).unwrap_or_default(),"legacy_active_batches":engine.active_batches(engine.owner.lock().expect("job owner lock").batch.as_deref())?}))},
   "job_resume"=>engine.resume(jid()?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64()),
   "job_repair"=>engine.correct(jid()?,a["failed_id"].as_str().ok_or("failed_id required")?,a["instruction"].as_str().ok_or("instruction required")?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64(),a["expected_batch_state_token"].as_str(), &serde_json::from_value::<Vec<CorrectedInput>>(a.get("corrected_inputs").cloned().unwrap_or(json!([]))).map_err(|_|"invalid corrected_inputs")?,a["continue_chat"].as_bool().unwrap_or(false)),
   _=>Err("unknown job tool".into())

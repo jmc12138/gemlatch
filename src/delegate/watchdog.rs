@@ -550,6 +550,13 @@ pub(super) fn apply_model_policy(opts: &mut DelegateOptions) {
 pub(super) async fn prepare_delegate(
     mut opts: DelegateOptions,
 ) -> Result<PreparedDelegate, DelegateError> {
+    if super::session::fixed_chat_lanes_enabled() {
+        let lead=super::session::fixed_lane_lead(opts.batch_id.as_deref()).map_err(|e|DelegateError::new(DelegateErrorKind::LocalError,e))?;
+        if lead&&!opts.template.is_some_and(crate::task_bus::TaskTemplate::is_read_only){
+            return Err(DelegateError::new(DelegateErrorKind::LocalError,"Lead conversation is read-only; execution belongs to worker lanes"));
+        }
+        opts.require_task_id=true;
+    }
     if let Some(raw_tab_url) = opts.tab_url.as_deref() {
         let trimmed = raw_tab_url.trim();
         if trimmed.is_empty() || !is_gemini_host_url(trimmed) {
@@ -1069,7 +1076,20 @@ pub(super) async fn execute_prepared(
             return Err(DelegateError::new(kind, err).with_send_phase("not_sent"));
         }
     };
-    if opts.tab_url.as_deref().is_some_and(|expected|!gemini_tab_urls_match(&target.url,expected)) {
+    if super::session::fixed_chat_lanes_enabled() {
+        // The selector has proven the lane role, exact last receipt, idle
+        // state and a fresh lease. Use the conversation already in that lane,
+        // never a different role or an additional browser tab.
+        if opened_new_tab{handle_dispatch_error(&opts,&task_id,true).await;return Err(DelegateError::new(DelegateErrorKind::LocalError,"fixed lane unexpectedly opened an additional tab").with_send_phase("not_sent"));}
+        if is_specific_gemini_chat_url(&target.url)&&skip_mention{
+            let prior=super::session::fixed_lane_prior_task(&target.id).map_err(|e|DelegateError::new(DelegateErrorKind::LocalError,e).with_send_phase("not_sent"))?.ok_or_else(||DelegateError::new(DelegateErrorKind::LocalError,"fixed conversation last task cannot be verified").with_send_phase("not_sent"))?;
+            opts.tab_url=Some(target.url.clone());opts.continue_chat=true;opts.continuation_prior_task_id=Some(prior);
+        }else if is_fresh_gemini_app_url(&target.url)&&!skip_mention{
+            opts.tab_url=None;opts.continue_chat=false;opts.continuation_prior_task_id=None;
+        }else{
+            handle_dispatch_error(&opts,&task_id,true).await;return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable,"fixed lane is neither a verified prior conversation nor first-use landing").with_send_phase("not_sent"));
+        }
+    }else if opts.tab_url.as_deref().is_some_and(|expected|!gemini_tab_urls_match(&target.url,expected)) {
         // Selector may return a verified idle existing pool landing only for
         // the exact operator continuation preference. The work specification
         // and task nonce remain unchanged; only the browser context is fresh.
@@ -1371,11 +1391,23 @@ pub(super) async fn execute_prepared(
         update_persisted_full_report(&mut report);
     }
 
+    if super::session::fixed_chat_lanes_enabled()&&report.send_phase.as_deref()==Some("sent")
+        && let Some(chat_url)=report.chat_url.as_deref()
+        && is_specific_gemini_chat_url(chat_url)
+        && gemini_tab_urls_match(chat_url,&session_state.chat_url)
+    {
+        if let Err(e)=super::session::persist_fixed_lane_chat(opts.cdp_port,&session_state.target_id,&task_id,chat_url).await{
+            // Preserve the task receipt. Do not reclaim or send anything else
+            // into a lane whose durable binding is uncertain.
+            eprintln!("gemlatch: fixed lane receipt persistence failed: {e}");
+        }
+    }
     // Only the current recorded managed task may recycle, including a reused
     // managed landing. Never navigate a user-owned or explicitly supplied tab.
     let origin = super::cdp_lease::managed_tab_origin(opts.cdp_port, &session_state.target_id)
         .ok().flatten();
     if cleanup_owns_current_tab(origin.as_ref(), &task_id, opts.batch_id.as_deref(), opts.tab_url.as_deref())
+        && !super::session::fixed_chat_lanes_enabled()
         && !std::env::var("GEMLATCH_KEEP_TASK_TABS").is_ok_and(|v| v == "1")
         && matches!(report.status,
             TaskStatus::Completed | TaskStatus::Failed | TaskStatus::TimedOut |
@@ -1725,6 +1757,9 @@ impl DelegatePage<'_> {
                 " Note: {} file(s) are attached directly to this message; inspect them alongside the task instructions.",
                 validated_attachments.len()
             ));
+        }
+        if super::session::fixed_chat_lanes_enabled(){
+            trigger.push_str(" This is a NEW distinct scoped task in a long-lived work conversation. Earlier tasks are finished or explicitly superseded. Follow only the NEW task specification, workspace, permissions, and nonce; never reuse a previous task ID or old write scope. A Lead review must independently inspect actual deliverables, not prior claims.");
         }
         if opts.require_task_id {
             trigger.push_str(&format!(
