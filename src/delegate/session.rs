@@ -919,28 +919,49 @@ async fn ensure_fixed_pool_step(gateway_port:u16,cdp_port:u16,selectors:&DomSele
     save_fixed_lanes(&path,&pool)?;
     Ok(None)
 }
+#[derive(Default)]
+struct FixedPoolReadiness{lead:usize,workers:usize}
+impl FixedPoolReadiness{
+    fn count_verified(&mut self,lane:&FixedLane,verified:bool){
+        if !verified||lane.pending_task_id.is_some()||lane.opening||lane.target_id.is_empty(){return;}
+        match lane.role.as_str(){"lead"=>self.lead+=1,"worker"=>self.workers+=1,_=>{}}
+    }
+    fn report(&self,required_workers:usize)->Option<Value>{
+        if !(1..=4).contains(&required_workers)||self.lead!=1||self.workers<required_workers{return None;}
+        let degraded=self.workers<4;
+        Some(json!({"status":if degraded{"degraded"}else{"ready"},"lead":self.lead,"workers":self.workers,"ready":self.lead+self.workers,"required_workers":required_workers,"degraded":degraded}))
+    }
+}
 pub async fn prepare_fixed_chat_pool(gateway_port:u16,cdp_port:u16)->Result<Value,String>{
+    prepare_fixed_chat_pool_for_job(gateway_port,cdp_port,4).await
+}
+pub async fn prepare_fixed_chat_pool_for_job(gateway_port:u16,cdp_port:u16,required_workers:usize)->Result<Value,String>{
+    if !(1..=4).contains(&required_workers){return Err("fixed pool requires one to four execution workers".into());}
     let strict=cleanup_selectors(&DomSelectors::default());
     let deadline=tokio::time::Instant::now()+Duration::from_secs(60);
+    let mut latest=FixedPoolReadiness::default();
     loop{
         let guard=CdpUiDispatchGuard::acquire(cdp_port,Duration::from_secs(10)).await.map_err(|e|e.to_string())?;
         let live=list_targets(cdp_port,Duration::from_secs(5)).await.map_err(|_|"cannot refresh fixed lanes")?;
         if let Some((_,pool))=ensure_fixed_pool_step(gateway_port,cdp_port,&strict,&live,true).await?{
-            let mut ready=0;
+            let mut readiness=FixedPoolReadiness::default();
             for lane in &pool.lanes{
                 let Some(t)=live.iter().find(|t|t.id==lane.target_id)else{continue;};
                 if !fixed_app_target(t){continue;}
                 let p=fixed_probe(t,&strict).await?;
                 if let Some(block)=fixed_pool_block(&p){return Err(format!("Gemini pool human action required: {block}"));}
-                let verified=if let (Some(chat),Some(prior),Some(receipt))=(&lane.chat,&lane.last_task_id,&lane.receipt){
+                let prior_verified=if let (Some(chat),Some(prior),Some(receipt))=(&lane.chat,&lane.last_task_id,&lane.receipt){
                     pool_idle(&p)&&p.last_user_task_id.as_ref()==Some(prior)&&read_receipt(receipt).is_ok_and(|r|receipt_matches(&r,prior,chat)&&settled_receipt(&r,false))
-                }else{pool_fresh(&p)};
-                if verified&&lane.pending_task_id.is_none()&&!lane.opening{ready+=1;}
+                }else{fixed_lane_unbound(lane)&&pool_fresh(&p)};
+                readiness.count_verified(lane,prior_verified&&lane_live(lane,t)&&gemini_tab_urls_match(&p.url,&t.url));
             }
-            if ready==5{return Ok(json!({"status":"ready","lead":1,"workers":4,"ready":5}));}
+            if let Some(report)=readiness.report(required_workers){return Ok(report);}
+            latest=readiness;
         }
         drop(guard);
-        if tokio::time::Instant::now()>=deadline{return Err("five Gemini lanes not yet verified idle; no unrelated page changed".into());}
+        if tokio::time::Instant::now()>=deadline{
+            return Err(format!("fixed Gemini lanes not yet verified idle: lead={}, workers={}, required_workers={required_workers}; no unrelated page changed",latest.lead,latest.workers));
+        }
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
 }
@@ -1035,6 +1056,34 @@ mod fixed_lane_tests{
     }
 
     use super::*;
+    #[test]fn scoped_readiness_counts_only_verified_idle_roles(){
+        let mut pool=empty_fixed_pool();
+        for (i,lane) in pool.lanes.iter_mut().enumerate(){lane.target_id=format!("{i:032x}");}
+        for lane in &mut pool.lanes[2..]{lane.pending_task_id=Some("task_pending".into());}
+        let mut ready=FixedPoolReadiness::default();
+        for lane in &pool.lanes{ready.count_verified(lane,true);}
+        assert_eq!((ready.lead,ready.workers),(1,1));
+        let partial=ready.report(1).unwrap();
+        assert_eq!(partial["status"],"degraded");assert_eq!(partial["ready"],2);
+        assert_eq!(partial["lead"],1);assert_eq!(partial["workers"],1);
+        assert_eq!(partial["required_workers"],1);assert_eq!(partial["degraded"],true);
+        assert!(ready.report(2).is_none());assert!(ready.report(4).is_none());
+        assert!(ready.report(0).is_none());assert!(ready.report(5).is_none());
+        assert!(pool.lanes[2..].iter().all(|lane|lane.pending_task_id.is_some()));
+        let mut blocked=FixedPoolReadiness::default();
+        pool.lanes[0].opening=true;
+        for lane in &pool.lanes{blocked.count_verified(lane,true);}
+        assert_eq!((blocked.lead,blocked.workers),(0,1));assert!(blocked.report(1).is_none());
+        pool.lanes[0].opening=false;
+        for lane in &mut pool.lanes[2..]{lane.pending_task_id=None;}
+        let mut full=FixedPoolReadiness::default();
+        for lane in &pool.lanes{full.count_verified(lane,true);}
+        assert_eq!(full.report(4).unwrap()["ready"],5);assert_eq!(full.report(1).unwrap()["degraded"],false);
+        let mut unverified=FixedPoolReadiness::default();
+        unverified.count_verified(&pool.lanes[0],true);
+        unverified.count_verified(&pool.lanes[1],false);
+        assert!(unverified.report(1).is_none());
+    }
     #[test]fn exact_managed_roles(){
         let j="j_0123456789abcdef0123";
         for x in ["c2-plan","c2-plan-fmt1-r2","c2-w3-v0","c2-w3-v1-r1","c2-final"]{assert_eq!(fixed_role(Some(&format!("{j}-{x}"))).unwrap(),"lead");}

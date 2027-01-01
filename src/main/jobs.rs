@@ -629,7 +629,7 @@ impl JobEngine{
   model::validate_prompt_version(j.prompt_version)?;
   self.check_cancel(j)?;
   if j.dispatch_policy==1&&j.stages.is_empty()&&std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){
-   gemlatch::delegate::prepare_fixed_chat_pool(self.port,9222).await?;
+   gemlatch::delegate::prepare_fixed_chat_pool_for_job(self.port,9222,j.request.max_parallel.min(4)).await?;
    self.check_cancel(j)?;
   }
   let root=j.request.workspace.clone();
