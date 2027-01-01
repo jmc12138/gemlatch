@@ -386,8 +386,12 @@ async fn probe_page_inner(
             const replyCount = replies.length;
             const userMessages = Array.from(document.querySelectorAll('user-query,[data-test-id="user-query"]'))
                 .filter(n => !n.parentElement?.closest('user-query,[data-test-id="user-query"]'));
-            const lastUserText = userMessages.at(-1)?.innerText || '';
-            const lastUserTaskId = lastUserText.match(/{TASK_ID_MARKER_PATTERN}/i)?.[1] || null;
+            // Background/collapsed query nodes can have empty innerText. Inspect
+            // only the last user query, never earlier turns or assistant text.
+            const lastUserNode = userMessages.at(-1);
+            const visibleTaskId = (lastUserNode?.innerText || '').match(/{TASK_ID_MARKER_PATTERN}/i)?.[1] || null;
+            const fallbackTaskId = (lastUserNode?.textContent || '').match(/{TASK_ID_MARKER_PATTERN}/i)?.[1] || null;
+            const lastUserTaskId = visibleTaskId || fallbackTaskId;
             const modeControls = findModeControls(sel.mode_button, input);
             const activeMode = modeControls.find(control => control.active
                 && (control.sameInputRegion || control.sameMain || control.fallbackPair));

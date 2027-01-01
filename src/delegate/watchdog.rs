@@ -30,7 +30,7 @@ use super::report::{
 use super::review::run_cross_review;
 use super::session::{
     DelegateSession, FinalizeRemoteInput, HealthResponse, SubmitResponse, TaskEnvelope,
-    WebSessionMeta, cancel_remote, classify_dom_error, classify_http_error, close_finished_owned_tab, finalize_remote,
+    WebSessionMeta, cancel_remote, classify_dom_error, classify_http_error, recycle_finished_owned_tab, finalize_remote,
     gemini_tab_urls_match, is_fresh_gemini_app_url, is_gemini_host_url,
     is_specific_gemini_chat_url, load_session, load_session_for_task,
     maybe_update_session_chat_url, save_session, save_session_for_task, select_or_open_leased_tab,
@@ -1028,7 +1028,7 @@ pub(super) async fn execute_prepared(
         Duration::from_secs(30)
     };
     let dispatch_wait_started = Instant::now();
-    let (target, skip_mention, opened_new_tab, _target_lease) = match select_or_open_leased_tab(
+    let selection = select_or_open_leased_tab(
         opts.cdp_port,
         &targets,
         session.as_ref(),
@@ -1039,13 +1039,30 @@ pub(super) async fn execute_prepared(
         opts.batch_id.as_deref(),
         lease_ttl_sec,
         open_tab_lock_timeout,
-    )
-    .await
-    {
+        Duration::from_secs(opts.timeout_sec.clamp(30, 7200)),
+    );
+    let selection_pause = opts.dispatch_paused.clone().unwrap_or_default();
+    let selection_cancel = opts.cancel_token.clone().unwrap_or_default();
+    let result = tokio::select! {
+        biased;
+        _ = selection_pause.cancelled() => {
+            handle_dispatch_error(&opts, &task_id, false).await;
+            return Err(paused_before_send());
+        }
+        _ = selection_cancel.cancelled() => {
+            handle_dispatch_error(&opts, &task_id, false).await;
+            return Err(paused_before_send());
+        }
+        result = selection => result,
+    };
+    let (target, skip_mention, opened_new_tab, _target_lease) = match result {
         Ok(quad) => quad,
         Err(err) => {
             handle_dispatch_error(&opts, &task_id, true).await;
-            return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable, err));
+            let kind = if err.starts_with("Gemini chat tab limit reached") {
+                DelegateErrorKind::TabCapacity
+            } else { DelegateErrorKind::CdpUnavailable };
+            return Err(DelegateError::new(kind, err).with_send_phase("not_sent"));
         }
     };
     // Record origin while the target lease is held. Failure disables later host cleanup;
@@ -1337,9 +1354,11 @@ pub(super) async fn execute_prepared(
         update_persisted_full_report(&mut report);
     }
 
-    // Never close a tab supplied by the user, reused from an existing landing page, or
-    // still needed for human action. The lease remains held through cleanup.
-    if opened_new_tab
+    // Only the current recorded managed task may recycle, including a reused
+    // managed landing. Never navigate a user-owned or explicitly supplied tab.
+    let origin = super::cdp_lease::managed_tab_origin(opts.cdp_port, &session_state.target_id)
+        .ok().flatten();
+    if cleanup_owns_current_tab(origin.as_ref(), &task_id, opts.batch_id.as_deref(), opts.tab_url.as_deref())
         && !std::env::var("GEMLATCH_KEEP_TASK_TABS").is_ok_and(|v| v == "1")
         && matches!(report.status,
             TaskStatus::Completed | TaskStatus::Failed | TaskStatus::TimedOut |
@@ -1352,14 +1371,42 @@ pub(super) async fn execute_prepared(
         && let Some(chat_url) = report.chat_url.as_deref()
         && gemini_tab_urls_match(chat_url, &session_state.chat_url)
     {
-        if !close_finished_owned_tab(
+        if !recycle_finished_owned_tab(
             opts.cdp_port, &session_state.target_id, chat_url, &task_id, &selectors,
         ).await {
-            eprintln!("gemlatch: retained task-owned tab {task_id}: cleanup could not verify safe closure");
+            eprintln!("gemlatch: retained task-owned tab {task_id}: cleanup could not verify safe recycling");
         }
     }
 
     Ok(report)
+}
+
+fn cleanup_owns_current_tab(
+    origin: Option<&super::cdp_lease::ManagedTabOrigin>,
+    task_id: &str,
+    batch_id: Option<&str>,
+    explicit_tab_url: Option<&str>,
+) -> bool {
+    explicit_tab_url.is_none() && origin.is_some_and(|owner| {
+        owner.task_id.as_deref() == Some(task_id) && owner.batch_id.as_deref() == batch_id
+    })
+}
+
+#[cfg(test)]
+mod managed_tab_recycle_tests {
+    use super::*;
+    #[test]
+    fn only_current_managed_task_may_recycle() {
+        let owner = super::super::cdp_lease::ManagedTabOrigin {
+            cdp_port: 9222, target_id: "tab".into(),
+            task_id: Some("task1".into()), batch_id: Some("batch1".into()),
+        };
+        assert!(cleanup_owns_current_tab(Some(&owner), "task1", Some("batch1"), None));
+        assert!(!cleanup_owns_current_tab(None, "task1", Some("batch1"), None));
+        assert!(!cleanup_owns_current_tab(Some(&owner), "task2", Some("batch1"), None));
+        assert!(!cleanup_owns_current_tab(Some(&owner), "task1", Some("batch2"), None));
+        assert!(!cleanup_owns_current_tab(Some(&owner), "task1", Some("batch1"), Some("explicit")));
+    }
 }
 
 fn finalize_early_report(

@@ -171,7 +171,7 @@ async fn list(port: u16, inspect_pages: bool, cancel: &CancellationToken) -> Res
         let page_state = if inspect_pages {
             match probe(tab).await {
                 Ok(p) => json!({"generating":p.generating,"draft":!p.input_empty,"logged_in":p.logged_in,
-                    "approval_visible":p.approval_card_visible,"captcha_required":p.captcha_required,"rate_limited":p.rate_limited,"idle_verified":page_is_idle(&p)}),
+                    "approval_visible":p.approval_card_visible,"captcha_required":p.captcha_required,"rate_limited":p.rate_limited,"idle_verified":page_is_idle(&p),"last_user_task_id":p.last_user_task_id,"user_message_count":p.user_message_count}),
                 Err(_) => json!({"state":"unavailable"}),
             }
         } else { Value::Null };

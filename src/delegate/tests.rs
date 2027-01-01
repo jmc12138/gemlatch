@@ -166,6 +166,7 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
         None,
         60,
         Duration::from_secs(30),
+        Duration::from_secs(30),
     )
     .await
     .unwrap();
@@ -184,6 +185,7 @@ async fn select_or_open_leased_tab_attaches_to_matching_tab_url_or_errors_cleanl
         "t_fedcba9876543210fedcba9876543210",
         None,
         60,
+        Duration::from_secs(30),
         Duration::from_secs(30),
     )
     .await

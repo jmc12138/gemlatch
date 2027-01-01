@@ -376,15 +376,6 @@ fn gemini_chat_tab_count(targets: &[CdpTarget]) -> usize {
     }).count()
 }
 
-/// Called while the caller owns the dispatch guard. Fail closed if the live list is
-/// unavailable rather than opening more tabs on stale observations.
-async fn ensure_new_gemini_tab_budget(cdp_port: u16) -> Result<(), String> {
-    let live = list_targets(cdp_port, Duration::from_secs(5))
-        .await
-        .map_err(|err| format!("cannot check Gemini tab budget; no tab opened: {err}"))?;
-    check_gemini_tab_budget(&live)
-}
-
 fn check_gemini_tab_budget(live: &[CdpTarget]) -> Result<(), String> {
     let limit = parse_gemini_chat_tab_limit(
         std::env::var("GEMLATCH_MAX_GEMINI_CHAT_TABS").ok().as_deref(),
@@ -398,7 +389,7 @@ fn check_gemini_tab_budget(live: &[CdpTarget]) -> Result<(), String> {
     Ok(())
 }
 
-fn finished_tab_is_safe_to_close(probe: &PageProbe, expected_url: &str, task_id: &str) -> bool {
+fn finished_tab_is_safe_to_recycle(probe: &PageProbe, expected_url: &str, task_id: &str) -> bool {
     is_specific_gemini_chat_url(expected_url)
         && gemini_tab_urls_match(&probe.url, expected_url)
         && probe.last_user_task_id.as_deref() == Some(task_id)
@@ -416,7 +407,7 @@ fn finished_tab_is_safe_to_close(probe: &PageProbe, expected_url: &str, task_id:
 
 fn cleanup_selectors(selectors: &DomSelectors) -> DomSelectors {
     let mut strict = selectors.clone();
-    // Dispatch settings must never hide permissions from a destructive tab close.
+    // Dispatch settings must never hide permissions from a tab navigation.
     strict.ignore_approval_cards = false;
     for selector in DomSelectors::default().approval_button {
         if !strict.approval_button.contains(&selector) {
@@ -426,9 +417,9 @@ fn cleanup_selectors(selectors: &DomSelectors) -> DomSelectors {
     strict
 }
 
-/// Reclaim only the exact tab opened by this worker, while its lease is still held.
-/// A changed conversation, draft, generation, or permission prompt always wins over cleanup.
-pub(super) async fn close_finished_owned_tab(
+/// Recycle only the exact terminal owned conversation, retaining the Chrome
+/// page and its chat history. Wait for UI to settle after a durable report.
+pub(super) async fn recycle_finished_owned_tab(
     cdp_port: u16,
     target_id: &str,
     expected_url: &str,
@@ -436,26 +427,43 @@ pub(super) async fn close_finished_owned_tab(
     selectors: &DomSelectors,
 ) -> bool {
     let cleanup = async {
-        let Ok(live) = list_targets(cdp_port, Duration::from_secs(5)).await else {
-            return false;
-        };
-        let Some(tab) = live.iter().find(|t| {
-            t.id == target_id && t.target_type == "page"
-                && gemini_tab_urls_match(&t.url, expected_url)
-        }) else {
-            return false;
-        };
-        let Some(ws) = tab.web_socket_debugger_url.as_deref() else { return false; };
-        let Ok(cdp) = CdpClient::connect(ws, Duration::from_secs(5)).await else {
-            return false;
-        };
         let strict = cleanup_selectors(selectors);
-        let Ok(probe) = probe_page(&cdp, &strict).await else { return false; };
-        if !finished_tab_is_safe_to_close(&probe, expected_url, task_id) {
-            return false;
+        for _ in 0..20 {
+            let Ok(live) = list_targets(cdp_port, Duration::from_secs(5)).await else {
+                return false;
+            };
+            let Some(tab) = live.iter().find(|t| {
+                t.id == target_id && t.target_type == "page"
+                    && gemini_tab_urls_match(&t.url, expected_url)
+            }) else { return false; };
+            let Some(ws) = tab.web_socket_debugger_url.as_deref() else { return false; };
+            let Ok(cdp) = CdpClient::connect(ws, Duration::from_secs(5)).await else { return false; };
+            let Ok(probe) = probe_page(&cdp, &strict).await else { return false; };
+            // Never navigate an uncertain, changed or human-blocked conversation.
+            if !gemini_tab_urls_match(&probe.url, expected_url)
+                || probe.login_redirect || probe.captcha_required || probe.rate_limited
+                || probe.approval_card_visible || !probe.input_empty {
+                return false;
+            }
+            if finished_tab_is_safe_to_recycle(&probe, expected_url, task_id) {
+                let Ok(navigation) = cdp.navigate(GEMINI_APP_URL).await else { return false; };
+                if navigation.get("errorText").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                    return false;
+                }
+                for _ in 0..5 {
+                    let Ok(live) = list_targets(cdp_port, Duration::from_secs(5)).await else { return false; };
+                    if live.iter().any(|t| t.id == target_id && t.target_type == "page"
+                        && is_fresh_gemini_app_url(&t.url)) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                return false;
+            }
+            // report_task_done can complete before Gemini finishes its final UI turn.
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        drop(cdp);
-        close_tab(cdp_port, target_id, Duration::from_secs(8)).await.is_ok()
+        false
     };
     tokio::time::timeout(Duration::from_secs(60), cleanup).await.unwrap_or(false)
 }
@@ -501,9 +509,9 @@ mod tab_lifecycle_tests {
         let probe = PageProbe { url: url.to_owned(), logged_in: true,
             input_ready: true, input_empty: true, last_user_task_id: Some("task1".into()),
             ..Default::default() };
-        assert!(finished_tab_is_safe_to_close(&probe, url, "task1"));
-        assert!(!finished_tab_is_safe_to_close(&probe, url, "task2"));
-        assert!(!finished_tab_is_safe_to_close(&probe, "https://gemini.google.com/app/other", "task1"));
+        assert!(finished_tab_is_safe_to_recycle(&probe, url, "task1"));
+        assert!(!finished_tab_is_safe_to_recycle(&probe, url, "task2"));
+        assert!(!finished_tab_is_safe_to_recycle(&probe, "https://gemini.google.com/app/other", "task1"));
         for changed in [
             PageProbe { generating: true, ..probe.clone() },
             PageProbe { approval_card_visible: true, ..probe.clone() },
@@ -513,7 +521,7 @@ mod tab_lifecycle_tests {
             PageProbe { captcha_required: true, ..probe.clone() },
             PageProbe { rate_limited: true, ..probe.clone() },
         ] {
-            assert!(!finished_tab_is_safe_to_close(&changed, url, "task1"));
+            assert!(!finished_tab_is_safe_to_recycle(&changed, url, "task1"));
         }
     }
 }
@@ -530,6 +538,7 @@ pub(super) async fn select_or_open_leased_tab(
     batch_id: Option<&str>,
     ttl_sec: u64,
     ui_lock_timeout: Duration,
+    slot_wait_timeout: Duration,
 ) -> Result<(CdpTarget, bool, bool, CdpTargetLease), String> {
     let pages: Vec<&CdpTarget> = targets
         .iter()
@@ -617,71 +626,67 @@ pub(super) async fn select_or_open_leased_tab(
         }
         return Err("no saved Gemini session conversation found for --continue; start a fresh chat with --new-chat".into());
     }
-    // Reuse an already-hydrated idle fresh `/app` landing tab when available to avoid
-    // cold-booting heavy Gemini landing pages and piling up orphan tabs.
-    for candidate in pages.iter().filter(|t| is_fresh_gemini_app_url(&t.url)) {
-        let Some(ws_url) = candidate.web_socket_debugger_url.as_deref() else {
-            continue;
-        };
-        let lease = match CdpTargetLease::try_acquire(
-            cdp_port,
-            &candidate.id,
-            task_id,
-            batch_id,
-            ttl_sec,
-        ) {
-            Ok(Some(lease)) => lease,
-            Ok(None) => continue,
-            Err(err) => return Err(format!("failed to acquire CDP target lease: {err}")),
-        };
-        let Ok(cdp) = CdpClient::connect(ws_url, Duration::from_secs(2)).await else {
-            drop(lease);
-            continue;
-        };
-        let Ok(Ok(probe)) =
-            tokio::time::timeout(Duration::from_secs(2), probe_page(&cdp, selectors)).await
-        else {
-            drop(lease);
-            continue;
-        };
-        let url_ok = probe.url.is_empty() || is_fresh_gemini_app_url(&probe.url);
-        if url_ok
-            && probe.input_ready
-            && probe.reply_count == 0
-            && !probe.generating
-            && !probe.approval_card_visible
-            && !probe.login_redirect
-            && !probe.captcha_required
-            && !probe.rate_limited
-            && idle_tab_input_is_empty(&cdp, selectors).await
-        {
-            return Ok(((*candidate).clone(), false, false, lease));
-        }
-        drop(lease);
-    }
-    let _ui_guard = CdpUiDispatchGuard::acquire(cdp_port, ui_lock_timeout)
-        .await
-        .map_err(|e| format!("failed to acquire CDP UI dispatch lock: {e}"))?;
-    for _ in 0..crate::task_bus::MAX_CONCURRENT_TASKS {
-        ensure_new_gemini_tab_budget(cdp_port).await?;
-        let tab = open_tab(cdp_port, GEMINI_APP_URL, Duration::from_secs(5))
-            .await
-            .map_err(|e| format!("failed to open Gemini tab via CDP: {e}"))?;
-        match CdpTargetLease::try_acquire(cdp_port, &tab.id, task_id, batch_id, ttl_sec) {
-            Ok(Some(lease)) => return Ok((tab, false, true, lease)),
-            Ok(None) => {
-                // Another concurrent worker observed and leased this fresh `/app` tab
-                // before our `open_tab` response returned; preserve that worker's tab
-                // and open a fresh one for this task.
+    // Reuse only managed landing pages. Re-read under the dispatch guard, and
+    // release it while waiting; a concurrent task can finish/recycle its page.
+    let deadline = tokio::time::Instant::now() + slot_wait_timeout;
+    loop {
+        let guard = CdpUiDispatchGuard::acquire(cdp_port, ui_lock_timeout).await
+            .map_err(|e| format!("failed to acquire CDP UI dispatch lock: {e}"))?;
+        let live = list_targets(cdp_port, Duration::from_secs(5)).await
+            .map_err(|e| format!("cannot refresh Gemini tabs: {e}"))?;
+        let strict = cleanup_selectors(selectors);
+        for candidate in live.iter().filter(|t| t.target_type == "page"
+            && is_fresh_gemini_app_url(&t.url)) {
+            if super::cdp_lease::managed_tab_origin(cdp_port, &candidate.id).ok().flatten().is_none() {
                 continue;
             }
-            Err(err) => {
-                let _ = close_tab(cdp_port, &tab.id, Duration::from_secs(2)).await;
-                return Err(format!("failed to lease newly opened Gemini tab: {err}"));
+            let Some(ws_url) = candidate.web_socket_debugger_url.as_deref() else { continue; };
+            let lease = match CdpTargetLease::try_acquire(cdp_port, &candidate.id, task_id, batch_id, ttl_sec) {
+                Ok(Some(lease)) => lease,
+                Ok(None) => continue,
+                Err(err) => return Err(format!("failed to acquire CDP target lease: {err}")),
+            };
+            let Ok(cdp) = CdpClient::connect(ws_url, Duration::from_secs(5)).await else { continue; };
+            let Ok(Ok(probe)) = tokio::time::timeout(Duration::from_secs(5), probe_page(&cdp, &strict)).await
+                else { continue; };
+            if is_fresh_gemini_app_url(&probe.url) && probe.logged_in
+                && probe.input_ready && probe.input_empty && !probe.send_enabled
+                && probe.user_message_count == 0 && probe.reply_count == 0
+                && !probe.generating && !probe.approval_card_visible && !probe.login_redirect
+                && !probe.captcha_required && !probe.rate_limited
+                && idle_tab_input_is_empty(&cdp, &strict).await {
+                return Ok((candidate.clone(), false, false, lease));
             }
         }
+        match check_gemini_tab_budget(&live) {
+            Ok(()) => {
+                let tab = open_tab(cdp_port, GEMINI_APP_URL, Duration::from_secs(5)).await
+                    .map_err(|e| format!("failed to open Gemini tab via CDP: {e}"))?;
+                match CdpTargetLease::try_acquire(cdp_port, &tab.id, task_id, batch_id, ttl_sec) {
+                    Ok(Some(lease)) => return Ok((tab, false, true, lease)),
+                    Ok(None) => {},
+                    // Keep the page on lease errors rather than closing the last Chrome page.
+                    Err(err) => return Err(format!("failed to lease newly opened Gemini tab: {err}")),
+                }
+            }
+            Err(capacity) => {
+                // An existing managed landing may still be hydrating or another
+                // worker may be recycling its leased page. Do not open another.
+                let may_become_available = live.iter().any(|t| t.target_type == "page"
+                    && super::cdp_lease::managed_tab_origin(cdp_port, &t.id).ok().flatten().is_some()
+                    && (is_fresh_gemini_app_url(&t.url)
+                        || super::cdp_lease::tab_lease_record_present(cdp_port, &t.id)));
+                if !may_become_available || tokio::time::Instant::now() >= deadline {
+                    return Err(capacity);
+                }
+            }
+        }
+        drop(guard);
+        if tokio::time::Instant::now() >= deadline {
+            return Err("Gemini chat tab limit reached; timed out waiting for a reusable managed page".into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    Err("newly opened Gemini tab could not be leased".into())
 }
 
 pub(super) async fn cancel_remote(

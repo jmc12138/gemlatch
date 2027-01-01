@@ -62,6 +62,7 @@ pub const EXIT_CDP_UNAVAILABLE: i32 = 12;
 pub const EXIT_GATE_MISMATCH: i32 = 13;
 pub const EXIT_REVIEW_REJECTED: i32 = 14;
 pub const EXIT_RATE_LIMITED: i32 = 15;
+pub const EXIT_TAB_CAPACITY: i32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelegateErrorKind {
@@ -70,6 +71,7 @@ pub enum DelegateErrorKind {
     GatewayUnreachable,
     WorkspaceConflict,
     CdpUnavailable,
+    TabCapacity,
     GateMismatch,
 }
 
@@ -81,6 +83,7 @@ impl DelegateErrorKind {
             Self::GatewayUnreachable => EXIT_GATEWAY_UNREACHABLE,
             Self::WorkspaceConflict => EXIT_WORKSPACE_CONFLICT,
             Self::CdpUnavailable => EXIT_CDP_UNAVAILABLE,
+            Self::TabCapacity => EXIT_TAB_CAPACITY,
             Self::GateMismatch => EXIT_GATE_MISMATCH,
         }
     }
@@ -92,6 +95,7 @@ impl DelegateErrorKind {
             Self::GatewayUnreachable => "gateway_unreachable",
             Self::WorkspaceConflict => "workspace_conflict",
             Self::CdpUnavailable => "cdp_unavailable",
+            Self::TabCapacity => "tab_capacity",
             Self::GateMismatch => "gate_mismatch",
         }
     }
@@ -157,6 +161,7 @@ pub fn exit_reason_for_code(code: i32) -> &'static str {
         EXIT_GATEWAY_UNREACHABLE => "gateway_unreachable",
         EXIT_WORKSPACE_CONFLICT => "workspace_conflict",
         EXIT_CDP_UNAVAILABLE => "cdp_unavailable",
+        EXIT_TAB_CAPACITY => "tab_capacity",
         EXIT_GATE_MISMATCH => "gate_mismatch",
         EXIT_REVIEW_REJECTED => "review_rejected",
         EXIT_RATE_LIMITED => "rate_limited",
