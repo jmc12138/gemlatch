@@ -817,10 +817,16 @@ fn surplus_identity_clear(pool:&FixedLanePool,t:&CdpTarget,p:&PageProbe)->bool{
     fixed_app_target(t)&&pool_idle(p)&&gemini_tab_urls_match(&p.url,&t.url)
         &&!pool.lanes.iter().any(|l|l.target_id==t.id||l.pending_task_id.as_ref().is_some_and(|pending|p.last_user_task_id.as_ref()==Some(pending)))
 }
+/// A gateway-created blank landing has no task to finalize. It is eligible
+/// only when its durable origin explicitly has neither task nor batch, exact
+/// target/port match, and the live page proves it has never sent a message.
+fn managed_never_dispatched(origin:&ManagedTabOrigin,cdp_port:u16,t:&CdpTarget,p:&PageProbe)->bool{
+    origin.cdp_port==cdp_port&&origin.target_id==t.id&&origin.task_id.is_none()&&origin.batch_id.is_none()&&pool_fresh(p)&&gemini_tab_urls_match(&p.url,&t.url)
+}
 async fn surplus_owner_settled(gateway_port:u16,cdp_port:u16,t:&CdpTarget,p:&PageProbe)->bool{
     match managed_tab_origin(cdp_port,&t.id){
         Ok(None)=>p.last_user_task_id.is_none(), // user authorized closing spare normal idle Gemini pages
-        Ok(Some(origin)) if origin.task_id.is_none()=>pool_fresh(p),
+        Ok(Some(origin)) if origin.task_id.is_none()=>managed_never_dispatched(&origin,cdp_port,t,p),
         Ok(Some(_))=>bootstrap_prior(gateway_port,cdp_port,t,p).await.is_some(),
         Err(_)=>false,
     }
@@ -1100,6 +1106,16 @@ mod fixed_lane_tests{
         pool.lanes[0].target_id="22222222222222222222222222222222".into();pool.lanes[0].pending_task_id=Some("t_abc".into());p.last_user_task_id=Some("t_abc".into());
         assert!(!surplus_identity_clear(&pool,&t,&p));p.last_user_task_id=None;p.input_empty=false;assert!(!surplus_identity_clear(&pool,&t,&p));
         p.input_empty=true;t.url="https://example.org/app".into();p.url=t.url.clone();assert!(!surplus_identity_clear(&pool,&t,&p));
+    }
+    #[test]fn unused_managed_landing_requires_explicit_no_task_no_batch(){
+        let t=CdpTarget{id:"11111111111111111111111111111111".into(),target_type:"page".into(),title:String::new(),url:GEMINI_APP_URL.into(),web_socket_debugger_url:None};
+        let mut p=PageProbe{url:t.url.clone(),logged_in:true,input_ready:true,input_empty:true,..Default::default()};
+        let mut origin=ManagedTabOrigin{cdp_port:9222,target_id:t.id.clone(),task_id:None,batch_id:None};
+        assert!(managed_never_dispatched(&origin,9222,&t,&p));
+        origin.batch_id=Some("unresolved_batch".into());assert!(!managed_never_dispatched(&origin,9222,&t,&p));
+        origin.batch_id=None;origin.task_id=Some("t_abc".into());assert!(!managed_never_dispatched(&origin,9222,&t,&p));
+        origin.task_id=None;p.user_message_count=1;assert!(!managed_never_dispatched(&origin,9222,&t,&p));
+        p.user_message_count=0;assert!(!managed_never_dispatched(&origin,9223,&t,&p));
     }
     #[test]fn copy_pending_report_is_never_settled(){
         let mut r=json!({"status":"completed","exit_code":0,"report_copy_pending_since":123});
