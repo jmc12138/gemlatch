@@ -182,6 +182,37 @@ fn body(kind:Kind,raw:&str)->Value{
         "tools":[{"name":"return_normalized","description":"Return the original data as valid JSON, or report that it is not recoverable without guessing.","input_schema":{"type":"object","additionalProperties":false,"properties":{"unable":{"type":"boolean"},"normalized_json":{"type":"string"}},"required":["unable","normalized_json"]}}],
         "tool_choice":{"type":"tool","name":"return_normalized"}})
 }
+fn escaped_summary_matches(source: &str, model: &str) -> bool {
+    let mut rest = model;
+    for ch in source.chars() {
+        if let Some(tail) = rest.strip_prefix(ch) {
+            rest = tail;
+            continue;
+        }
+        let escape = match ch {
+            '\n' => "\\n", '\r' => "\\r", '\t' => "\\t",
+            '\u{0008}' => "\\b", '\u{000c}' => "\\f",
+            '"' => "\\\"", '/' => "\\/", '\\' => "\\\\",
+            _ => return false,
+        };
+        let Some(tail) = rest.strip_prefix(escape) else { return false; };
+        rest = tail;
+    }
+    rest.is_empty()
+}
+
+fn source_summary_fallback(kind: Kind, raw: &str, mut model: Value) -> Res<Value> {
+    let source = strict_object(kind, &source_object_candidate(raw)?)?;
+    verify(kind, raw, &source)?;
+    let matches = source["summary"].as_str().zip(model["summary"].as_str())
+        .is_some_and(|(original, returned)| escaped_summary_matches(original, returned));
+    if matches {
+        model["summary"] = source["summary"].clone();
+        if model == source { return Ok(source); }
+    }
+    Err("GLM recovery changed original fields, values, order or associations".into())
+}
+
 fn extract(kind:Kind,raw:&str,response:&Value)->Res<Value>{
     if response["stop_reason"]!="tool_use"{return Err("GLM recovery did not finish the required structured response".into());}
     let blocks=response["content"].as_array().ok_or("GLM recovery response lacks content")?;
@@ -192,8 +223,8 @@ fn extract(kind:Kind,raw:&str,response:&Value)->Res<Value>{
     let text=input["normalized_json"].as_str().ok_or("GLM recovery did not provide JSON")?;
     if text.len()>MAX_OUTPUT{return Err("GLM normalized object exceeds output budget".into());}
     let v = strict_object(kind, text)?;
-    verify(kind,raw,&v)?;
-    Ok(v)
+    if verify(kind, raw, &v).is_ok() { return Ok(v); }
+    source_summary_fallback(kind, raw, v)
 }
 pub(super) async fn recover(kind:Kind,raw:&str)->Res<Value>{
     if raw.len()>MAX_INPUT{return Err("complete Gemini report exceeds GLM recovery input budget; not truncated or sent".into());}
@@ -271,8 +302,13 @@ mod tests{
         let result = extract(Kind::Review, raw, &mock(v.clone())).unwrap();
         assert_eq!(result["summary"], summary);
         assert_eq!(result, v);
+        let mut escaped = v.clone();
+        escaped["summary"] = json!(summary.replace('\n', "\\n"));
+        assert_eq!(extract(Kind::Review, raw, &mock(escaped.clone())).unwrap(), v);
+        escaped["verdict"] = json!("revise");
+        assert!(extract(Kind::Review, raw, &mock(escaped)).is_err());
         for (key, value) in [
-            ("summary", json!(summary.replace('\n', "\\n"))),
+            ("summary", json!("changed substance")),
             ("verdict", json!("revise")),
             ("repair_prompt", json!(summary)),
             ("write_paths", json!(["result.txt"])),
@@ -379,6 +415,48 @@ mod tests{
         bad["tasks"][0]["write_paths"] = json!(["b"]);
         bad["tasks"][1]["write_paths"] = json!(["a"]);
         assert!(verify(Kind::Plan, raw, &bad).is_err());
+    }
+
+    #[test]
+    fn live_shape_final_plan_uses_only_source_proven_canonical_summary() {
+        let raw = r#"{"summary":"All required deliverables (1/1) are complete and independently verified: mcpv/v4-0102a/single/1/result.txt exists with exact UTF-8 LF content "sum=32\n" (7 bytes, sha256 e0a7cdc31cec18ee8822fbb64df43da79ced5a630f9b2c6b7f6f7ee672096fcd) matching mcpv/v4-0102a/single/1/input.txt ("11 21", 5 bytes).","shared_requirements":"Synthetic end-to-end native GemLatch verification complete; no further tasks required.","tasks":[],"campaign_complete":true,"continuation":""}"#;
+        let summary = "All required deliverables (1/1) are complete and independently verified: mcpv/v4-0102a/single/1/result.txt exists with exact UTF-8 LF content \"sum=32\n\" (7 bytes, sha256 e0a7cdc31cec18ee8822fbb64df43da79ced5a630f9b2c6b7f6f7ee672096fcd) matching mcpv/v4-0102a/single/1/input.txt (\"11 21\", 5 bytes).";
+        let expected = json!({"summary":summary,"shared_requirements":"Synthetic end-to-end native GemLatch verification complete; no further tasks required.","tasks":[],"campaign_complete":true,"continuation":""});
+        assert!(model::parse_json::<model::Plan>(raw).is_err());
+        assert!(verify(Kind::Plan, raw, &expected).is_ok());
+        let mut escaped = expected.clone();
+        escaped["summary"] = json!(summary.replace('\n', "\\n"));
+        assert!(verify(Kind::Plan, raw, &escaped).is_err());
+        assert_eq!(extract(Kind::Plan, raw, &mock(escaped.clone())).unwrap(), expected);
+        for (key, value) in [
+            ("campaign_complete", json!(false)),
+            ("summary", json!("Fabricated completion")),
+            ("shared_requirements", json!("Changed requirements")),
+            ("tasks", json!([{"id":"invented","prompt":"new task"}])),
+            ("unknown", json!("unexpected field")),
+        ] {
+            let mut bad = escaped.clone();
+            bad[key] = value;
+            assert!(extract(Kind::Plan, raw, &mock(bad)).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn summary_fallback_never_changes_task_prompt_or_scope() {
+        let raw = r#"{"summary":"verified "text\n" here","tasks":[{"id":"a","prompt":"original prompt","read_paths":["input"],"write_paths":["output"]}],"campaign_complete":false,}"#;
+        let expected = json!({"summary":"verified \"text\n\" here","tasks":[{"id":"a","prompt":"original prompt","read_paths":["input"],"write_paths":["output"]}],"campaign_complete":false});
+        let mut escaped = expected.clone();
+        escaped["summary"] = json!("verified \"text\\n\" here");
+        assert_eq!(extract(Kind::Plan, raw, &mock(escaped.clone())).unwrap(), expected);
+        for (field, value) in [
+            ("prompt", json!("changed prompt")),
+            ("write_paths", json!(["elsewhere"])),
+            ("read_paths", json!(["elsewhere"])),
+        ] {
+            let mut bad = escaped.clone();
+            bad["tasks"][0][field] = value;
+            assert!(extract(Kind::Plan, raw, &mock(bad)).is_err(), "{field}");
+        }
     }
 
     #[tokio::test]
