@@ -51,13 +51,14 @@ fn allowlist_path(temp: &Workspace) -> PathBuf {
 }
 
 #[test]
-fn tool_manifest_is_safe_by_default_eight_tools() {
+fn tool_manifest_is_safe_by_default_ten_tools() {
     let (_temp, tools) = workspace();
     assert!(!tools.allow_shell_exec());
     let definitions = tool_definitions(false);
-    assert_eq!(definitions.len(), 9);
+    assert_eq!(definitions.len(), 10);
+    assert!(definitions.iter().any(|tool| tool.name == "inspect_pdf"));
     assert!(definitions.iter().all(|tool| tool.name != "shell_exec"));
-    assert_eq!(tool_definitions(true).len(), 10);
+    assert_eq!(tool_definitions(true).len(), 11);
     assert!(
         tool_definitions(true)
             .iter()
@@ -91,7 +92,7 @@ async fn shell_exec_opted_in_via_allowlist_config() {
     fs::write(&allowlist, source).unwrap();
     let tools = AgentTools::new(temp.path(), allowlist).unwrap();
     assert!(tools.allow_shell_exec());
-    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 10);
+    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 11);
 }
 
 fn patch(path: &str, old_str: &str, new_str: &str) -> PatchEdit {

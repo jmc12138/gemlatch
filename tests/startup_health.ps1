@@ -13,7 +13,7 @@ foreach ($mask in 0..7) {
     $shell = [bool]($mask -band 1)
     $delegate = [bool]($mask -band 2)
     $image = [bool]($mask -band 4)
-    $names = @('workspace_snapshot', 'code_outline', 'code_search', 'code_context', 'batch_read', 'safe_patch', 'git_diff', 'scoped_exec', 'rollback_last')
+    $names = @('workspace_snapshot', 'code_outline', 'code_search', 'code_context', 'batch_read', 'safe_patch', 'git_diff', 'inspect_pdf', 'scoped_exec', 'rollback_last')
     if ($shell) { $names += 'shell_exec' }
     if ($delegate) { $names += @('get_pending_task', 'report_task_done', 'batch_submit', 'batch_status', 'batch_wait', 'batch_cancel', 'batch_list', 'workspace_switch', 'batch_concurrency_advice') }
     if ($image) { $names += 'read_image' }

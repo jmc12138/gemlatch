@@ -194,6 +194,7 @@ fn health_names_match_loopback_mcp_tools_for_all_startup_capabilities() {
         "batch_read",
         "safe_patch",
         "git_diff",
+        "inspect_pdf",
         "scoped_exec",
         "rollback_last",
     ];
@@ -477,13 +478,16 @@ fn delegate_flag_controls_tool_count_and_rejects_when_disabled() {
     let safe = TestServer::spawn(false, false);
     let (_, health_body) = http_request(safe.port, "GET", "/health", &[], None).unwrap();
     let health: Value = serde_json::from_str(&health_body).unwrap();
-    assert_eq!(health["tools"], 9);
+    assert_eq!(health["tools"], 10);
     assert_eq!(health["delegate"], false);
     let tools = safe.rpc("tools/list", None)["result"]["tools"]
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 10);
+    let pdf_tool = tools.iter().find(|t| t["name"] == "inspect_pdf").unwrap();
+    assert_eq!(pdf_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(pdf_tool["annotations"]["destructiveHint"], false);
     let denied = safe.rpc(
         "tools/call",
         Some(json!({"name": "get_pending_task", "arguments": {}})),
@@ -493,13 +497,14 @@ fn delegate_flag_controls_tool_count_and_rejects_when_disabled() {
     let full_delegate = TestServer::spawn(true, true);
     let (_, health_body) = http_request(full_delegate.port, "GET", "/health", &[], None).unwrap();
     let health: Value = serde_json::from_str(&health_body).unwrap();
-    assert_eq!(health["tools"], 27);
+    assert_eq!(health["tools"], 28);
     assert_eq!(health["delegate"], true);
     let tools = full_delegate.rpc("tools/list", None)["result"]["tools"]
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 27);
+    assert_eq!(tools.len(), 28);
+    assert!(tools.iter().any(|t| t["name"] == "inspect_pdf"));
     let get_tool = tools
         .iter()
         .find(|t| t["name"] == "get_pending_task")
@@ -745,7 +750,8 @@ fn allowlist_enable_delegate_true_exposes_delegate_and_orchestration_tools() {
         enable_delegate: tools.enable_delegate(),
         allow_read_image: false,
     });
-    assert_eq!(defs.len(), 26);
+    assert_eq!(defs.len(), 27);
+    assert!(defs.iter().any(|tool| tool.name == "inspect_pdf"));
 }
 
 #[test]

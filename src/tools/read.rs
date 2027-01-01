@@ -1704,7 +1704,7 @@ impl Sink for SearchSink<'_> {
     }
 }
 
-fn parse_image_header(bytes: &[u8]) -> Result<(&'static str, u32, u32), &'static str> {
+pub(super) fn parse_image_header(bytes: &[u8]) -> Result<(&'static str, u32, u32), &'static str> {
     if bytes.is_empty() {
         return Err("empty file");
     }

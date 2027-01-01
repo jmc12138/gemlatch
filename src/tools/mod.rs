@@ -30,6 +30,7 @@ mod exec_delegate;
 mod helpers;
 mod patch;
 mod read;
+mod inspect_pdf;
 #[cfg(test)]
 mod tests;
 
@@ -316,6 +317,11 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             definition::<GitDiffArgs>(
                 "git_diff",
                 "Read a unified Git diff filtered by literal workspace-relative paths. staged defaults false; optional base_ref commit, context_lines default 3, max_bytes defaults to configured 96 KiB. Includes truncation file/hunk location and an untracked-file notice; no external diff/textconv.",
+                true,
+            ),
+            definition::<inspect_pdf::InspectPdfArgs>(
+                "inspect_pdf",
+                "Read-only PDF inspection of an authorized local file: mode=info returns page count and metadata; mode=text extracts 1–10 pages with first_page/last_page (1-based); mode=page renders one page when read_image is enabled. Uses fixed trusted PDF parsers, not shell commands. No workspace changes.",
                 true,
             ),
             definition::<SafePatchArgs>(
@@ -642,6 +648,7 @@ fn is_read_only_code_tool(name: &str) -> bool {
             | "batch_read"
             | "git_diff"
             | "read_image"
+            | "inspect_pdf"
             | "context_delta"
     )
 }
@@ -1599,6 +1606,7 @@ async fn dispatch_tool(
             text_output(core.bounded_text(core.batch_read_inner(arguments(args)?, &cancel)))
         }
         "read_image" => ToolOutput::blocks(core.read_image_inner(arguments(args)?, &cancel)),
+        "inspect_pdf" => ToolOutput::blocks(core.inspect_pdf_inner(arguments(args)?, cancel).await),
         "git_diff" => text_output(core.git_diff_inner(arguments(args)?, cancel).await),
         "shell_exec" => ToolOutput::json(
             core.shell_exec_with_lead(arguments(args)?, cancel, scope)
