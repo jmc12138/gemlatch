@@ -636,8 +636,6 @@ async fn enrich(
             && item["task_id"].as_str().is_some_and(|id| !id.is_empty())
             && !item["exit_code"].is_null()
             && options.delta.as_ref().is_none_or(|delta| {
-                // Preserve the complete terminal handoff for existing wait
-                // clients even if only the top-level status just changed.
                 recommended_next_action(checkpoint["status"].as_str().unwrap_or(""))
                     == "inspect_results"
                     || delta.resync_required
@@ -724,8 +722,6 @@ async fn enrich(
             .changes
             .iter()
             .filter_map(|idx| items.get(*idx).cloned());
-        // Initial sync and history gaps already carry the item snapshot. Only
-        // repeat the identity and status of those items in the change list.
         payload["changed_items"] = json!(
             changed
                 .map(|v| bound_record(v, delta.resync_required))
@@ -851,8 +847,6 @@ fn trim_payload_to_budget(mut payload: Value, offset: usize) -> Value {
         let dropped_delta = payload["changed_items_omitted"].as_u64().unwrap_or(0);
         if remaining > 0 || dropped_delta > 0 {
             let returned = payload["items"].as_array().map_or(0, Vec::len);
-            // Wait deltas need a complete status resync; status pages can resume
-            // after their last fully returned item (including its report preview).
             let next = if is_wait { 0 } else { offset + returned };
             payload["next_page_cursor"] =
                 format!("{}:{next}", payload["next_token"].as_str().unwrap_or("")).into();
@@ -870,7 +864,6 @@ fn trim_payload_to_budget(mut payload: Value, offset: usize) -> Value {
         if encoded_size(&payload) <= TOOL_RESPONSE_BYTES {
             return payload;
         }
-        // Keep at least one item on each status page, so a cursor always advances.
         if payload["items"]
             .as_array()
             .is_some_and(|items| items.len() > 1)
@@ -890,8 +883,6 @@ fn trim_payload_to_budget(mut payload: Value, offset: usize) -> Value {
             payload["resync_required"] = true.into();
             continue;
         }
-        // With bounded metadata, merge and per-record previews this is an
-        // invariant failure, not an apparently successful partial response.
         return json!({
             "ok": false,
             "error": "batch response exceeds the configured tool byte budget",

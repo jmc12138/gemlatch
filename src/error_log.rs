@@ -1,7 +1,7 @@
-//! Unified local JSONL error logging (`errors.jsonl`) for Gemini Web DOM faults.
-//!
-//! Writes strictly redacted, single-line JSON records compatible with OrchRuntime
-//! and OrchTrail (`schema_version = 1`) without altering stdout/stderr contracts.
+#![doc = " Unified local JSONL error logging (`errors.jsonl`) for Gemini Web DOM faults."]
+#![doc = ""]
+#![doc = " Writes strictly redacted, single-line JSON records compatible with OrchRuntime"]
+#![doc = " and OrchTrail (`schema_version = 1`) without altering stdout/stderr contracts."]
 
 use std::env;
 use std::fs::{self, OpenOptions};

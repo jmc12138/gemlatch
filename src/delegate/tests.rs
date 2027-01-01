@@ -220,7 +220,6 @@ fn session_chat_url_updates_only_for_specific_urls_without_regression() {
     save_session(dir.path(), &session).unwrap();
     let mut last_saved = String::new();
 
-    // Bare /app never overwrites.
     maybe_update_session_chat_url(
         true,
         Some(dir.path()),
@@ -232,7 +231,6 @@ fn session_chat_url_updates_only_for_specific_urls_without_regression() {
     assert_eq!(session.chat_url, "https://gemini.google.com/app");
     assert!(last_saved.is_empty());
 
-    // Redirect to specific /app/<id> updates disk and memory.
     let specific = "https://gemini.google.com/app/9f3eb000901ad530";
     maybe_update_session_chat_url(
         true,
@@ -247,7 +245,6 @@ fn session_chat_url_updates_only_for_specific_urls_without_regression() {
     let reloaded = load_session(dir.path()).unwrap();
     assert_eq!(reloaded.chat_url, specific);
 
-    // Subsequent bare /app never regresses saved specific URL.
     maybe_update_session_chat_url(
         true,
         Some(dir.path()),
@@ -259,7 +256,6 @@ fn session_chat_url_updates_only_for_specific_urls_without_regression() {
     assert_eq!(session.chat_url, specific);
     assert_eq!(load_session(dir.path()).unwrap().chat_url, specific);
 
-    // persist_session = false updates in-memory only, never overwrites disk.
     let other = "https://gemini.google.com/app/1111111111111111";
     maybe_update_session_chat_url(
         false,
@@ -297,7 +293,6 @@ fn task_scoped_session_persistence_isolates_tasks_and_validates_host_and_id() {
     };
     save_session(dir.path(), &legacy).unwrap();
 
-    // Task-scoped load must NEVER fall back to legacy delegate-session.json.
     assert!(load_session_for_task(dir.path(), "t_3333").is_none());
 
     let sess_a = DelegateSession {
@@ -330,14 +325,12 @@ fn task_scoped_session_persistence_isolates_tasks_and_validates_host_and_id() {
     assert_eq!(loaded_b.target_id, "TAB_B");
     assert_eq!(loaded_b.chat_url, sess_b.chat_url);
 
-    // Rejects non-gemini.google.com URLs.
     let bad_url = DelegateSession {
         chat_url: "https://evil.example.com/app/1234".into(),
         ..sess_a.clone()
     };
     assert!(save_session_for_task(dir.path(), "t_4444", &bad_url).is_err());
 
-    // Rejects invalid task IDs.
     for bad_id in ["", "../escape", "bad-id", "t_../x"] {
         assert!(save_session_for_task(dir.path(), bad_id, &sess_a).is_err());
         assert!(load_session_for_task(dir.path(), bad_id).is_none());
@@ -762,7 +755,6 @@ fn batch_preflight_rejects_invalid_v2_manifests() {
         .unwrap_err()
     };
 
-    // max_parallel = 0 fails, MAX_PARALLEL_LIMIT (8) succeeds, and MAX_PARALLEL_LIMIT + 1 fails
     let m0 = BatchManifest {
         max_parallel: Some(0),
         tasks: vec![sample_task("a")],
@@ -791,14 +783,12 @@ fn batch_preflight_rejects_invalid_v2_manifests() {
     };
     assert!(plan_err(m_over, Some(MAX_PARALLEL_LIMIT + 1)).contains("max_parallel"));
 
-    // Duplicate task IDs
     let dup = BatchManifest {
         tasks: vec![sample_task("dup"), sample_task("dup")],
         ..Default::default()
     };
     assert!(plan_err(dup, None).contains("duplicate task id"));
 
-    // Missing depends_on target
     let mut missing_dep_task = sample_task("b");
     missing_dep_task.depends_on = vec!["nonexistent".into()];
     let missing_dep = BatchManifest {
@@ -807,7 +797,6 @@ fn batch_preflight_rejects_invalid_v2_manifests() {
     };
     assert!(plan_err(missing_dep, None).contains("unknown task"));
 
-    // Cycle in depends_on
     let mut cyc_a = sample_task("a");
     cyc_a.depends_on = vec!["b".into()];
     let mut cyc_b = sample_task("b");
@@ -818,7 +807,6 @@ fn batch_preflight_rejects_invalid_v2_manifests() {
     };
     assert!(plan_err(cycle, None).contains("cycle"));
 
-    // Conflicting access: read_only + template: build
     let mut ro_build = sample_task("ro");
     ro_build.access = Some(TaskAccess::ReadOnly);
     ro_build.template = Some(TaskTemplate::Build);
@@ -828,7 +816,6 @@ fn batch_preflight_rejects_invalid_v2_manifests() {
     };
     assert!(plan_err(m_ro, None).contains("read_only"));
 
-    // mode: continue under max_parallel > 1
     let mut cont = sample_task("c");
     cont.mode = Some("continue".into());
     let m_cont = BatchManifest {
@@ -838,7 +825,6 @@ fn batch_preflight_rejects_invalid_v2_manifests() {
     };
     assert!(plan_err(m_cont, None).contains("continue"));
 
-    // isolate: false on write task under max_parallel > 1
     let mut no_iso = sample_task("w");
     no_iso.isolate = Some(false);
     let m_iso = BatchManifest {
@@ -848,7 +834,6 @@ fn batch_preflight_rejects_invalid_v2_manifests() {
     };
     assert!(plan_err(m_iso, None).contains("isolate=false"));
 
-    // Overlapping explicit allow_write on ungrouped parallel write tasks
     let mut w1 = sample_task("w1");
     w1.allow_write = vec!["src/delegate/batch.rs".into()];
     let mut w2 = sample_task("w2");
@@ -860,7 +845,6 @@ fn batch_preflight_rejects_invalid_v2_manifests() {
     };
     assert!(plan_err(m_overlap, None).contains("overlapping allow_write"));
 
-    // Adding a shared exclusive_group resolves the overlap cleanly.
     let mut w1_g = w1.clone();
     w1_g.exclusive_group = Some("delegate".into());
     let mut w2_g = w2.clone();
@@ -881,7 +865,6 @@ fn batch_preflight_rejects_invalid_v2_manifests() {
     );
     assert!(ok_grouped.is_ok());
 
-    // Adding depends_on also resolves the overlap cleanly.
     let mut w2_dep = w2;
     w2_dep.depends_on = vec!["w1".into()];
     let ok_dep = validate_and_plan_manifest(
@@ -991,7 +974,6 @@ fn bounded_batch_json_preserves_critical_items_ahead_of_completed() {
         metrics: Default::default(),
     };
 
-    // Tight cap that forces dropping ordinary completed items while retaining both critical items.
     let encoded = serialize_bounded_batch_json(&report, 950);
     assert!(encoded.len() <= 950, "len={}", encoded.len());
     let val: Value = serde_json::from_str(&encoded).unwrap();
@@ -1037,7 +1019,6 @@ fn batch_preflight_detects_nested_and_wildcard_allow_write_overlaps() {
         validate_and_plan_manifest(manifest, None, None, false, false, false, Path::new("."), 0)
     };
 
-    // Nested wildcard overlap: docs/** vs docs/api/**
     let mut d1 = sample_task("d1");
     d1.allow_write = vec!["docs/**".into()];
     let mut d2 = sample_task("d2");
@@ -1050,7 +1031,6 @@ fn batch_preflight_detects_nested_and_wildcard_allow_write_overlaps() {
     .unwrap_err();
     assert!(err_docs.contains("overlapping allow_write"), "{err_docs}");
 
-    // Single-level wildcard overlap: src/* vs src/main.rs
     let mut s1 = sample_task("s1");
     s1.allow_write = vec!["src/*".into()];
     let mut s2 = sample_task("s2");
@@ -1063,7 +1043,6 @@ fn batch_preflight_detects_nested_and_wildcard_allow_write_overlaps() {
     .unwrap_err();
     assert!(err_src.contains("overlapping allow_write"), "{err_src}");
 
-    // Disjoint subdirectories are allowed concurrently.
     let mut api = sample_task("api");
     api.allow_write = vec!["docs/api/**".into()];
     let mut guide = sample_task("guide");
@@ -1077,7 +1056,6 @@ fn batch_preflight_detects_nested_and_wildcard_allow_write_overlaps() {
         .is_ok()
     );
 
-    // Shared exclusive_group allows overlapping globs.
     let mut d1_g = d1.clone();
     d1_g.exclusive_group = Some("docs-lock".into());
     let mut d2_g = d2.clone();
@@ -1091,7 +1069,6 @@ fn batch_preflight_detects_nested_and_wildcard_allow_write_overlaps() {
         .is_ok()
     );
 
-    // Explicit depends_on allows overlapping globs.
     let mut s2_dep = s2;
     s2_dep.depends_on = vec!["s1".into()];
     assert!(
@@ -1128,7 +1105,6 @@ fn prepare_batch_submission_cross_workspace_root_and_per_item_roots() {
         ..Default::default()
     };
 
-    // Rejected when allow_cross_workspace = false.
     let err = prepare_batch_submission(
         manifest.clone(),
         Some(2),
@@ -1144,7 +1120,6 @@ fn prepare_batch_submission_cross_workspace_root_and_per_item_roots() {
         "unexpected error: {err}"
     );
 
-    // Accepted when allow_cross_workspace = true, preserving top-level and per-item roots.
     let prepared =
         prepare_batch_submission(manifest, Some(2), None, false, &gateway_root, None, true)
             .unwrap();

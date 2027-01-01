@@ -385,7 +385,6 @@ def _run(args):
             connection.close()
         request("GET", "/health")
         log("RUSTSEC-2026-0650 payload handled by MCP; process remains healthy")
-        # Exercise tunnel-style headers only against our loopback server.
         forwarded = rpc("tools/list", extra_headers={"Host": "tunnel.example", "X-Forwarded-For": "1.2.3.4"})
         assert len(forwarded["tools"]) == 10
         log("Authenticated MCP with public Host + forwarding header -> 200 (local simulation, not an actual tunnel)")

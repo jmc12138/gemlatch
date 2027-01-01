@@ -1,6 +1,6 @@
-//! Free-form shell execution. Only the *initial working directory* is checked
-//! by SandboxPath; this does not constrain shell commands, paths, filesystem
-//! access, network access, or privileges. This is not an OS sandbox.
+#![doc = " Free-form shell execution. Only the *initial working directory* is checked"]
+#![doc = " by SandboxPath; this does not constrain shell commands, paths, filesystem"]
+#![doc = " access, network access, or privileges. This is not an OS sandbox."]
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -17,7 +17,7 @@ use crate::sandbox::{SandboxError, SandboxPath, strip_verbatim_prefix};
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_TIMEOUT_MS: u64 = 300_000;
 pub const MAX_ACCEPTANCE_TIMEOUT_MS: u64 = 600_000;
-/// Each stream retains 64 KiB of raw output: 8 KiB head + 56 KiB tail.
+#[doc = " Each stream retains 64 KiB of raw output: 8 KiB head + 56 KiB tail."]
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -50,9 +50,9 @@ impl Shell {
     }
 }
 
-/// Run a nonempty shell command in root or an existing, safe relative subpath.
-/// The optional timeout defaults to 60s, is capped at 300s, and rejects zero.
-/// On non-Windows, PowerShell requires `pwsh` on PATH and Cmd is unsupported.
+#[doc = " Run a nonempty shell command in root or an existing, safe relative subpath."]
+#[doc = " The optional timeout defaults to 60s, is capped at 300s, and rejects zero."]
+#[doc = " On non-Windows, PowerShell requires `pwsh` on PATH and Cmd is unsupported."]
 pub async fn execute(
     root: &Path,
     command: &str,
@@ -180,8 +180,6 @@ pub(crate) fn resolve_cwd_with_sandbox(
 }
 
 fn validate_relative_subpath(subpath: &str) -> io::Result<()> {
-    // Apply Windows-like checks on every host, not only Windows. This rejects
-    // drive-relative paths, UNC/verbatim paths, ADS syntax and backslash '..'.
     if subpath.is_empty()
         || subpath.contains('\0')
         || subpath.contains(':')
@@ -246,9 +244,6 @@ fn powershell_script(command: &str) -> String {
 fn cmd_command(command: &str) -> io::Result<Command> {
     let mut invocation = Command::new("cmd.exe");
     invocation.args(["/D", "/S", "/C"]);
-    // cmd uses its own quoting rules, not the MSVC argv rules applied by arg().
-    // /S strips exactly the wrapper pair; embedded quotes/metacharacters belong
-    // to the explicitly supplied free-form shell command and remain unchanged.
     invocation.raw_arg(format!("\"chcp 65001>nul & {command}\""));
     Ok(invocation)
 }

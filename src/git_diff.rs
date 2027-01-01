@@ -1,4 +1,4 @@
-//! Read-only Git diff, independent of the deliberately narrow scoped_exec allowlist.
+#![doc = " Read-only Git diff, independent of the deliberately narrow scoped_exec allowlist."]
 use std::io;
 use std::path::{Component, Path};
 
@@ -20,18 +20,18 @@ pub(crate) use symbol_summary::summarize_task;
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GitDiffArgs {
-    /// Optional target directory/subpath (in unrestricted mode, may point outside root).
+    #[doc = " Optional target directory/subpath (in unrestricted mode, may point outside root)."]
     #[serde(default)]
     pub subpath: Option<String>,
-    /// Workspace-relative literal files/directories (or absolute paths in unrestricted mode); omitted or [] means this workspace.
+    #[doc = " Workspace-relative literal files/directories (or absolute paths in unrestricted mode); omitted or [] means this workspace."]
     pub paths: Option<Vec<String>>,
-    /// Compare the index instead of the working tree (git diff --cached).
+    #[doc = " Compare the index instead of the working tree (git diff --cached)."]
     pub staged: Option<bool>,
-    /// Optional commit/ref to compare against; resolved as a commit, never an option.
+    #[doc = " Optional commit/ref to compare against; resolved as a commit, never an option."]
     pub base_ref: Option<String>,
-    /// Unified context lines per hunk, default 3 (maximum 1000).
+    #[doc = " Unified context lines per hunk, default 3 (maximum 1000)."]
     pub context_lines: Option<u32>,
-    /// Response byte budget, default from max_response_bytes (96 KiB).
+    #[doc = " Response byte budget, default from max_response_bytes (96 KiB)."]
     pub max_bytes: Option<usize>,
 }
 
@@ -42,7 +42,6 @@ pub(crate) fn git(root: &Path) -> Command {
         .args(["--no-pager", "-c", "core.quotePath=false"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0");
-    // Do not let inherited repository selectors redirect this tool to another workspace.
     for name in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -188,7 +187,6 @@ pub async fn diff(
             }
             super::tools::reject_reserved(path)
                 .map_err(|error| io::Error::other(error.to_string()))?;
-            // Also accept deleted tracked paths, validating the nearest existing parent.
             let resolved = sandbox.resolve_for_write(path).map_err(io::Error::other)?;
             if redactor.is_sensitive_read(path, &resolved) {
                 return Err(io::Error::other("git_diff refused a sensitive file"));
@@ -198,8 +196,6 @@ pub async fn diff(
                 .map_err(io::Error::other)?;
             super::tools::reject_reserved(relative)
                 .map_err(|error| io::Error::other(error.to_string()))?;
-            // Canonicalization validates containment, but Git pathspecs must keep
-            // the caller's lexical path (an in-root symlink is itself a tracked file).
             let literal = path
                 .components()
                 .filter(|part| matches!(part, Component::Normal(_)))
@@ -263,8 +259,6 @@ pub async fn diff(
             if spec.is_empty() { "." } else { &spec }
         ));
     }
-    // Exclude generated/internal paths even in an unfiltered diff. Pathspec magic
-    // comes only from us; callers' strings above are always literal pathspecs.
     for name in [".git", ".mcp-trash", "target", "node_modules"] {
         pathspecs.push(format!(":(exclude,glob)**/{name}/**"));
         pathspecs.push(format!(":(exclude,glob){name}/**"));
@@ -342,7 +336,6 @@ pub async fn diff(
         "[GIT DIFF] staged={} context_lines={context}\n{NOTE}",
         args.staged.unwrap_or(false)
     );
-    // Drop an incomplete last line before filtering a capture cut mid-token.
     let raw = if result.stdout_truncated {
         result.stdout.rsplit_once('\n').map_or("", |(head, _)| head)
     } else {
@@ -374,8 +367,6 @@ pub async fn diff(
         }
         return Ok((format!("{header}{body}{summary}"), redacted));
     }
-    // Keep complete diff lines and reserve the location footer. Derive its path
-    // after clipping, not from the original tail that the caller did not receive.
     let mut end = body
         .len()
         .min(max_bytes.saturating_sub(header.len() + summary.len()));

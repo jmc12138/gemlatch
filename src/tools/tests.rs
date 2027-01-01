@@ -15,7 +15,6 @@ mod mcp_tests {
 
     fn server() -> (TempDir, McpServer) {
         let directory = tempdir().unwrap();
-        // The allowlist must live outside --root; the sandbox root is a subdirectory.
         let root = directory.path().join("root");
         fs::create_dir(&root).unwrap();
         let allowlist = directory.path().join("allowlist.toml");
@@ -968,8 +967,6 @@ mod mcp_tests {
         request.arguments = Some(
             serde_json::from_value(serde_json::json!({
                 "command": "Start-Sleep -Seconds 21; [Console]::Write('completed after 20s')",
-                // Keep execution above the ordinary 20s guard, with enough
-                // allowance for PowerShell startup on a loaded Windows runner.
                 "timeout_ms": 60_000,
             }))
             .unwrap(),
@@ -1148,7 +1145,6 @@ mod mcp_tests {
         let allowlist = directory.path().join("allowlist.toml");
         fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
 
-        // Disabled by default -> omitted from list_tools and rejected with -32601
         assert!(
             tool_definitions_with_options(ToolOptions::default())
                 .iter()
@@ -1164,7 +1160,6 @@ mod mcp_tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::METHOD_NOT_FOUND);
 
-        // Enabled -> listed with readOnlyHint: true
         let enabled_defs = tool_definitions_with_options(ToolOptions {
             allow_shell_exec: false,
             enable_delegate: false,
@@ -1191,7 +1186,6 @@ mod mcp_tests {
         .unwrap()
         .with_read_image(true);
 
-        // Write valid images in both root and @shots
         let png_bytes = minimal_png(320, 240);
         let jpg_sof0 = minimal_jpeg(0xC0, 640, 480);
         let jpg_sof2 = minimal_jpeg(0xC2, 800, 600);
@@ -1208,12 +1202,10 @@ mod mcp_tests {
         fs::write(root.join("vp8x.webp"), &webp_vp8x).unwrap();
         fs::write(root.join("anim.gif"), &gif_bytes).unwrap();
 
-        // Large PNG (> 96 KiB base64) to prove bypass of max_response_bytes
         let mut big_png = minimal_png(1024, 1024);
         big_png.resize(120 * 1024, 0xAA);
         fs::write(root.join("big.png"), &big_png).unwrap();
 
-        // Disguised & sensitive files
         fs::write(
             root.join("fake.png"),
             b"<svg xmlns='http://www.w3.org/2000/svg'></svg>",
@@ -1235,7 +1227,6 @@ mod mcp_tests {
             fs::write(shots.join(sens), &png_bytes).unwrap();
         }
 
-        // Verify valid images via MCP server call_tool
         let mcp = McpServer::new(core, ExecutionGuard::new());
         let mut args_map = serde_json::Map::new();
         args_map.insert(
@@ -1289,7 +1280,6 @@ mod mcp_tests {
             assert!(meta.contains(expected_dims), "{file}: {meta}");
         }
 
-        // Reject disguised, unsupported, truncated, and sensitive files
         for bad in [
             "fake.png",
             "fake.jpg",
@@ -1317,7 +1307,6 @@ mod mcp_tests {
             );
         }
 
-        // max_bytes checks
         assert!(
             c.read_image_inner(
                 ReadImageArgs {
@@ -1349,7 +1338,6 @@ mod mcp_tests {
             .is_err()
         );
 
-        // Security isolation: shell_exec cwd, safe_patch, workspace_snapshot, get_info
         assert!(
             crate::shell::resolve_cwd_with_sandbox(
                 &crate::sandbox::SandboxPath::new(&root)
@@ -1458,7 +1446,6 @@ mod mcp_tests {
                     tool.name
                 );
             } else if tool.name.as_ref() == "workspace_switch" || super::super::is_local_control_tool(tool.name.as_ref()) {
-                // task_status intentionally takes an exact lookup ID; all other control tools have no worker route.
                 assert_eq!(props.contains_key("task_id"), tool.name.as_ref() == "task_status",
                     "host control {} task_id schema mismatch",tool.name);
             } else {
@@ -2009,7 +1996,6 @@ mod mcp_tests {
         );
         let cancel = CancellationToken::new();
 
-        // 1. Worker without task_id is STILL rejected during swarm
         let worker_no_id = server
             .guarded_call_as(
                 CallToolRequestParams::new("workspace_snapshot"),
@@ -2027,7 +2013,6 @@ mod mcp_tests {
                 .contains("task_id is required")
         );
 
-        // 2. WebLead read-only tools WITHOUT task_id succeed on main repo
         let lead_snap = server
             .guarded_call_as(
                 CallToolRequestParams::new("workspace_snapshot"),
@@ -2064,7 +2049,6 @@ mod mcp_tests {
                 .contains("main-original")
         );
 
-        // 3. WebLead batch_read WITH worker task_id inspects worktree without touching heartbeat
         let before_hb = bus.get_task(&iso_task.task_id).unwrap().mcp_heartbeat;
         let mut inspect_args = serde_json::Map::new();
         inspect_args.insert("task_id".into(), serde_json::json!(iso_task.task_id));
@@ -2099,7 +2083,6 @@ mod mcp_tests {
             after_hb.total_tool_duration_ms
         );
 
-        // 4. WebLead safe_patch WITH worker task_id is rejected
         let mut bad_patch_args = serde_json::Map::new();
         bad_patch_args.insert("task_id".into(), serde_json::json!(iso_task.task_id));
         bad_patch_args.insert(
@@ -2125,7 +2108,6 @@ mod mcp_tests {
             "isolated-worker-secret-view\n"
         );
 
-        // 5. With ONLY isolated worker active, WebLead safe_patch on main repo SUCCEEDS
         let mut main_patch_args = serde_json::Map::new();
         main_patch_args.insert(
             "edits".into(),
@@ -2150,7 +2132,6 @@ mod mcp_tests {
             "main-updated-by-lead\n"
         );
 
-        // 6. Add a non-isolated worker -> WebLead safe_patch returns workspace_lease_conflict
         let non_iso_req: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
             "prompt": "non-isolated worker",
             "allow_concurrent": true,
@@ -2202,13 +2183,11 @@ mod mcp_tests {
         let (dir, server, _bus) = delegate_server();
         let lead_server = server.with_endpoint_role(RequestRole::WebLead);
 
-        // 1. ServerHandler::get_tool hides get_pending_task and report_task_done on WebLead.
         assert!(lead_server.get_tool("get_pending_task").is_none());
         assert!(lead_server.get_tool("report_task_done").is_none());
         assert!(lead_server.get_tool("workspace_snapshot").is_some());
         assert!(lead_server.get_tool("batch_submit").is_some());
 
-        // 2. WebLead workspace_switch is rejected in sandbox mode (!unrestricted_fs).
         let cancel = CancellationToken::new();
         let mut switch_args = serde_json::Map::new();
         switch_args.insert(
@@ -2230,8 +2209,6 @@ mod mcp_tests {
             "{switch_wire}"
         );
 
-        // 3. WebLead main-repo safe_patch is rejected with workspace_lease_conflict when
-        // default_core is swapped to a legacy isolated worktree (isolation_branch.is_some()).
         let iso_dir = tempdir().unwrap();
         let iso_root = iso_dir.path().join("worktree");
         fs::create_dir_all(&iso_root).unwrap();
@@ -2341,7 +2318,6 @@ mod mcp_tests {
             assert_flat_gemini_schema(&schema_val, tool.name.as_ref());
         }
 
-        // Host and WebLead roles still retain outputSchema for orchestration/code_context.
         for role in [RequestRole::LocalHost, RequestRole::WebLead] {
             let role_tools = server.tools_for_role(role);
             let cc = role_tools
@@ -2353,7 +2329,6 @@ mod mcp_tests {
             assert_flat_gemini_schema(&host_schema, "code_context");
         }
 
-        // Inlined $defs preserve nested object properties and field-level descriptions.
         let all_defs = crate::tools::tool_definitions_with_options(crate::tools::ToolOptions {
             allow_shell_exec: true,
             enable_delegate: true,
@@ -2374,8 +2349,6 @@ mod mcp_tests {
             "field-level doc comment must survive $ref inlining: {shell_prop}"
         );
 
-        // Runtime serde backward compatibility: explicit null for optional fields still deserializes,
-        // and Worker wire responses omit duplicate structuredContent while LocalHost retains it.
         let submitted = bus
             .submit_task(
                 serde_json::from_value::<SubmitTaskRequest>(serde_json::json!({

@@ -187,7 +187,6 @@ if (-not $CheckOnly) {
         }
         $resolvedBatchFile = (Resolve-Path -LiteralPath $BatchFile).Path
     } elseif ($hasResume) {
-        # Batch checkpoint is resolved on the gateway by batch_id.
     } else {
         if ([string]::IsNullOrWhiteSpace($TaskFile)) {
             if ([string]::IsNullOrWhiteSpace($TaskText)) {
@@ -214,7 +213,6 @@ if (-not (Test-Path -LiteralPath $TargetDir)) {
 }
 $resolvedTargetDir = (Resolve-Path -LiteralPath $TargetDir).Path.TrimEnd('\', '/')
 
-# Bypass system HTTP proxies for loopback /health check.
 $healthUrl = "http://127.0.0.1:$Port/health"
 $healthRaw = $null
 try {
@@ -541,7 +539,6 @@ if ($isBatch -and $needsWorkspaceSwitch) {
 }
 
 $res = Invoke-DelegateOnce $baseArgs
-# Retry once on a foreground new-chat cold-start input box timeout.
 if (-not $isBatch -and -not $Detach -and ($res.Code -eq 1 -or $res.Code -eq 12) -and $Mode -eq 'new' -and [string]::IsNullOrWhiteSpace($TabUrl) -and $res.Stderr -match 'input box did not become ready within \d+s') {
     Start-Sleep -Seconds 2
     $res = Invoke-DelegateOnce $baseArgs

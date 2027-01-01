@@ -63,7 +63,6 @@ pub(super) async fn observe_task(
     port: u16,
     path: &str,
 ) -> Result<Observation<TaskEnvelope>, LocalHttpError> {
-    // Keep the transport futures off the CLI stack while the watchdog awaits both.
     Box::pin(retry_read(
         false,
         async |_, limit| get_json(port, path, limit).await,

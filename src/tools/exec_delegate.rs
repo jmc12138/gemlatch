@@ -353,9 +353,6 @@ impl AgentTools {
                 }));
             }
         }
-        // Diagnostics are optional and may be larger than all delivered source
-        // snippets. Keep the first explicit snippets before detailed omissions,
-        // and never let diagnostics replace the task receipt with a budget error.
         let mut omitted_count = omitted.len();
         omitted.truncate(32);
         loop {
@@ -384,8 +381,6 @@ impl AgentTools {
                 continue;
             }
             let Some((index, path, hits)) = delivered.pop() else {
-                // With no room for optional metadata, the original bounded
-                // receipt still claims the task and supplies its instructions.
                 return Ok(response);
             };
             context.pop();
@@ -522,8 +517,6 @@ impl AgentTools {
                     let cache_context = preset_request.as_ref().and_then(|(name, args)| {
                         let cwd_relative = match cwd.as_deref() {
                             Some(path) => {
-                                // Never reuse a root receipt for validation that
-                                // actually runs from an external allowed alias.
                                 let relative = path.strip_prefix(self.sandbox.root()).ok()?;
                                 if relative.as_os_str().is_empty() {
                                     ".".to_owned()
@@ -783,7 +776,6 @@ impl AgentTools {
     ) -> ToolResult<ToolText> {
         let _operation = self.mutation.lock().await;
         self.check_mutation_with_lead(&scope)?;
-        // Validation failures are rejected calls, not a failed cargo check.
         self.executor
             .validate(&args.preset, args.args.as_deref().unwrap_or(&[]))?;
         let result = self

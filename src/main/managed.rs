@@ -353,7 +353,6 @@ impl WorkspaceManager {
             current.root().to_path_buf()
         };
         let map_bus = |e: gemlatch::task_bus::TaskBusError| {
-            // Keep the original task-bus error shape for callers.
             let text = current.redactor().redact(TextKind::Source, &e.to_string());
             (task_bus_status(&e), Json(json!({"error": text})))
         };
@@ -599,7 +598,6 @@ impl WorkspaceManager {
                 "base_head": record.base_head,
             });
             if let Some(runtime) = runtime {
-                // The review report must survive removal of the leased worktree.
                 let path = runtime
                     .full_report_path(&record.task_id)
                     .map_err(internal)?;
@@ -716,8 +714,6 @@ impl WorkspaceManager {
         }
         .await;
         if prepared.is_err() {
-            // Keep the lease on disk if Git is temporarily unable to remove
-            // the checkout. The recovery loop will retry once it expires.
             if worktree::remove(&lease, runtime).await.is_ok() {
                 if created
                     && let Err(error) = worktree::discard_unsubmitted_branch(&lease, runtime).await
@@ -935,7 +931,6 @@ impl WorkspaceManager {
                                     continue;
                                 }
                             }
-                            // Never clean a worktree while an identifiable worker may still own it.
                             let identity = runtime
                                 .worker_health_for(&lease.task_id)
                                 .ok()
@@ -980,7 +975,6 @@ impl WorkspaceManager {
             .worker_health_for(&lease.task_id)?
             .filter(|h| h.task_id == lease.task_id)
         else {
-            // Legacy workers have a hard deadline, never an indefinite PID-only lease.
             return Ok(lease.expires_at <= gemlatch::clock::Utc::now());
         };
         let previous = health.clone();
@@ -1118,7 +1112,6 @@ impl WorkspaceManager {
             .unwrap_or_else(|| current.clone());
         let _mutation = lock_tools.mutation_lock().lock().await;
         let mut value = serde_json::to_value(&report).map_err(internal)?;
-        // Preserve identifiers used by the runtime protocol.
         for field in [
             "summary",
             "worker_error",
@@ -1207,10 +1200,6 @@ impl WorkspaceManager {
         if report.task_id == lease.task_id
             && let Ok(snapshot) = bus.get_task(&lease.task_id)
         {
-            // The watchdog may have seen terminal state before the terminal call's
-            // response was serialized. Treat persisted metrics as the best observed
-            // counters for this task, not a completeness guarantee if calls are still
-            // in flight or a gateway restart reset its in-memory heartbeat.
             let heartbeat = snapshot.mcp_heartbeat;
             report.mcp_tool_calls = report.mcp_tool_calls.max(heartbeat.total_calls_for_task);
             report.metrics.mcp_tool_calls = report.mcp_tool_calls;
@@ -1901,7 +1890,6 @@ pub(super) fn routes() -> Router<LocalAppState> {
                     let runtime = state.manager.runtime()?.clone();
                     let current_tools = state.manager.current_tools();
                     let root = current_tools.root().to_path_buf();
-                    // 1. Anti-recursion depth & active worker guard.
                     let manifest_depth = request
                         .manifest
                         .as_object()
@@ -1973,7 +1961,6 @@ pub(super) fn routes() -> Router<LocalAppState> {
                                 format!("invalid batch manifest: {err}"),
                             )
                         })?;
-                    // 2. Cross-project workspace_root authorization (without mutating gateway root).
                     let all_read_only = !manifest.tasks.is_empty()
                         && manifest.tasks.iter().all(|task| {
                             task.access == Some(TaskAccess::ReadOnly)
@@ -2041,7 +2028,6 @@ pub(super) fn routes() -> Router<LocalAppState> {
                                 "cdp_port": request.cdp_port,
                                 "workspace_root": strip_verbatim_prefix(&top_level_root),
                             });
-                            // Keep pre-upgrade hashes stable for legacy/false callers.
                             if request.adaptive_parallelism.unwrap_or(false) {
                                 request_identity["adaptive_parallelism"] = true.into();
                             }
@@ -2154,8 +2140,6 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             "max_parallel":existing.max_parallel,"revision":existing.revision,"checkpoint_path":strip_verbatim_prefix(checkpoint_path),
                             "token":token.clone(),"next_token":token,"idempotent_replay":true,"semantic_duplicate":true})));
                     }
-                    // Apply the optional adaptive cap to scheduling, not the immutable
-                    // original manifest/isolation contract or the idempotency identity.
                     let requested_parallel = checkpoint.max_parallel;
                     let adaptive_applied = request.adaptive_parallelism.unwrap_or(false);
                     checkpoint.adaptive_parallelism = adaptive_applied;
@@ -2302,8 +2286,6 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         Duration::from_millis(query.timeout_ms.unwrap_or(15_000).min(90_000));
                     let deadline = tokio::time::Instant::now() + timeout;
                     let mut changes = runtime.subscribe_batch_changes();
-                    // Keep the caller's baseline fixed. The observation token below
-                    // filters wakeups, but must not discard earlier item changes.
                     let mut observed = after_token.clone();
                     let mut subscription_closed = false;
                     loop {
@@ -2345,8 +2327,6 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             let (changed_items, resync_required) = runtime
                                 .batch_changed_items_since(&checkpoint, after_token.as_deref())
                                 .map_err(internal)?;
-                            // Only refresh the outward advisory. The token and
-                            // persisted snapshot must remain from RuntimeState.
                             let checkpoint = if checkpoint.merge_readiness.is_some() {
                                 tokio::task::spawn_blocking(move || batch_readiness_for_response(checkpoint))
                                     .await
@@ -2365,8 +2345,6 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             })));
                         }
                         observed = Some(token);
-                        // Re-read the checkpoint at the deadline rather than returning
-                        // a snapshot observed before the last notification.
                         subscription_closed =
                             !matches!(tokio::time::timeout(remaining, changes.changed()).await, Ok(Ok(())));
                     }
@@ -2658,7 +2636,6 @@ pub(super) fn routes() -> Router<LocalAppState> {
                         )
                     })?;
                     let req = body.map(|Json(v)| v).unwrap_or_default();
-                    // Serialize the durable stop with submission and send authorization.
                     let _switch = state.manager.switch_lock.lock().await;
                     let _update = runtime.batch_update.lock().await;
                     let mut checkpoint = runtime.batch_progress(&batch_id).map_err(internal)?
@@ -2846,7 +2823,6 @@ mod recovery_tests {
         assert!(Arc::ptr_eq(&current, &manager.current_tools()));
         drop(competing_owner);
 
-        // Loading the candidate can fail after its lock has been acquired.
         let config = std::fs::read(&manager.allowlist_path).unwrap();
         std::fs::write(&manager.allowlist_path, "invalid = [").unwrap();
         assert_eq!(
@@ -3267,7 +3243,6 @@ mod recovery_tests {
         assert!(WorkspaceLock::acquire(&lease_a.active_root).is_err());
         assert!(WorkspaceLock::acquire(&lease_b.active_root).is_err());
 
-        // Expire task A (no worker), keep task B healthy and alive.
         lease_a.worker_pid = None;
         lease_a.expires_at = Utc::now() - TimeDelta::seconds(5);
         runtime.set_lease_for(&lease_a).unwrap();
@@ -3317,7 +3292,6 @@ mod recovery_tests {
         assert!(WorkspaceLock::acquire(&root).is_err());
         assert!(WorkspaceLock::acquire(&lease_b.active_root).is_err());
 
-        // Cleanup task B so temp dir deletes cleanly on Windows.
         manager.release(&lease_b, &runtime).await.unwrap();
     }
 
@@ -3599,8 +3573,6 @@ mod recovery_tests {
         assert_eq!(expired["changed_items"], json!([0, 1]), "{expired}");
         assert_eq!(expired["timed_out"], false, "{expired}");
 
-        // Read paths invalidate unversioned merge advice without rewriting the
-        // checkpoint or producing a new state token.
         checkpoint.status = "completed".into();
         checkpoint.revision += 1;
         checkpoint.merge_readiness = Some(
@@ -3697,7 +3669,6 @@ mod recovery_tests {
         let timeout = Duration::from_secs(5);
         let batch_id = "batch_redact_patch_01";
 
-        // Patching before checkpoint exists returns 404 gracefully.
         let missing = post_json::<Value>(
             port,
             &format!("/local/batches/{batch_id}/item"),
@@ -3796,7 +3767,6 @@ mod recovery_tests {
             Some("pid-ident-4242")
         );
         assert!(!fetched.items[0].updated_at.is_empty());
-        // Sibling item must remain completely untouched.
         assert_eq!(fetched.items[1].status, "queued");
         assert_eq!(fetched.items[1].send_phase, "not_sent");
         assert!(fetched.items[1].task_id.is_none());
@@ -3837,7 +3807,6 @@ mod recovery_tests {
         });
 
         let timeout = Duration::from_secs(5);
-        // 1. Top-level depth >= 1 rejected with 403.
         let err = post_json::<Value>(
             port,
             "/local/batches:submit",
@@ -3859,7 +3828,6 @@ mod recovery_tests {
             other => panic!("expected 403 HttpStatus, got {other:?}"),
         }
 
-        // 2. Manifest-embedded depth >= 1 rejected with 403.
         let err = post_json::<Value>(
             port,
             "/local/batches:submit",
@@ -3881,7 +3849,6 @@ mod recovery_tests {
             other => panic!("expected 403 HttpStatus, got {other:?}"),
         }
 
-        // 3. Active worker task submitting via caller_task_id or manifest.task_id rejected with 403.
         let req: SubmitTaskRequest = serde_json::from_value(json!({
             "prompt": "active worker",
             "template": "recon",
@@ -3989,7 +3956,6 @@ mod recovery_tests {
         .unwrap();
         let rev = saved["revision"].as_u64().unwrap();
 
-        // Scheduler upsert sending default LocalHost origin must NOT overwrite WebLead.
         let mut updated = cp.clone();
         updated.origin = BatchOrigin::LocalHost;
         updated.revision = rev;
@@ -4008,7 +3974,6 @@ mod recovery_tests {
                 .unwrap();
         assert_eq!(fetched.origin, BatchOrigin::WebLead);
 
-        // Cross-lead cancel returns both original origin and cancelled_by.
         let cancelled: Value = post_json(
             port,
             &format!("/local/batches/{batch_id}/cancel"),
@@ -4044,7 +4009,6 @@ mod recovery_tests {
         }
         assert_eq!(bus.active_task_count(), 2);
 
-        // Immediate non-waiting submit fails with 409 conflict.
         let immediate_req: SubmitTaskRequest = serde_json::from_value(json!({
             "prompt": "worker immediate",
             "template": "recon",
@@ -4055,7 +4019,6 @@ mod recovery_tests {
         let (status, _) = manager.submit_task(immediate_req).await.unwrap_err();
         assert_eq!(status, StatusCode::CONFLICT);
 
-        // Waiting submit blocks until an active worker completes, then succeeds immediately.
         let wait_manager = Arc::clone(&manager);
         let waiter = tokio::spawn(async move {
             let wait_req: SubmitTaskRequest = serde_json::from_value(json!({

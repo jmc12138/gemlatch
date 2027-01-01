@@ -19,7 +19,7 @@ pub enum GuardError {
     Timeout { timeout_ms: u64 },
 }
 
-/// Tracks cancellable calls and enforces a hard upper timeout bound.
+#[doc = " Tracks cancellable calls and enforces a hard upper timeout bound."]
 #[derive(Clone, Default)]
 pub struct ExecutionGuard {
     active: Arc<Mutex<HashMap<String, ActiveExecution>>>,
@@ -126,7 +126,7 @@ impl ExecutionGuard {
             .await
     }
 
-    /// Explicit per-tool timeout, used only for the longer-lived shell runner.
+    #[doc = " Explicit per-tool timeout, used only for the longer-lived shell runner."]
     pub async fn run_with_limit<F>(
         &self,
         call_id: impl Into<String>,
@@ -164,7 +164,7 @@ impl ExecutionGuard {
     }
 }
 
-/// Truncate to a UTF-8 boundary and append `hint` within the byte budget.
+#[doc = " Truncate to a UTF-8 boundary and append `hint` within the byte budget."]
 pub fn truncate_utf8(input: &str, max_bytes: usize, hint: &str) -> String {
     if input.len() <= max_bytes {
         return input.to_owned();

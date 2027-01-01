@@ -1,4 +1,4 @@
-//! Minimal pure-Rust Chrome DevTools Protocol (CDP) loopback client (no TLS).
+#![doc = " Minimal pure-Rust Chrome DevTools Protocol (CDP) loopback client (no TLS)."]
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,8 +62,8 @@ pub struct CdpTarget {
     pub web_socket_debugger_url: Option<String>,
 }
 
-/// Only opt in on installations with a remote browser bridge. Local Chrome
-/// and all non-CDP polling retain their existing latency budgets.
+#[doc = " Only opt in on installations with a remote browser bridge. Local Chrome"]
+#[doc = " and all non-CDP polling retain their existing latency budgets."]
 pub(crate) fn remote_bridge() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -165,7 +165,6 @@ pub fn validate_loopback_ws(ws_url: &str) -> Result<(), CdpError> {
     let Some(authority) = uri.authority() else {
         return Err(CdpError::NonLoopbackWs(ws_url.to_owned()));
     };
-    // Explicitly reject userinfo (e.g. ws://127.0.0.1:9222@evil.com/path).
     if authority.as_str().contains('@') {
         return Err(CdpError::NonLoopbackWs(ws_url.to_owned()));
     }
@@ -176,7 +175,6 @@ pub fn validate_loopback_ws(ws_url: &str) -> Result<(), CdpError> {
     }
 }
 
-// Bound aggregate queued payloads to 64 MiB and broadcast wire data to 8 MiB.
 const OUTBOUND_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 const EVENT_MESSAGE_BYTES: usize = 1024 * 1024;
 const EVENT_CAPACITY: usize = 8;
@@ -345,8 +343,6 @@ impl CdpClient {
         &mut self,
         timeout: Duration,
     ) -> Result<(), CdpError> {
-        // Reuse the original page endpoint. Pending calls and queued frames belong
-        // to the old connection and never transfer to the replacement.
         *self = Box::pin(Self::connect(&self.ws_url, timeout)).await?;
         Ok(())
     }
@@ -357,8 +353,6 @@ impl CdpClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, CdpError> {
-        // Waiting longer is safe for a slow link. Do not replay UI operations
-        // if a response (in particular, a send acknowledgement) was lost.
         let timeout = bridge_timeout(timeout);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (resp_tx, resp_rx) = oneshot::channel();

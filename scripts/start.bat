@@ -2,8 +2,6 @@
 setlocal EnableExtensions
 chcp 65001 >nul
 
-rem GemLatch Windows double-click launcher.
-rem Ships in the extraction root of the Windows release and calls scripts\start.ps1.
 
 set "RUNTIME_DIR=%~dp0.runtime"
 set "LAST_FILE=%RUNTIME_DIR%\last-workspace.txt"
@@ -36,10 +34,8 @@ if defined INPUT (
     set "WORKSPACE=%LAST_WS%"
 )
 
-rem 去掉路径两端可能存在的双引号（拖入目录时通常带引号）。
 if defined WORKSPACE set "WORKSPACE=%WORKSPACE:"=%"
 
-rem 安全剥离末尾多余的反斜杠 \（仅保留类似 C:\ 盘符根的 \），避免 "D:\repo\" 传入 PowerShell 时转义闭合引号。
 :strip_trailing_bs
 if not defined WORKSPACE goto after_strip_bs
 if "%WORKSPACE:~-1%"=="\" (

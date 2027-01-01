@@ -15,7 +15,6 @@ use tempfile::NamedTempFile;
 
 use super::{AppResult, KEY_LENGTH};
 
-// Intentionally no Debug/Display: neither the key nor the private URL is logged.
 pub(super) struct SecretKey(pub(super) [u8; KEY_LENGTH]);
 
 impl SecretKey {
@@ -41,7 +40,6 @@ impl SecretKey {
     }
 
     fn generate() -> Self {
-        // rand's thread-local generator is a CSPRNG seeded from the OS.
         let mut random = [0u8; 32];
         rand::fill(&mut random);
         let encoded = URL_SAFE_NO_PAD.encode(random);
@@ -54,7 +52,6 @@ impl SecretKey {
     }
 
     pub(super) fn matches(&self, candidate: &str) -> bool {
-        // Always compare 43 bytes, with no early exit on a mismatching prefix.
         let mut received = [0u8; KEY_LENGTH];
         for (index, byte) in received.iter_mut().enumerate() {
             *byte = candidate.as_bytes().get(index).copied().unwrap_or(0);
@@ -102,7 +99,6 @@ pub(super) fn load_key(path: &Path, rotate: bool) -> AppResult<SecretKey> {
         temporary.persist(path).map_err(|error| error.error)?;
     } else if let Err(error) = temporary.persist_noclobber(path) {
         if error.error.kind() == io::ErrorKind::AlreadyExists {
-            // A concurrently starting instance won creation. Reuse its key.
             return load_key(path, false);
         }
         return Err(error.error.into());

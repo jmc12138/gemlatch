@@ -11,8 +11,8 @@ use gemlatch::tools::*;
 use tempfile::{TempDir, tempdir};
 use tokio_util::sync::CancellationToken;
 
-/// TempDir whose `path()` is the sandboxed workspace root, so existing tests keep
-/// writing fixtures "inside the workspace" while the allowlist sits outside it.
+#[doc = " TempDir whose `path()` is the sandboxed workspace root, so existing tests keep"]
+#[doc = " writing fixtures \"inside the workspace\" while the allowlist sits outside it."]
 struct Workspace {
     _temp: TempDir,
     root: PathBuf,
@@ -544,7 +544,6 @@ async fn patch_runs_real_cargo_check_persists_diff_and_rollback_restores_exact_o
     );
     assert!(!ledger.data().last_check.as_ref().unwrap().stale);
     let id = ledger.data().recent_edits[0].snapshot_id.clone();
-    // Reloading the context proves this is not merely in-memory rollback state.
     drop(tools);
     let tools = AgentTools::new(temp.path(), allowlist_path(&temp)).unwrap();
     let restored = tools.rollback_last(RollbackLastArgs::default()).await;
@@ -766,7 +765,6 @@ async fn failed_ledger_commit_compensates_every_written_file() {
     let (temp, tools) = workspace();
     fs::write(temp.path().join("a.rs"), "a-old\n").unwrap();
     fs::write(temp.path().join("b.rs"), "b-old\n").unwrap();
-    // Deliberately make atomic state-file persist fail AFTER both file renames.
     fs::create_dir_all(temp.path().join(".mcp-trash/state.json")).unwrap();
     let result = tools
         .safe_patch(
@@ -930,19 +928,16 @@ fn binary_startup_fails_closed_for_missing_malformed_or_in_root_allowlist() {
             .unwrap()
     };
 
-    // No allowlist anywhere near the executable: fail closed.
     let missing = run(&temp.path().join("missing.toml"));
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("os error 2"));
 
-    // A malformed allowlist outside the root is a real parse error, not a missing file.
     let malformed_path = temp.path().join("malformed.toml");
     fs::write(&malformed_path, "bad = [").unwrap();
     let malformed = run(&malformed_path);
     assert!(!malformed.status.success());
     assert!(String::from_utf8_lossy(&malformed.stderr).contains("invalid allowlist"));
 
-    // A valid allowlist inside --root is rejected so the model cannot edit it.
     let inside_path = root.join("allowlist.toml");
     fs::write(&inside_path, include_str!("../allowlist.toml")).unwrap();
     let inside = run(&inside_path);
@@ -1189,7 +1184,6 @@ async fn safe_patch_create_rejects_existing_invalid_and_protected_paths() {
     fs::write(temp.path().join("existing.txt"), "keep\n").unwrap();
     fs::create_dir_all(temp.path().join("existing_dir")).unwrap();
 
-    // Existing file must be rejected without modifying it.
     let err = tools
         .safe_patch(
             SafePatchArgs {
@@ -1205,7 +1199,6 @@ async fn safe_patch_create_rejects_existing_invalid_and_protected_paths() {
         "keep\n"
     );
 
-    // Existing directory must be rejected.
     let err = tools
         .safe_patch(
             SafePatchArgs {
@@ -1218,7 +1211,6 @@ async fn safe_patch_create_rejects_existing_invalid_and_protected_paths() {
     assert!(err.starts_with("[ERROR]"), "{err}");
     assert!(temp.path().join("existing_dir").is_dir());
 
-    // Non-empty old_str and Some(expect) must be rejected.
     let err = tools
         .safe_patch(
             SafePatchArgs {
@@ -1257,7 +1249,6 @@ async fn safe_patch_create_rejects_existing_invalid_and_protected_paths() {
     assert!(err.starts_with("[ERROR]"), "{err}");
     assert!(!temp.path().join("brand_new.txt").exists());
 
-    // Duplicate create=true in the same batch must be rejected.
     let err = tools
         .safe_patch(
             SafePatchArgs {
@@ -1273,7 +1264,6 @@ async fn safe_patch_create_rejects_existing_invalid_and_protected_paths() {
     assert!(err.contains("file already staged for creation"), "{err}");
     assert!(!temp.path().join("dup_create.txt").exists());
 
-    // Reserved/outside/protected paths must be rejected.
     let allowlist = allowlist_path(&temp).display().to_string();
     let secret = temp._temp.path().join("secret.key");
     fs::write(&secret, "top-secret").unwrap();
@@ -1306,7 +1296,6 @@ async fn safe_patch_create_rejects_existing_invalid_and_protected_paths() {
 async fn failed_ledger_commit_compensates_created_and_modified_files() {
     let (temp, tools) = workspace();
     fs::write(temp.path().join("a.rs"), "a-old\n").unwrap();
-    // Deliberately make atomic state-file persist fail AFTER both file writes.
     fs::create_dir_all(temp.path().join(".mcp-trash/state.json")).unwrap();
     let result = tools
         .safe_patch(

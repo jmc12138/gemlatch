@@ -25,7 +25,6 @@ def main():
     prefix = f"repos/{args.repo}"
     head = api(f"{prefix}/branches/main")["commit"]["sha"]
     checks = api(f"{prefix}/commits/{head}/check-runs?per_page=100")["check_runs"]
-    # Reusable workflow jobs include the calling job's name in check contexts.
     candidates = [check for check in checks if check["name"] in
                   ("quality / required-quality", "required-quality") and
                   check["conclusion"] == "success" and check["head_sha"] == head and
@@ -45,7 +44,6 @@ def main():
     if not args.apply:
         print(json.dumps(payload, indent=2))
         return
-    # Re-read the ref immediately before mutation; stale evidence is rejected.
     if api(f"{prefix}/branches/main")["commit"]["sha"] != head:
         raise SystemExit("main changed while preparing quality rules; retry after checks complete")
     rulesets = api(f"{prefix}/rulesets")

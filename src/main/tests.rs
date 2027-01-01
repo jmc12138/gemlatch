@@ -348,7 +348,6 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
 
     let port = addr.port();
 
-    // 1. POST /mcp/wrong-key -> 404
     let resp1 = send_raw_http(
             addr,
             &format!(
@@ -358,7 +357,6 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         .await;
     assert!(resp1.starts_with("HTTP/1.1 404"), "resp1: {resp1}");
 
-    // 2. GET / and GET /mcp -> 404
     let resp2a = send_raw_http(
         addr,
         &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
@@ -372,7 +370,6 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
     .await;
     assert!(resp2b.starts_with("HTTP/1.1 404"), "resp2b: {resp2b}");
 
-    // 3. Valid key + invalid MCP-Protocol-Version -> 400
     let resp3 = send_raw_http(
             addr,
             &format!(
@@ -382,7 +379,6 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         .await;
     assert!(resp3.starts_with("HTTP/1.1 400"), "resp3: {resp3}");
 
-    // 4a. Valid key + oversized Content-Length -> 413
     let oversized = "a".repeat(3000);
     let resp4a = send_raw_http(
             addr,
@@ -394,7 +390,6 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         .await;
     assert!(resp4a.starts_with("HTTP/1.1 413"), "resp4a: {resp4a}");
 
-    // 4b. Valid key + oversized chunked body -> 413
     let chunk_hex = format!("{:x}", oversized.len());
     let resp4b = send_raw_http(
             addr,
@@ -405,7 +400,6 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         .await;
     assert!(resp4b.starts_with("HTTP/1.1 413"), "resp4b: {resp4b}");
 
-    // 5. Valid key + valid initialize -> 200
     let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
     let resp5 = send_raw_http(
             addr,
@@ -441,7 +435,6 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         assert!(response.starts_with("HTTP/1.1 404"), "{response}");
     }
 
-    // 6. GET /health isolation checks
     let resp6a = send_raw_http(
             addr,
             &format!(
@@ -835,7 +828,6 @@ async fn web_lead_auth_isolation_and_health_fields() {
         .await;
     });
 
-    // Wrong key on /mcp/lead -> 404
     let wrong_lead = send_raw_http(
         addr,
         &format!(
@@ -845,7 +837,6 @@ async fn web_lead_auth_isolation_and_health_fields() {
     .await;
     assert!(wrong_lead.starts_with("HTTP/1.1 404"), "{wrong_lead}");
 
-    // Worker secret.key on /mcp/lead -> 404
     let secret_on_lead = send_raw_http(
         addr,
         &format!(
@@ -858,7 +849,6 @@ async fn web_lead_auth_isolation_and_health_fields() {
         "{secret_on_lead}"
     );
 
-    // Lead key on /mcp -> 404
     let lead_on_worker = send_raw_http(
         addr,
         &format!(
@@ -871,7 +861,6 @@ async fn web_lead_auth_isolation_and_health_fields() {
         "{lead_on_worker}"
     );
 
-    // Valid lead key on /mcp/lead with proxy & Origin headers -> 200 on initialize
     let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"web-lead-test","version":"1.0"}}}"#;
     let valid_lead = send_raw_http(
         addr,
@@ -906,7 +895,6 @@ async fn web_lead_auth_isolation_and_health_fields() {
         "{worker_key_on_lead_bearer}"
     );
 
-    // /health includes web_lead and max_global_workers and never leaks keys
     let health = send_raw_http(
         addr,
         &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
@@ -1048,8 +1036,6 @@ async fn workspace_switch_preserves_dual_key_redaction_and_rejects_lead_key_insi
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "lead_key_file_inside_root");
 
-    // Switching directly onto a parent directory containing protected files (even if
-    // unrestricted_fs were true) or a protected runtime directory must return 400 protected_path.
     let runtime_dir = dir.path().join(".runtime");
     fs::create_dir_all(&runtime_dir).unwrap();
     let mut unrestricted_protected = manager.protected_paths.clone();

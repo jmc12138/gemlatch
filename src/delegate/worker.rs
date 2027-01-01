@@ -77,8 +77,6 @@ fn spawn_worker(prepared: &PreparedDelegate) -> io::Result<u32> {
             HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
         };
         use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
-        // A caller using Command::output waits for EOF. An inherited copy of
-        // the dispatcher's pipe could keep the caller waiting until task exit.
         for handle in [
             io::stdin().as_raw_handle(),
             io::stdout().as_raw_handle(),
@@ -96,7 +94,6 @@ fn spawn_worker(prepared: &PreparedDelegate) -> io::Result<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // Only the async-signal-safe setsid call runs before exec.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -234,8 +231,6 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
             }
         }
     }
-    // Only the authoritative gateway-finalized report may release this managed lane.
-    // Until then the persisted pending task fence prevents another dispatch.
     if report.send_phase.as_deref()==Some("sent") && report.report_copy_pending_since.is_none() {
         if let (Some(target),Some(chat),Some(path))=(report.target_id.as_deref(),report.chat_url.as_deref(),report.report_path.as_deref()) {
             if let Err(e)=super::session::persist_fixed_lane_chat(cdp_port,target,&id,chat,path).await {eprintln!("gemlatch: finalized fixed lane receipt failed: {e}");}
@@ -247,10 +242,10 @@ async fn finish(prepared: PreparedDelegate) -> Result<DelegateReport, DelegateEr
 }
 
 fn failure_report(id: &str, error: &DelegateError) -> DelegateReport {
-    let status = if error.kind == DelegateErrorKind::RateLimited {
-        TaskStatus::RateLimited
-    } else {
-        TaskStatus::Failed
+    let status = match error.kind {
+        DelegateErrorKind::RateLimited => TaskStatus::RateLimited,
+        DelegateErrorKind::HumanRequired => TaskStatus::NeedsHuman,
+        _ => TaskStatus::Failed,
     };
     DelegateReport {
         task_id: id.to_owned(),
@@ -258,6 +253,7 @@ fn failure_report(id: &str, error: &DelegateError) -> DelegateReport {
         exit_code: error.kind.exit_code(),
         exit_reason: error.kind.reason().into(),
         summary: error.message.clone(),
+        action_required: (error.kind == DelegateErrorKind::HumanRequired).then(|| error.message.clone()),
         retry_after_sec: error.retry_after_sec,
         send_phase: error.send_phase.clone(),
         ..Default::default()
@@ -435,4 +431,29 @@ pub(super) fn rate_limit_error(seconds: u64) -> DelegateError {
     );
     error.retry_after_sec = Some(seconds);
     error
+}
+#[cfg(test)]
+mod failure_report_tests {
+    use super::*;
+
+    #[test]
+    fn managed_pool_gate_failure_report_preserves_human_status() {
+        let error = DelegateError::new(DelegateErrorKind::HumanRequired, "approval requires human action")
+            .with_send_phase("not_sent");
+        let report = failure_report("t_fixture", &error);
+        assert_eq!(report.status, TaskStatus::NeedsHuman);
+        assert_eq!(report.exit_code, super::super::EXIT_NEEDS_HUMAN);
+        assert_eq!(report.send_phase.as_deref(), Some("not_sent"));
+        assert_eq!(report.action_required.as_deref(), Some("approval requires human action"));
+    }
+
+    #[test]
+    fn managed_rate_limit_does_not_become_human_approval() {
+        let error = DelegateError::new(DelegateErrorKind::RateLimited, "rate limited; wait normally")
+            .with_send_phase("not_sent");
+        let report = failure_report("t_fixture", &error);
+        assert_eq!(report.status, TaskStatus::RateLimited);
+        assert_eq!(report.exit_code, super::super::EXIT_RATE_LIMITED);
+        assert!(report.action_required.is_none());
+    }
 }

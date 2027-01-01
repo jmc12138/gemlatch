@@ -1,4 +1,4 @@
-//! Native Rust managed Gemini Lead: one gateway, one durable queue, existing batch engine.
+#![doc = " Native Rust managed Gemini Lead: one gateway, one durable queue, existing batch engine."]
 #[path = "jobs/model.rs"]
 mod model;
 #[path = "jobs/staging.rs"]
@@ -27,9 +27,6 @@ fn safe_partial(cp:&BatchCheckpoint)->bool{
  !cp.items.is_empty()&&cp.items.iter().any(|i|!confirmed_complete(i))&&cp.items.iter().all(|i|confirmed_complete(i)||retryable_unsent(i))&&
  !cp.paused_reason.as_deref().is_some_and(|p|["captcha","approval","cooldown","rate limit","human input"].iter().any(|word|p.to_lowercase().contains(word)))
 }
-// A failed *sent* task is never replayable via ordinary resume. A distinct,
- // explicitly authorized corrective stage may repair an isolated terminal failure.
- // Preserve every successful committed delivery and fail closed on ambiguity.
 fn correction_items(cp:&BatchCheckpoint,failed_id:&str,base:&str)->Res<(Vec<BatchCheckpointItem>,BatchCheckpointItem)>{
  if cp.status=="failed"&&cp.items.len()==1{
   let i=&cp.items[0];
@@ -217,7 +214,6 @@ impl JobEngine{
   let _lock=self.lock.lock().map_err(|_|"job store lock poisoned")?;let mut j=self.read(id)?;
   if matches!(j.status.as_str(),"completed"|"cancelled"){return Ok(j.status());}
   j.cancel_requested=true;
-  // A queued job cannot own any gateway child; cancel immediately. For a paused/running job reconcile exact child first.
   if j.active_stage.is_none()&&j.status=="queued"{j.status="cancelled".into();}else{j.status="cancelling".into();}
   j.revision+=1;j.updated_at=now();atomic(&self.path(id)?,&j)?;self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
  }
@@ -247,7 +243,6 @@ impl JobEngine{
   let (allowed,reason)=self.resume_preview(&j)?;
   if dry_run{return Ok(json!({"job_id":id,"revision":j.revision,"dry_run":true,"allowed":allowed,"reason":reason}));}
   if !allowed||revision!=Some(j.revision){return Err(format!("resume refused: {reason}; obtain current dry-run revision"));}
-  // A terminal child with unsent tasks is handled by run_stage after the old child has been cancelled.
   j.status="queued".into();j.error=None;j.retry_unsent=true;j.revision+=1;j.updated_at=now();atomic(&self.path(id)?,&j)?;
   self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
  }
@@ -356,7 +351,6 @@ impl JobEngine{
   Ok(s)
  }
  async fn run_loop(self:Arc<Self>){
-  // The listener starts serving immediately after app construction.
   tokio::time::sleep(Duration::from_millis(500)).await;
   loop{
    if self.shutdown.is_cancelled(){return;}
@@ -442,7 +436,6 @@ impl JobEngine{
   let mut prior=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?;
   if let Some(cp)=&prior{
    if (cp.status=="paused"||batch_terminal(&cp.status))&&cp.status!="completed"&&safe_partial(cp)&&j.retry_unsent{
-    // Only explicit resume or the confirmed original unsent checkpoint may create another child.
     let old=s.batch_id.clone();
     if cp.status=="paused"{let _:Value=post_json(self.port,&format!("/local/batches/{old}/cancel"),&json!({"abort_inflight":true,"cancelled_by":"local_host"}),Duration::from_secs(20)).await.map_err(|e|e.to_string())?;}
     let cancelled=self.runtime.batch_progress(&old).map_err(|e|e.to_string())?.ok_or("missing old batch")?;
@@ -460,19 +453,13 @@ impl JobEngine{
    self.check_cancel(j)?;
    let already:BTreeSet<&str>=s.preserved.iter().map(|i|i.id.as_str()).collect();let remaining:Vec<_>=tasks.iter().filter(|t|t["id"].as_str().is_some_and(|id|!already.contains(id))).cloned().collect();
    if remaining.is_empty(){return Err("resume has no unexecuted task; inspect prior checkpoint".into());}
-   // Independent deliverables continue on ordinary business failures. The
-   // underlying scheduler still freezes all sends on human/security/ambiguous
-   // dispatch blockers; no automatic retry of a sent task.
    let whole_workers=j.dispatch_policy==1&&name.contains("-w")&&!name.contains("-v")&&tasks.len()>1;
    let stop_on_error=!whole_workers;
    let manifest=json!({"batch_id":s.batch_id,"max_parallel":parallel.min(remaining.len()),"stop_on_error":stop_on_error,"workspace_root":workspace,"tasks":remaining});
-   // Bind the lane policy to the exact in-process worker submission. Public
-   // callers cannot select it via a flag, origin or batch naming convention.
    if whole_workers&&std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){
     self.owner.lock().expect("job owner lock").fixed_manifest=Some(manifest.clone());
    }
    let req=json!({"manifest":manifest,"max_parallel":manifest["max_parallel"],"workspace_root":workspace,"idempotency_key":s.batch_id,"origin":"local_host","stop_on_error":stop_on_error,"adaptive_parallelism":true});
-   // Persist that dispatch may have happened BEFORE crossing the admission boundary.
    s.admission=Some("attempted".into());j.stages.insert(name.into(),s.clone());self.save(j)?;
    match post_json::<Value>(self.port,"/local/batches:submit",&req,Duration::from_secs(30)).await{
     Ok(v)=>{if v["batch_id"].as_str()!=Some(s.batch_id.as_str()){return Err("gateway returned unrelated duplicate batch; no adoption".into());}},
@@ -481,8 +468,6 @@ impl JobEngine{
    if self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?.is_some(){s.admission=Some("confirmed".into());j.stages.insert(name.into(),s.clone());self.save(j)?;}
   }
   let mut changes=self.runtime.subscribe_batch_changes();let mut jchanges=self.change.subscribe();
-  // Whole tasks can run for hours. Bound the queue by its full serial
-  // execution budget (not an arbitrary small wave), while preserving cancel.
   let queue_budget=if j.dispatch_policy==1{tasks.iter().map(|t|t["timeout_sec"].as_u64().unwrap_or(j.request.task_timeout_sec)).fold(3600u64,u64::saturating_add).clamp(86400,7*86400)}else{86400};
   let deadline=tokio::time::Instant::now()+Duration::from_secs(queue_budget);
   let mut observed=Value::Null;
@@ -499,7 +484,6 @@ impl JobEngine{
    }
    if cp.status=="running"&&cp.scheduler_pid.is_some_and(|pid|!gemlatch::runtime_state::worker_may_be_alive(pid,cp.scheduler_identity.as_deref())){return Err("batch scheduler no longer alive; no automatic replay of sent items".into());}
    if tokio::time::Instant::now()>=deadline{return Err("campaign stage deadline reached; original child is retained".into());}
-   // Native RuntimeState watch, not a polling full-checkpoint rewrite. Deadline only protects a lost notification.
    tokio::select!{_ = self.shutdown.cancelled()=>return Err("gateway shutting down".into()),_ = changes.changed()=>{},_ = jchanges.changed()=>{},_ = tokio::time::sleep(Duration::from_secs(60))=>{}}
   }
  }
@@ -521,21 +505,15 @@ impl JobEngine{
    state.deliveries=Some(ds);state.reports=reports.into_iter().map(|mut r|{r.summary=bounded(&r.summary,1800);r}).collect();
    j.works.insert(name.into(),state.clone());self.save(j)?;
   }
-  // Salvage the 3 (or more) successful disjoint outputs, using the original
-  // snapshot's preimage checks. A crash replays only idempotent publication.
   self.ensure_workspace(j,&source).await?;self.check_cancel(j)?;
   let ds=state.deliveries.clone().ok_or("missing preserved deliveries")?;
   let source_copy=source.clone();let artifacts=tokio::task::spawn_blocking(move||staging::publish(&source_copy,&ds)).await.map_err(|e|e.to_string())??;
   for a in artifacts{j.artifacts.insert(a.path.clone(),a);}self.save(j)?;
-  // A brand-new task identity and snapshot, with the latest authorized inputs
-  // (e.g. a corrected validator). Never send the old failed task again.
   let mut repair=failed.clone();repair.id=format!("fix-{}",&model::hash(failed.id.as_bytes())[..16]);
   repair.prompt=format!("CORRECTION ONLY. Earlier isolated task {} failed after being sent; its outputs were not committed/published. Do not repeat prior successful work or translate again if the requested correction is a build/audit. Original task goal:\n{}\nExact failure report:\n{}\nOperator correction instruction:\n{}\nUse only the declared inputs and exact original output fence. Validate honestly; never manufacture a pass.",failed.id,failed.prompt,intent.summary,intent.instruction);
   let label=format!("{name}-correction1");
   let mut corrected=Box::pin(self.work(j,&label,&[repair])).await?;
   if corrected.len()!=1{return Err("correction returned unexpected report count".into());}
-  // Restore original task label for the subsequent independent audit only;
-  // the corrective task's actual unique task_id/receipt is preserved.
   for a in self.verify_corrected_inputs(j,&snap,failed,&intent.corrected_inputs)?{j.artifacts.insert(a.path.clone(),a);}
   corrected[0].id=failed.id.clone();
   state.reports.extend(corrected);state.published=true;
@@ -566,9 +544,6 @@ impl JobEngine{
    let (reports,cp)=match result{
     Ok(v)=>v,
     Err(err)=>{
-     // Retain verified successful independent deliveries from a terminal
-     // queue even when another whole unit needs correction. Never publish
-     // against an active worker or after the user requested cancellation.
      if j.dispatch_policy==1&&isolate&&self.check_cancel(j).is_ok()&&self.manager.current_tools().task_bus().is_none_or(|b|b.active_task_count()==0&&b.in_flight_calls()==0){
       if let Some(saved)=j.stages.get(name){
        if let Some(cp)=self.runtime.batch_progress(&saved.batch_id).map_err(|e|e.to_string())?.filter(|c|batch_terminal(&c.status)){
@@ -640,7 +615,6 @@ impl JobEngine{
     match verdict.verdict.as_str(){"pass"=>{},"revise" if attempt<2=>{let mut correction=t.clone();correction.prompt=format!("Repair independent review: {}. {}",verdict.summary,verdict.repair_prompt);correction.write_paths=verdict.write_paths;fixes.push(correction);next.push(t.clone());},_=>return Err(format!("independent review did not pass: {}",bounded(&verdict.summary,500)))}
    }
    if fixes.is_empty(){return Ok(())}
-   // A review can request a subset of original disjoint writes. Retain the same input scope.
    let repaired=self.work(j,&format!("{label}-repair{attempt}"),&fixes).await?;
    if j.dispatch_policy==1{for r in repaired{if let Some(slot)=latest.iter_mut().find(|old|old.id==r.id){*slot=r;}else{latest.push(r);}}}
    pending=next;
@@ -649,9 +623,6 @@ impl JobEngine{
  }
  async fn run_job(&self,j:&mut Job)->Res<()>{
   self.check_cancel(j)?;
-  // First dispatch cannot race past startup initialization. If the gateway
-  // has already claimed a Job, initialize/reconcile the idle pool here before
-  // admitting its first child stage. Resumed stages are never reset.
   if j.dispatch_policy==1&&j.stages.is_empty()&&std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){
    gemlatch::delegate::prepare_fixed_chat_pool(self.port,9222).await?;
    self.check_cancel(j)?;
@@ -669,9 +640,6 @@ impl JobEngine{
       let corrected=if attempt==0{prompt.clone()}else{format!("{prompt}\nPrevious read-only planning report failed structural validation: {}. Reduce the number of complete independent deliverables in the queue or express input directories compactly if size was the problem. Never fragment a single deliverable or drop requirements; use campaign continuation for remaining whole units.",bounded(&last_error,600))};
       let task=Task{id:"lead".into(),prompt:corrected.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};
       let name=if attempt==0{format!("c{}-plan",j.round)}else{format!("c{}-plan-fmt{attempt}",j.round)};
-      // Completed read-only planner reports remain authoritative across a
-      // planner prompt/version upgrade. Rehydrate the exact saved receipt;
-      // never replay or rewrite a previously sent planning task.
       let reports=if let Some(saved)=j.stages.get(&name).filter(|s|s.done&&s.workspace==root){
        let cp=self.runtime.batch_progress(&saved.batch_id).map_err(|e|e.to_string())?.ok_or("saved planner checkpoint missing")?;
        if cp.status!="completed"||cp.items.len()!=1||cp.items[0].id!="lead"||!confirmed_complete(&cp.items[0]){return Err("saved planner identity invalid; no replay".into());}
@@ -762,7 +730,7 @@ async fn rpc(State(state):State<LocalAppState>,Json(req):Json<Value>)->Response{
  Json(response).into_response()
 }
 pub(super) fn routes()->Router<LocalAppState>{Router::new().route("/local/jobs/mcp",post(rpc))}
-/// Native stdio transport only; the gateway owns every Job/Campaign state and runner.
+#[doc = " Native stdio transport only; the gateway owns every Job/Campaign state and runner."]
 pub(super) async fn stdio(port:u16)->super::AppResult<()>{
  use tokio::io::{AsyncBufReadExt,AsyncWriteExt,BufReader};
  let mut lines=BufReader::new(tokio::io::stdin()).lines();
@@ -783,7 +751,6 @@ pub(super) async fn stdio(port:u16)->super::AppResult<()>{
    let _=stdout.write_all(response.to_string().as_bytes()).await;let _=stdout.write_all(b"\n").await;let _=stdout.flush().await;
   });
  }
- // Dropping the transport never cancels a persisted Job in the gateway.
  inflight.abort_all();
  Ok(())
 }
@@ -940,7 +907,6 @@ mod tests {
   })).with_state(rt);
   let server=tokio::spawn(async move{let _=axum::serve(listener,router).await;});
   let s=e.submit(args("campaign")).unwrap();let id=s["job_id"].as_str().unwrap().to_owned();
-  // No host status polling: use gateway-owned native watch until terminal.
   let mut rx=e.change.subscribe();let until=tokio::time::Instant::now()+Duration::from_secs(15);
   loop{let j=e.read(&id).unwrap();if terminal(&j.status){assert_eq!(j.status,"completed","{}",j.error.unwrap_or_default());assert_eq!(j.round_history.len(),2);assert!(j.stages.contains_key("c0-plan"));assert!(j.stages.contains_key("c1-final"));assert_eq!(j.dispatch_policy,1);assert!(j.stages.contains_key("c0-w0"));assert!(!j.stages.contains_key("c0-w1"));assert_eq!(j.stages["c0-w0"].reports.len(),8);break;}assert!(tokio::time::timeout_at(until,rx.changed()).await.is_ok());}
   shutdown.cancel();server.abort();

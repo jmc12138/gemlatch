@@ -81,7 +81,7 @@ pub struct CommandRecord {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LedgerData {
-    /// Oldest first. This is history, not a claim about the current file contents.
+    #[doc = " Oldest first. This is history, not a claim about the current file contents."]
     pub recent_edits: Vec<EditRecord>,
     pub last_check: Option<CheckRecord>,
     pub last_verification: Option<VerificationRecord>,
@@ -89,8 +89,8 @@ pub struct LedgerData {
     pub recent_commands: Vec<CommandRecord>,
 }
 
-/// One instance per workspace, serialized by AgentTools' operation lock.
-/// Both the on-disk file and in-memory state advance only after atomic persist.
+#[doc = " One instance per workspace, serialized by AgentTools' operation lock."]
+#[doc = " Both the on-disk file and in-memory state advance only after atomic persist."]
 #[derive(Debug)]
 pub struct WorkspaceLedger {
     sandbox: SandboxPath,
@@ -167,7 +167,7 @@ impl WorkspaceLedger {
         self.record_edits(&[(path.to_owned(), diff.to_owned())], snapshot_id)
     }
 
-    /// Persist an entire patch's history in a single replacement of state.json.
+    #[doc = " Persist an entire patch's history in a single replacement of state.json."]
     pub fn record_edits(
         &mut self,
         edits: &[(String, String)],
@@ -246,7 +246,7 @@ impl WorkspaceLedger {
         self.commit(next)
     }
 
-    /// A custom read-only preset must never masquerade as a cargo_check result.
+    #[doc = " A custom read-only preset must never masquerade as a cargo_check result."]
     pub fn record_verification(
         &mut self,
         preset: &str,
@@ -302,7 +302,6 @@ impl WorkspaceLedger {
         next.recent_commands.push(command);
         let excess = next.recent_commands.len().saturating_sub(RECENT_LIMIT);
         next.recent_commands.drain(..excess);
-        // An unrestricted shell may mutate the workspace even when it fails.
         if let Some(check) = &mut next.last_check {
             check.stale = true;
         }
@@ -413,7 +412,6 @@ impl WorkspaceLedger {
         self.redactor.redact_value(&mut value);
         temporary.write_all(&serde_json::to_vec_pretty(&value)?)?;
         temporary.as_file().sync_all()?;
-        // Check storage again immediately before replacing it.
         if self.storage_path()? != path {
             return Err(LedgerError::UnsafeStorage(path));
         }

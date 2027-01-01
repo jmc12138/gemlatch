@@ -785,7 +785,6 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
     assert!(snap_out.contains("external/"), "{snap_out}");
     assert!(!snap_out.contains("secret.key"), "{snap_out}");
 
-    // Protected control files are rejected via both absolute and .. paths.
     let err_secret = tools.batch_read(BatchReadArgs {
         items: vec![ReadItem {
             path: "../secret.key".into(),
@@ -813,7 +812,6 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
         .await;
     assert!(err_patch.contains("[ERROR]"), "{err_patch}");
 
-    // Cross-directory safe_patch + rollback_last works, and safe mode refuses external rollback.
     let patched = tools
         .safe_patch(
             SafePatchArgs {
@@ -833,17 +831,14 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
     assert!(patched.contains("[SNAPSHOT]"), "{patched}");
     assert!(fs::read_to_string(&ext_file).unwrap().contains("42"));
 
-    // Safe mode refuses to roll back external absolute snapshot entries.
     let safe_tools = AgentTools::new(&root, &allowlist).unwrap();
     let denied_rb = safe_tools.rollback_last(RollbackLastArgs::default()).await;
     assert!(denied_rb.contains("[ERROR]"), "{denied_rb}");
 
-    // Unrestricted mode restores external file cleanly.
     let restored = tools.rollback_last(RollbackLastArgs::default()).await;
     assert!(restored.contains("[RESTORED]"), "{restored}");
     assert!(fs::read_to_string(&ext_file).unwrap().contains("    1"));
 
-    // git_diff with subpath in external git repo works in unrestricted mode.
     git(&external, &["init"]);
     git(&external, &["config", "user.email", "test@example.com"]);
     git(&external, &["config", "user.name", "Test"]);

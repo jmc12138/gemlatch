@@ -377,8 +377,6 @@ async fn unix_scope_names_modes_symlinks_and_private_permissions_round_trip() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let mut f = Fixture::new(None, false).await;
-    // APFS rejects non-UTF-8 names; both platforms still exercise literal
-    // backslashes, while Linux additionally covers arbitrary filename bytes.
     #[cfg(target_os = "macos")]
     let name = std::ffi::OsString::from("scope\\literal-任务");
     #[cfg(not(target_os = "macos"))]

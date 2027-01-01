@@ -275,8 +275,6 @@ impl WorkspaceManager {
             .map_err(|error| super::managed::workspace_conflict(error.to_string()))?;
         let previous_root = strip_verbatim_prefix(current.root()).display().to_string();
         let next_tools = self.build_tools(new_root).map_err(|error| {
-            // A failed switch must not reserve the candidate workspace. Keep
-            // the current root protected while releasing the temporary claim.
             let _ = self.sync_workspace_locks();
             (
                 StatusCode::BAD_REQUEST,

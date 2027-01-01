@@ -157,7 +157,6 @@ fn process_alive(id: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(id) else {
         return false;
     };
-    // Signal zero queries the process without delivering a signal.
     (unsafe { libc::kill(pid, 0) }) == 0
         || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
@@ -169,7 +168,6 @@ fn process_alive(id: u32) -> bool {
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    // The handle remains valid until closed, and exit_code is writable for the query.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
         if handle.is_null() {

@@ -1,4 +1,4 @@
-//! Keep process-terminating regressions outside the test runner process.
+#![doc = " Keep process-terminating regressions outside the test runner process."]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,6 @@ fn json_advisory_child() {
     if std::env::var_os("GEMLATCH_JSON_ADVISORY_CHILD").is_none() {
         return;
     }
-    // The advisory's exact raw_value feature reproducer. A successful parse
-    // or controlled error is acceptable; abort/stack overflow never is.
     let input = advisory_payload(400);
     assert!(input.len() > 1_000_000);
     let _ = serde_json::from_str::<serde_json::Value>(&input);

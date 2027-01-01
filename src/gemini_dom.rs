@@ -1,5 +1,5 @@
-//! Gemini Web DOM adapter layer, decoupled from raw CDP transport.
-//! Supports external TOML selector overrides so UI updates need no recompilation.
+#![doc = " Gemini Web DOM adapter layer, decoupled from raw CDP transport."]
+#![doc = " Supports external TOML selector overrides so UI updates need no recompilation."]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -210,7 +210,7 @@ pub struct PageProbe {
     pub rate_limited: bool,
     pub retry_after_sec: Option<u64>,
     pub input_ready: bool,
-    /// Whether the visible input box holds no draft text.
+    #[doc = " Whether the visible input box holds no draft text."]
     #[serde(default)]
     pub input_empty: bool,
     pub send_enabled: bool,
@@ -310,7 +310,6 @@ fn mention_probe_helpers() -> &'static str {
         .unwrap_or(PROBE_HELPERS)
 }
 
-// Match both legacy task IDs and managed batch IDs. Keep the capture exact.
 const TASK_ID_MARKER_PATTERN: &str = r#"task_id="((?:task|t)_[a-z0-9_]+)""#;
 
 pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<PageProbe, DomError> {
@@ -631,8 +630,6 @@ pub(crate) async fn prepare_prompt(
                     if !candidates.is_empty() {
                         last_candidates = candidates;
                     }
-                    // Gemini Web can auto-convert an exact @mention into a real inline chip
-                    // on cold start or fast insertion without opening the Connectors popup.
                     if !menu_visible && mention_selected(cdp, selectors, app_name).await? {
                         auto_chipped = true;
                         clicked = true;
@@ -686,7 +683,6 @@ pub(crate) async fn prepare_prompt(
         cdp.insert_text(" ").await?;
     }
 
-    // Insert prompt text in UTF-8-safe chunks via CDP Input.insertText so Quill/Angular updates.
     let mut start = 0;
     while start < text.len() {
         let mut end = (start + 2048).min(text.len());
@@ -783,7 +779,6 @@ pub(crate) async fn submit_prepared_prompt(
             "the conversation, editor text, or send readiness changed",
         ));
     }
-    // Only convincing new-turn evidence confirms acceptance. Never press Enter or click again.
     let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < confirm_deadline {
         let after = probe_unblocked_page(cdp, selectors).await?;
@@ -1470,8 +1465,6 @@ pub async fn ensure_web_model_candidates(
     if candidates.is_empty() {
         return Ok(String::new());
     }
-    // A stale current label can outlive the model's quota. Verify the live menu
-    // even for the first choice, and never re-admit disabled entries on retry.
     probe_unblocked_page(cdp, selectors).await?;
     cdp.bring_to_front().await?;
     let option_states = open_model_picker_options(cdp, selectors).await?;

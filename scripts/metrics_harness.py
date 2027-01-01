@@ -89,7 +89,6 @@ def _metric_record(value: Any, allowed: frozenset[str] = ALLOWED_FIELDS) -> Metr
         for key, item in value.items()
         if key in allowed and _is_number(item)
     }
-    # Preserve legacy host input naming without mixing it with gateway wait.
     if "host_rate_limit_wait_ms" in allowed and "rate_limit_wait_ms" not in allowed:
         legacy_wait = value.get("rate_limit_wait_ms")
         if _is_number(legacy_wait):
@@ -144,7 +143,6 @@ class _Collector:
                 existing[name] = (rank, value)
 
     def _bind_alias(self, alias: Key, full: Key) -> None:
-        # A later checkpoint may reveal task_id for a previously queued item.
         previous = self.aliases.get(alias, alias)
         if previous == full:
             return
@@ -223,8 +221,6 @@ class _Collector:
                 record.setdefault("wall_total_ms", duration)
             if record or (allowed == ALLOWED_FIELDS and batch_id is not None):
                 self._put(self.batch, scope, record, (revision, 0))
-            # Primary compact items own overlapping fields. Detailed results fill
-            # gaps and add tasks not present in a truncated items preview.
             priorities = {"items": 2, "tasks": 1, "results": 0}
             for key, tasks in children:
                 self.collect_task(tasks, allowed, scope, (revision, priorities[key]))
@@ -332,8 +328,6 @@ def aggregate(
             "task": coverage(task_b, len(tasks), LAYER_B_FIELDS),
             "batch": coverage(batch_b, len(batches), LAYER_B_FIELDS),
         },
-        # Compatibility view: no double counts. Task observations win for
-        # overlapping keys, and batch-only data remains visible by fallback.
         "layer_a": {**batch_a, **task_a},
         "layer_b": {**batch_b, **task_b},
         "ignored_numeric_values": 0,

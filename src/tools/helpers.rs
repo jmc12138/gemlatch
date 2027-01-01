@@ -13,8 +13,8 @@ use crate::redact::TextKind;
 use crate::sandbox::{ReadablePath, SandboxPath};
 
 impl AgentTools {
-    /// Read-only output: redaction already happened inside the tool, before
-    /// this byte budget and before any line slicing.
+    #[doc = " Read-only output: redaction already happened inside the tool, before"]
+    #[doc = " this byte budget and before any line slicing."]
     pub(super) fn bounded_text(&self, result: ToolResult<ToolText>) -> ToolText {
         match result {
             Ok(output) => ToolText {
@@ -35,7 +35,7 @@ impl AgentTools {
         }
     }
 
-    /// Mutation output (`safe_patch`, `scoped_exec`) keeps its own redaction count.
+    #[doc = " Mutation output (`safe_patch`, `scoped_exec`) keeps its own redaction count."]
     pub(super) fn bounded_mutation_text(&self, result: ToolResult<ToolText>) -> ToolText {
         match result {
             Ok(output) => ToolText {
@@ -60,14 +60,12 @@ impl AgentTools {
         self.sandbox.display_path(path)
     }
 
-    /// Resolves a path for the read-only tools: the workspace root plus any
-    /// configured `extra_read_roots` (`@alias/rel/path` or absolute). Sensitive
-    /// filenames are refused unless `[redaction].allow_paths` exempts them.
+    #[doc = " Resolves a path for the read-only tools: the workspace root plus any"]
+    #[doc = " configured `extra_read_roots` (`@alias/rel/path` or absolute). Sensitive"]
+    #[doc = " filenames are refused unless `[redaction].allow_paths` exempts them."]
     pub(super) fn resolve_read_path(&self, input: &str) -> ToolResult<ReadablePath> {
         let unrestricted = self.sandbox.is_unrestricted();
         let raw = Path::new(input);
-        // An absolute path may legitimately have an ancestor named `target` or
-        // `dist`; reserved names are checked relative to the owning root below.
         if !raw.is_absolute() {
             reject_reserved_with_mode(raw, unrestricted)?;
         }
@@ -90,8 +88,8 @@ impl AgentTools {
         Ok(resolved)
     }
 
-    /// The root a read-only subpath belongs to: its extra read root, or the
-    /// workspace root (the walk start for paths outside both in unrestricted mode).
+    #[doc = " The root a read-only subpath belongs to: its extra read root, or the"]
+    #[doc = " workspace root (the walk start for paths outside both in unrestricted mode)."]
     pub(super) fn owning_root<'a>(
         &'a self,
         resolved: &ReadablePath,
@@ -152,8 +150,8 @@ pub(super) fn bounded(result: ToolResult<String>) -> String {
     truncate_utf8(&text, MUTATION_RESPONSE_BYTES, TRUNCATED)
 }
 
-/// Text read for line search: invalid UTF-8 is replaced lossily (line
-/// numbers are unaffected); binary files are reported like `read_text` does.
+#[doc = " Text read for line search: invalid UTF-8 is replaced lossily (line"]
+#[doc = " numbers are unaffected); binary files are reported like `read_text` does."]
 pub(super) fn read_lossy(path: &Path) -> ToolResult<Option<String>> {
     if !path.is_file() {
         return Err(problem(format!("not a regular file: {}", path.display())));

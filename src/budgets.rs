@@ -1,4 +1,4 @@
-//! Byte budgets are enforced while reading, including files that grow during a read.
+#![doc = " Byte budgets are enforced while reading, including files that grow during a read."]
 use std::{
     fs::File,
     io::{self, Read},
@@ -34,8 +34,8 @@ pub fn read_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     check_bytes(bytes.len(), limit, "record")?;
     Ok(bytes)
 }
-/// Serialize into a capped writer so an oversized value cannot allocate an
-/// unbounded duplicate string before its size is checked.
+#[doc = " Serialize into a capped writer so an oversized value cannot allocate an"]
+#[doc = " unbounded duplicate string before its size is checked."]
 pub fn encode_json(value: &impl serde::Serialize, limit: usize) -> io::Result<Vec<u8>> {
     struct Writer {
         bytes: Vec<u8>,

@@ -1,4 +1,4 @@
-//! Complete-line batch output with a machine-readable continuation footer.
+#![doc = " Complete-line batch output with a machine-readable continuation footer."]
 use std::fmt::Write;
 use std::io;
 use std::sync::Arc;
@@ -66,7 +66,6 @@ pub(crate) fn render(
     let totals = fragments.iter().map(|f| f.total).collect::<Vec<_>>();
     let mut output = String::new();
     let mut last = vec![None; fragments.len()];
-    // A checkpoint is always a complete header or source line, never partial UTF-8.
     let mut checkpoints = Vec::new();
     let mut minimum = None;
     let mut limited = false;
@@ -117,8 +116,6 @@ pub(crate) fn render(
     if !limited {
         return Ok(output);
     }
-    // Remove complete rows as necessary to reserve the entire structured footer.
-    // This includes not-yet-started files, so no requested fragment is lost.
     while let Some((length, index, row)) = checkpoints.pop() {
         if last.iter().all(Option::is_none) {
             break;

@@ -1,6 +1,6 @@
-//! Minimal pure-Rust loopback-only HTTP/1.1 client (no TLS, no external HTTP crates).
-//! Properly terminates reads by Content-Length or chunked EOF rather than waiting for peer close
-//! (Chrome's CDP HTTP server keeps HTTP/1.1 connections open even with `Connection: close`).
+#![doc = " Minimal pure-Rust loopback-only HTTP/1.1 client (no TLS, no external HTTP crates)."]
+#![doc = " Properly terminates reads by Content-Length or chunked EOF rather than waiting for peer close"]
+#![doc = " (Chrome's CDP HTTP server keeps HTTP/1.1 connections open even with `Connection: close`)."]
 use std::io;
 use std::time::Duration;
 
@@ -83,10 +83,8 @@ pub async fn request_raw(
 
 async fn read_http_response(stream: &mut TcpStream) -> Result<LocalHttpResponse, LocalHttpError> {
     let mut buf = Vec::new();
-    // Keep network scratch storage out of deeply nested async poll frames.
     let mut tmp = vec![0u8; 4096];
 
-    // 1. Read until end of HTTP headers (\r\n\r\n).
     let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
@@ -166,7 +164,6 @@ async fn read_http_response(stream: &mut TcpStream) -> Result<LocalHttpResponse,
     if is_chunked {
         let mut decoder = ChunkDecoder::default();
         let mut complete = decoder.feed(&buf[body_start..])?;
-        // No wire prefix is retained or re-decoded after the first body fragment.
         drop(buf);
         while !complete {
             let n = stream.read(&mut tmp).await?;
@@ -185,7 +182,6 @@ async fn read_http_response(stream: &mut TcpStream) -> Result<LocalHttpResponse,
         });
     }
 
-    // Fallback: read until peer closes connection.
     check_body_size(buf.len() - body_start)?;
     loop {
         let n = stream.read(&mut tmp).await?;
@@ -281,8 +277,8 @@ enum ChunkPhase {
     Done,
 }
 
-/// Each wire byte is consumed once. Only the current bounded header line and
-/// decoded payload survive between network reads.
+#[doc = " Each wire byte is consumed once. Only the current bounded header line and"]
+#[doc = " decoded payload survive between network reads."]
 #[derive(Default)]
 struct ChunkDecoder {
     phase: ChunkPhase,
@@ -589,7 +585,6 @@ mod tests {
                 body.len()
             );
             stream.write_all(resp.as_bytes()).await.unwrap();
-            // Deliberately keep socket open like Chrome's CDP HTTP server.
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
 

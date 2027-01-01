@@ -64,8 +64,8 @@ fn summarize_history(runtime: &RuntimeState) -> std::io::Result<HistorySample> {
     Ok(sample)
 }
 
-/// Respect explicit operator ceilings. Adapt only on local measured outcomes;
-/// this is not a provider quota estimate and never bypasses cooldowns.
+#[doc = " Respect explicit operator ceilings. Adapt only on local measured outcomes;"]
+#[doc = " this is not a provider quota estimate and never bypasses cooldowns."]
 pub(super) fn adaptive_policy(runtime: &RuntimeState, max_workers: usize) -> AdvicePolicy {
     let mut policy = AdvicePolicy::from_environment(max_workers);
     let Ok(sample) = summarize_history(runtime) else { return policy };
@@ -89,7 +89,6 @@ pub(super) fn adaptive_policy(runtime: &RuntimeState, max_workers: usize) -> Adv
 
 fn logical_manifest(value: &Value) -> Option<Value> {
     let encoded = value.to_string();
-    // Do not equate different redacted secrets under a common placeholder.
     if encoded.contains("[REDACTED") { return None; }
     let mut normalized = value.clone();
     let object = normalized.as_object_mut()?;
@@ -108,7 +107,7 @@ fn same_logical_work(current: &BatchCheckpoint, existing: &BatchCheckpoint) -> b
             .is_some_and(|(a,b)| a == b)
 }
 
-/// Reads only presently active checkpoints, under the gateway batch-update lock.
+#[doc = " Reads only presently active checkpoints, under the gateway batch-update lock."]
 pub(super) fn active_duplicate(runtime: &RuntimeState, candidate: &BatchCheckpoint) -> std::io::Result<Option<BatchCheckpoint>> {
     if candidate.manifest_json.as_ref().and_then(logical_manifest).is_none() {
         return Ok(None);
@@ -117,7 +116,6 @@ pub(super) fn active_duplicate(runtime: &RuntimeState, candidate: &BatchCheckpoi
         if id == candidate.batch_id { continue; }
         if let Some(existing) = runtime.batch_checkpoint(&id)? {
             if same_logical_work(candidate, &existing) {
-                // Return the compact progress record so state tokens match wait().
                 return runtime.batch_progress(&id);
             }
         }

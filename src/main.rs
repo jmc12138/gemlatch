@@ -157,7 +157,6 @@ async fn run(cli: Cli) -> AppResult<()> {
             protected_paths.push(parent.join(".runtime"));
         }
     }
-    // Safe-by-default: shell_exec, delegate, read_image, and unrestricted_fs are on only when allowlist or CLI opts in.
     let tools = AgentTools::new_with_read_options(
         &root,
         &allowlist,

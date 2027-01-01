@@ -46,31 +46,31 @@ struct AllowlistConfig {
     max_timeout_ms: u64,
     #[serde(default = "default_response_bytes")]
     max_response_bytes: usize,
-    /// Safe-by-default: unrestricted shell execution stays off unless an
-    /// operator explicitly opts in here or via the CLI `--enable-shell-exec`.
+    #[doc = " Safe-by-default: unrestricted shell execution stays off unless an"]
+    #[doc = " operator explicitly opts in here or via the CLI `--enable-shell-exec`."]
     #[serde(default)]
     allow_shell_exec: bool,
-    /// Opt-in delegation task bus tools (`get_pending_task`, `report_task_done`).
+    #[doc = " Opt-in delegation task bus tools (`get_pending_task`, `report_task_done`)."]
     #[serde(default)]
     enable_delegate: bool,
-    /// Opt-in bypass for Gemini Web Allow/Deny approval-card exits when an
-    /// external auto-allow plugin or CDP helper handles approvals.
+    #[doc = " Opt-in bypass for Gemini Web Allow/Deny approval-card exits when an"]
+    #[doc = " external auto-allow plugin or CDP helper handles approvals."]
     #[serde(default)]
     ignore_approval_cards: bool,
-    /// Opt-in unrestricted filesystem mode (cross-directory/absolute access).
+    #[doc = " Opt-in unrestricted filesystem mode (cross-directory/absolute access)."]
     #[serde(default)]
     allow_unrestricted_fs: bool,
-    /// Opt-in `read_image` MCP tool for inspecting PNG/JPEG/WebP/GIF images.
+    #[doc = " Opt-in `read_image` MCP tool for inspecting PNG/JPEG/WebP/GIF images."]
     #[serde(default)]
     allow_read_image: bool,
-    /// Optional extra read-only directories for `read_image` (array or `[extra_read_roots]` table).
+    #[doc = " Optional extra read-only directories for `read_image` (array or `[extra_read_roots]` table)."]
     #[serde(default, deserialize_with = "deserialize_extra_read_roots")]
     extra_read_roots: Vec<ReadRootSpec>,
-    /// Secret redaction of tool output and local ledgers. On by default.
+    #[doc = " Secret redaction of tool output and local ledgers. On by default."]
     #[serde(default)]
     redaction: RedactionConfig,
-    /// Code-level write fence for `safe_patch`. Both empty (the default) keeps
-    /// the v0.5.x behaviour where every workspace path is writable.
+    #[doc = " Code-level write fence for `safe_patch`. Both empty (the default) keeps"]
+    #[doc = " the v0.5.x behaviour where every workspace path is writable."]
     #[serde(default)]
     allowed_write_globs: Vec<String>,
     #[serde(default)]
@@ -132,14 +132,14 @@ struct PresetConfig {
     program: String,
     #[serde(default)]
     fixed_args: Vec<String>,
-    /// Appended after fixed_args only when the caller supplies no arguments.
+    #[doc = " Appended after fixed_args only when the caller supplies no arguments."]
     #[serde(default)]
     default_args: Vec<String>,
     allow_extra_args: Option<bool>,
     #[serde(default)]
     allowed_subcommands: Vec<String>,
     allowed_arg_pattern: Option<String>,
-    /// Operator assertion, not an OS-level sandbox. E.g. cargo check runs build.rs.
+    #[doc = " Operator assertion, not an OS-level sandbox. E.g. cargo check runs build.rs."]
     #[serde(default)]
     read_only: bool,
 }
@@ -212,8 +212,8 @@ fn default_response_bytes() -> usize {
 }
 
 impl AllowlistExecutor {
-    /// Reject an allowlist that lives inside the sandboxed workspace: `safe_patch`
-    /// could otherwise rewrite it and grant itself new commands.
+    #[doc = " Reject an allowlist that lives inside the sandboxed workspace: `safe_patch`"]
+    #[doc = " could otherwise rewrite it and grant itself new commands."]
     pub fn ensure_outside_root(
         root: impl AsRef<Path>,
         config_path: impl AsRef<Path>,
@@ -226,12 +226,12 @@ impl AllowlistExecutor {
         Ok(())
     }
 
-    /// Missing files, malformed patterns and shell presets are all startup errors.
+    #[doc = " Missing files, malformed patterns and shell presets are all startup errors."]
     pub fn load(root: impl AsRef<Path>, config_path: impl AsRef<Path>) -> Result<Self, ExecError> {
         Self::load_with_unrestricted(root, config_path, false)
     }
 
-    /// Load allowlist with optional CLI `--unrestricted-fs` override.
+    #[doc = " Load allowlist with optional CLI `--unrestricted-fs` override."]
     pub fn load_with_unrestricted(
         root: impl AsRef<Path>,
         config_path: impl AsRef<Path>,
@@ -250,7 +250,6 @@ impl AllowlistExecutor {
                 "positive limits and at least one preset are required".into(),
             ));
         }
-        // Invalid fence patterns and redaction rules are startup errors.
         let write_fence = WriteFence::new(config.allowed_write_globs, config.forbidden_paths)
             .map_err(|error| ExecError::InvalidConfig(error.to_string()))?;
         let redactor = Redactor::new(&config.redaction, Some(root.as_ref()))
@@ -279,9 +278,6 @@ impl AllowlistExecutor {
                 config,
                 arg_pattern,
             };
-            // Validate the complete default invocation through the same argument,
-            // subcommand and read-only restrictions as explicit calls. Presets
-            // without fixed/default args may still require caller arguments.
             if !preset.config.fixed_args.is_empty() || !preset.config.default_args.is_empty() {
                 let mut default_invocation = preset.config.fixed_args.clone();
                 default_invocation.extend_from_slice(&preset.config.default_args);
@@ -311,7 +307,7 @@ impl AllowlistExecutor {
         self.max_response_bytes
     }
 
-    /// Redaction settings from `[redaction]` in allowlist.toml.
+    #[doc = " Redaction settings from `[redaction]` in allowlist.toml."]
     pub fn redaction_config(&self) -> &RedactionConfig {
         &self.redaction
     }
@@ -324,38 +320,38 @@ impl AllowlistExecutor {
         self.cargo_target_dir = directory;
     }
 
-    /// Static `safe_patch` write fence from allowlist.toml.
+    #[doc = " Static `safe_patch` write fence from allowlist.toml."]
     pub fn write_fence(&self) -> WriteFence {
         self.write_fence.clone()
     }
 
-    /// Whether unrestricted shell execution was explicitly allowed by the
-    /// operator's allowlist configuration. Defaults to false.
+    #[doc = " Whether unrestricted shell execution was explicitly allowed by the"]
+    #[doc = " operator's allowlist configuration. Defaults to false."]
     pub fn allow_shell_exec(&self) -> bool {
         self.allow_shell_exec
     }
 
-    /// Whether delegation task bus tools were explicitly allowed in allowlist.toml.
+    #[doc = " Whether delegation task bus tools were explicitly allowed in allowlist.toml."]
     pub fn enable_delegate(&self) -> bool {
         self.enable_delegate
     }
 
-    /// Whether Allow/Deny approval cards should be ignored by delegation workers.
+    #[doc = " Whether Allow/Deny approval cards should be ignored by delegation workers."]
     pub fn ignore_approval_cards(&self) -> bool {
         self.ignore_approval_cards
     }
 
-    /// Whether unrestricted filesystem mode was enabled in allowlist.toml.
+    #[doc = " Whether unrestricted filesystem mode was enabled in allowlist.toml."]
     pub fn allow_unrestricted_fs(&self) -> bool {
         self.allow_unrestricted_fs
     }
 
-    /// Whether `read_image` was explicitly enabled in allowlist.toml.
+    #[doc = " Whether `read_image` was explicitly enabled in allowlist.toml."]
     pub fn allow_read_image(&self) -> bool {
         self.allow_read_image
     }
 
-    /// Extra read-only root specs configured in allowlist.toml.
+    #[doc = " Extra read-only root specs configured in allowlist.toml."]
     pub fn extra_read_roots(&self) -> &[ReadRootSpec] {
         &self.extra_read_roots
     }
@@ -364,8 +360,8 @@ impl AllowlistExecutor {
         self.prepare(preset, args).map(|_| ())
     }
 
-    /// Verify-on-write must be explicitly authorized as read-only, and callable
-    /// without any arguments supplied by the model.
+    #[doc = " Verify-on-write must be explicitly authorized as read-only, and callable"]
+    #[doc = " without any arguments supplied by the model."]
     pub fn validate_verify(&self, name: &str) -> Result<(), ExecError> {
         self.validate_readonly(name, &[])
     }
@@ -393,9 +389,6 @@ impl AllowlistExecutor {
             return None;
         }
         let (_, final_args) = self.prepare(name, args).ok()?;
-        // read_only is an operator assertion, not an input declaration. Cargo/build
-        // scripts, custom binaries, and arbitrary git commands may see inputs that
-        // cannot be fingerprinted here. Re-run them on every verification.
         if preset.config.program != "git" || final_args != ["status", "--short"] {
             return None;
         }
@@ -549,7 +542,6 @@ impl AllowlistExecutor {
             final_args.extend_from_slice(args);
         }
         validate_final_args(preset, &final_args)?;
-        // Never invoke git's external diff/text conversion helpers.
         if program_name(&preset.config.program) == "git"
             && matches!(final_args.first().map(String::as_str), Some("diff" | "log"))
         {
@@ -775,7 +767,6 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::tempdir;
 
-    // Tests keep the allowlist outside the sandbox root, as the loader now enforces.
     fn config(source: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let temp = tempdir().unwrap();
         let root = temp.path().join("root");
@@ -815,7 +806,6 @@ mod tests {
             AllowlistExecutor::load(&root, &inside),
             Err(ExecError::AllowlistInsideRoot(_))
         ));
-        // The root itself is canonicalized, so a non-canonical --root is not a bypass.
         let non_canonical_root = root.join("nested").join("..");
         assert!(AllowlistExecutor::load(non_canonical_root, &inside).is_err());
         let outside = temp.path().join("allowlist.toml");
@@ -986,7 +976,6 @@ mod tests {
                 .validate("git_any", &["-C".into(), "..".into(), "status".into()])
                 .is_err()
         );
-        // The opt-in example file contains only writable presets.
         assert!(executor.validate_verify("cargo_any").is_err());
         assert!(executor.validate_verify("git_any").is_err());
         assert!(executor.validate("cargo_any", &[]).is_ok());

@@ -39,8 +39,6 @@ impl AgentTools {
         if let Some(preset) = &args.verify {
             self.executor.validate_verify(preset)?;
         }
-        // No await inside preflight/commit: dropping a cancelled MCP future
-        // cannot strand a partially applied batch between rename operations.
         let task_fence = self.task_fence(&scope)?;
         let mut fences = vec![&self.fence];
         if let Some(fence) = &task_fence {
@@ -145,7 +143,6 @@ impl AgentTools {
             || "[NO CHANGES]\n".to_owned(),
             |id| format!("[SNAPSHOT] {id}\n"),
         );
-        // Verification must remain visible even if a unified diff exceeds 32KiB.
         let (suffix, hits) = self.redactor.redact_counted(TextKind::Output, &suffix);
         redacted += hits;
         let suffix = truncate_utf8(&suffix, 20 * 1024, "\n[verification output truncated]");
@@ -171,8 +168,6 @@ impl AgentTools {
         }
         let mut files: Vec<PreparedFile> = Vec::new();
         let mut indices = BTreeMap::new();
-        // Phase 1: all counts and paths are checked in memory, sequentially for
-        // edits to the same file. No snapshots/temp files/ledger writes here.
         for edit in edits {
             if cancel.is_cancelled() {
                 return Err(problem("patch cancelled; no files changed"));
@@ -371,7 +366,6 @@ impl AgentTools {
                     .context_radius(3)
                     .header(&old_header, &format!("b/{}", file.relative))
                     .to_string();
-                // Redact complete files before clipping to preserve multi-line matches.
                 let (diff, hits) = self.redactor.redact_diff(&diff);
                 response.redacted += hits;
                 if response.text.len() <= MUTATION_RESPONSE_BYTES {
@@ -529,7 +523,6 @@ impl AgentTools {
                     .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))
             },
             || {
-                // A failed or interrupted recovery may still have changed files.
                 self.ledger
                     .lock()
                     .map_err(poisoned)?
@@ -540,8 +533,6 @@ impl AgentTools {
         if report.status != "restored" {
             let mut receipt = serde_json::to_value(&report)?;
             let total_files = report.files.len();
-            // Keep a valid JSON receipt even for large restores. The durable
-            // journal carries the full list and is named before the inline list.
             while serde_json::to_vec(&receipt)?.len() > 24 * 1024 {
                 let files = receipt["files"].as_array_mut().expect("restore files");
                 if files.is_empty() {

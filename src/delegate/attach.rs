@@ -349,7 +349,6 @@ mod tests {
             control.join(".runtime"),
         ];
 
-        // Default policy: outside file rejected.
         let default_policy = AttachmentPolicy {
             workspace_root: root.clone(),
             read_roots: vec![],
@@ -364,7 +363,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind, DelegateErrorKind::LocalError);
 
-        // Even with unrestricted_fs=true, sensitive filenames are blocked unless attach_any=true.
         let unrestricted_policy = AttachmentPolicy {
             unrestricted_fs: true,
             ..default_policy.clone()
@@ -376,7 +374,6 @@ mod tests {
             assert!(err.message.contains("--attach-any"), "{}", err.message);
         }
 
-        // With attach_any=true: outside files and sensitive files are allowed.
         let any_policy = AttachmentPolicy {
             attach_any: true,
             ..default_policy.clone()
@@ -395,7 +392,6 @@ mod tests {
             );
         }
 
-        // Protected gateway control files are NEVER attachable, even with attach_any=true.
         for prot in [&allowlist, &secret, &mcp_url, &runtime_file] {
             let err = resolve_and_validate_attachments(
                 &[prot.to_string_lossy().into_owned()],

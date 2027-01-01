@@ -359,7 +359,7 @@ async fn idle_tab_input_is_empty(cdp: &CdpClient, selectors: &DomSelectors) -> b
         .unwrap_or(false)
 }
 
-/// Count only actual Gemini conversation/landing tabs, not other websites or the usage page.
+#[doc = " Count only actual Gemini conversation/landing tabs, not other websites or the usage page."]
 const DEFAULT_GEMINI_CHAT_TAB_LIMIT: usize = 4;
 
 fn parse_gemini_chat_tab_limit(value: Option<&str>) -> usize {
@@ -389,7 +389,7 @@ fn check_gemini_tab_budget(live: &[CdpTarget]) -> Result<(), String> {
     Ok(())
 }
 
-/// Only an explicitly dedicated browser may adopt idle existing Gemini pages.
+#[doc = " Only an explicitly dedicated browser may adopt idle existing Gemini pages."]
 pub(super) fn dedicated_browser_pool() -> bool {
     std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v| v == "1")
 }
@@ -407,7 +407,7 @@ fn pool_fresh(probe: &PageProbe) -> bool {
         && probe.last_user_task_id.is_none()
 }
 
-/// Preserve the account-selector segment when clearing the conversation.
+#[doc = " Preserve the account-selector segment when clearing the conversation."]
 fn pool_landing_url(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://gemini.google.com/")?;
     let path = rest.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
@@ -431,10 +431,10 @@ fn finished_tab_is_safe_to_recycle(
         && pool_idle(probe)
 }
 
-/// Validate existing managed conversation against the prior exact successful
-/// task and persisted report. An unowned conversation in a dedicated browser
-/// is eligible only if it has no task marker (or that marker is independently
-/// proven completed). Never reclaim a task with an unsettled/unknown state.
+#[doc = " Validate existing managed conversation against the prior exact successful"]
+#[doc = " task and persisted report. An unowned conversation in a dedicated browser"]
+#[doc = " is eligible only if it has no task marker (or that marker is independently"]
+#[doc = " proven completed). Never reclaim a task with an unsettled/unknown state."]
 fn prior_report_matches(v: &Value, task_id: &str, target_id: &str, url: &str) -> bool {
     let r = &v["delegate_report"];
     v["task"]["task_id"].as_str() == Some(task_id)
@@ -459,8 +459,6 @@ async fn prior_conversation_is_reusable(
     if recorded.is_some() && marker.is_some() && recorded != marker {
         return false;
     }
-    // Unowned after an explicit dedicated-browser opt-in: no task marker means
-    // this is an idle existing chat, not an unfinished managed conversation.
     let Some(id) = recorded.or(marker) else { return true; };
     if validate_task_id(id).is_err() { return false; }
     let Ok(v) = get_json::<Value>(gateway_port, &format!("/local/tasks/{id}"), Duration::from_secs(5)).await
@@ -478,7 +476,6 @@ fn pool_human_pause(probe: &PageProbe) -> Option<&'static str> {
 
 fn cleanup_selectors(selectors: &DomSelectors) -> DomSelectors {
     let mut strict = selectors.clone();
-    // Dispatch settings must never hide permissions from a tab navigation.
     strict.ignore_approval_cards = false;
     for selector in DomSelectors::default().approval_button {
         if !strict.approval_button.contains(&selector) {
@@ -488,8 +485,8 @@ fn cleanup_selectors(selectors: &DomSelectors) -> DomSelectors {
     strict
 }
 
-/// Recycle only the exact terminal owned conversation, retaining the Chrome
-/// page and its chat history. Wait for UI to settle after a durable report.
+#[doc = " Recycle only the exact terminal owned conversation, retaining the Chrome"]
+#[doc = " page and its chat history. Wait for UI to settle after a durable report."]
 pub(super) async fn recycle_finished_owned_tab(
     cdp_port: u16,
     target_id: &str,
@@ -511,7 +508,6 @@ pub(super) async fn recycle_finished_owned_tab(
             let Some(ws) = tab.web_socket_debugger_url.as_deref() else { return false; };
             let Ok(cdp) = CdpClient::connect(ws, Duration::from_secs(5)).await else { return false; };
             let Ok(probe) = probe_page(&cdp, &strict).await else { return false; };
-            // Never navigate an uncertain, changed or human-blocked conversation.
             if !gemini_tab_urls_match(&probe.url, expected_url)
                 || probe.login_redirect || probe.captcha_required || probe.rate_limited
                 || probe.approval_card_visible || !probe.input_empty {
@@ -533,7 +529,6 @@ pub(super) async fn recycle_finished_owned_tab(
                 }
                 return false;
             }
-            // report_task_done can complete before Gemini finishes its final UI turn.
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         false
@@ -629,9 +624,9 @@ mod tab_lifecycle_tests {
 }
 
 
-/// Operator-configured five long-lived conversations: one read-only Lead and
-/// four execution lanes. The file stores only exact Gemini conversation
-/// identity (no query, auth or challenge data) and the last task receipt.
+#[doc = " Operator-configured five long-lived conversations: one read-only Lead and"]
+#[doc = " four execution lanes. The file stores only exact Gemini conversation"]
+#[doc = " identity (no query, auth or challenge data) and the last task receipt."]
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FixedLane {role:String,target_id:String,#[serde(default)]chat:Option<String>,#[serde(default)]last_task_id:Option<String>,#[serde(default)]receipt:Option<FixedReceipt>,#[serde(default)]pending_task_id:Option<String>,#[serde(default)]opening:bool}
@@ -817,15 +812,15 @@ fn surplus_identity_clear(pool:&FixedLanePool,t:&CdpTarget,p:&PageProbe)->bool{
     fixed_app_target(t)&&pool_idle(p)&&gemini_tab_urls_match(&p.url,&t.url)
         &&!pool.lanes.iter().any(|l|l.target_id==t.id||l.pending_task_id.as_ref().is_some_and(|pending|p.last_user_task_id.as_ref()==Some(pending)))
 }
-/// A gateway-created blank landing has no task to finalize. It is eligible
-/// only when its durable origin explicitly has neither task nor batch, exact
-/// target/port match, and the live page proves it has never sent a message.
+#[doc = " A gateway-created blank landing has no task to finalize. It is eligible"]
+#[doc = " only when its durable origin explicitly has neither task nor batch, exact"]
+#[doc = " target/port match, and the live page proves it has never sent a message."]
 fn managed_never_dispatched(origin:&ManagedTabOrigin,cdp_port:u16,t:&CdpTarget,p:&PageProbe)->bool{
     origin.cdp_port==cdp_port&&origin.target_id==t.id&&origin.task_id.is_none()&&origin.batch_id.is_none()&&pool_fresh(p)&&gemini_tab_urls_match(&p.url,&t.url)
 }
 async fn surplus_owner_settled(gateway_port:u16,cdp_port:u16,t:&CdpTarget,p:&PageProbe)->bool{
     match managed_tab_origin(cdp_port,&t.id){
-        Ok(None)=>p.last_user_task_id.is_none(), // user authorized closing spare normal idle Gemini pages
+        Ok(None)=>p.last_user_task_id.is_none(),
         Ok(Some(origin)) if origin.task_id.is_none()=>managed_never_dispatched(&origin,cdp_port,t,p),
         Ok(Some(_))=>bootstrap_prior(gateway_port,cdp_port,t,p).await.is_some(),
         Err(_)=>false,
@@ -839,9 +834,9 @@ fn adopt_vacant(pool:&mut FixedLanePool,lane:FixedLane)->bool{
 fn lane_live(l:&FixedLane,t:&CdpTarget)->bool{
     fixed_app_target(t)&&t.id==l.target_id&&l.chat.as_ref().is_none_or(|chat|fixed_chat_identity(&t.url).as_ref()==Some(chat))
 }
-/// Caller holds cross-process UI guard; no prompt is sent. Surplus closing is
-/// startup/explicit idle preparation only and never touches non-Gemini tabs,
-/// historical records, drafts, generating pages or human/action gates.
+#[doc = " Caller holds cross-process UI guard; no prompt is sent. Surplus closing is"]
+#[doc = " startup/explicit idle preparation only and never touches non-Gemini tabs,"]
+#[doc = " historical records, drafts, generating pages or human/action gates."]
 async fn ensure_fixed_pool_step(gateway_port:u16,cdp_port:u16,selectors:&DomSelectors,live:&[CdpTarget],cleanup:bool)->Result<Option<(PathBuf,FixedLanePool)>,String>{
     let (path,mut pool)=load_or_initialize_fixed_lanes()?;
     if let Some(intent)=pool.open_attempt.clone(){
@@ -885,7 +880,6 @@ async fn ensure_fixed_pool_step(gateway_port:u16,cdp_port:u16,selectors:&DomSele
         if !pool.lanes.iter().any(|l|lane_live(l,t))&&pool_idle(&p)&&gemini_tab_urls_match(&p.url,&t.url)
             &&!super::cdp_lease::tab_lease_record_present(cdp_port,&t.id){candidates.push((*t,p));}
     }
-    // Adopt verified existing role-affiliated conversations before blank pages.
     for (t,p) in &candidates{
         if let Some(lane)=bootstrap_prior(gateway_port,cdp_port,t,p).await{changed|=adopt_vacant(&mut pool,lane);}
     }
@@ -897,13 +891,9 @@ async fn ensure_fixed_pool_step(gateway_port:u16,cdp_port:u16,selectors:&DomSele
     }
     if changed{save_fixed_lanes(&path,&pool)?;}
     let remaining=pool.lanes.iter().position(|l|!apps.iter().any(|t|lane_live(l,t)));
-    // Close one surplus confirmed-idle app page at a time. Recheck lease and
-    // fresh page state immediately before closing; never close a selected lane.
     if cleanup&&(apps.len()>5||remaining.is_some()&&apps.len()>=5){
         for (t,p) in &candidates{
             if !surplus_identity_clear(&pool,t,p)||!surplus_owner_settled(gateway_port,cdp_port,t,p).await{continue;}
-            // Hold the same exclusive target lease as dispatch/explicit close.
-            // Check ownership and live state again with both guards held.
             let Some(_lease)=CdpTargetLease::try_acquire(cdp_port,&t.id,"t_c1ea0000",None,300).map_err(|_|"cannot acquire surplus Gemini lease")?else{continue;};
             let refreshed=list_targets(cdp_port,Duration::from_secs(5)).await.map_err(|_|"surplus tab refresh failed")?;
             let Some(current)=refreshed.iter().find(|v|v.id==t.id)else{return Ok(None);};
@@ -975,8 +965,6 @@ async fn select_fixed_lane(gateway_port:u16,cdp_port:u16,batch_id:Option<&str>,p
             if tokio::time::Instant::now()>=deadline{return Err("fixed Gemini pool initialization still pending; no prompt sent".into());}
             tokio::time::sleep(Duration::from_millis(350)).await;continue;
         };
-        // Preflight all designated live lanes; a human gate is never a reason
-        // to select another slot. Unrelated extra browser tabs are not adopted.
         let mut candidates=vec![];let mut used=std::collections::BTreeSet::new();
         for (idx,lane) in pool.lanes.iter().enumerate(){
             let others=pool.lanes.iter().enumerate().filter(|(n,_)|*n!=idx).map(|(_,l)|l.target_id.clone()).collect();
@@ -993,13 +981,8 @@ async fn select_fixed_lane(gateway_port:u16,cdp_port:u16,batch_id:Option<&str>,p
                 candidates.push((idx,t.clone(),probe));
             }
         }
-        // Prior conversation preference within the correct role, otherwise
-        // prefer any verified existing conversation over first-use landing.
         candidates.sort_by_key(|(_,t,_)|(!preferred.is_some_and(|u|fixed_chat_identity(u).is_some()&&fixed_chat_identity(u)==fixed_chat_identity(&t.url)),!is_specific_gemini_chat_url(&t.url)));
         for (idx,t,probe) in candidates{
-            // A worker can disappear after the gateway finishes the report but before
-            // it seals the lane. Reconcile only an authoritative, fully finalized
-            // managed report, tied to the exact pending task and live page marker.
             if let Some(pid)=pool.lanes[idx].pending_task_id.clone(){
                 if let Ok(v)=get_json::<Value>(gateway_port,&format!("/local/tasks/{pid}"),Duration::from_secs(5)).await{
                     let report=&v["delegate_report"];
@@ -1024,14 +1007,9 @@ async fn select_fixed_lane(gateway_port:u16,cdp_port:u16,batch_id:Option<&str>,p
             let prior_verified=if let Some(chat)=&specific{
                 let Some(pid)=prior.as_deref() else{continue;};
                 if validate_task_id(pid).is_err(){continue;}
-                // Only reuse exact previously recorded task conversation, or
-                // operator-authorized exact corrective continuation of a
-                // terminal business needs_input. No unknown user prompts.
                 let origin=managed_tab_origin(cdp_port,&t.id).ok().flatten();
                 if lane.last_task_id.as_deref()!=Some(pid)&&origin.as_ref().and_then(|v|v.task_id.as_deref())!=Some(pid){continue;}
                 if lane.chat.as_ref().is_some_and(|c|c!=chat){continue;}
-                // A durable receipt, not an evictable TaskBus history entry,
-                // is authoritative for previously bound conversations.
                 if receipt.is_none(){
                     let Ok(v)=get_json::<Value>(gateway_port,&format!("/local/tasks/{pid}"),Duration::from_secs(5)).await else{continue;};
                     let Some(p)=v["delegate_report"]["report_path"].as_str()else{continue;};
@@ -1075,7 +1053,6 @@ mod fixed_lane_tests{
                 let lane=&mut pool.lanes[slot];lane.pending_task_id=Some(task.clone());
                 assert!(settle_lane_receipt(lane,"task_wrong",&chat,path.to_str().unwrap()).is_err());
                 fs::write(&path,serde_json::to_vec(&report).unwrap()).unwrap();
-                // Before finalization the prior receipt must remain authoritative.
                 assert_eq!(lane.last_task_id.is_none(),wave==0);
                 report["artifact_status"]=serde_json::json!("verified");report["commit_sha"]=serde_json::json!("finalized");
                 fs::write(&path,serde_json::to_vec(&report).unwrap()).unwrap();
@@ -1184,9 +1161,6 @@ pub(super) async fn select_or_open_leased_tab(
                 "target tab matching --tab-url is currently leased by another active worker".into(),
             );
         }
-        // An explicit operator continuation is a preference in the dedicated
-        // browser pool, not a requirement to resurrect a closed conversation.
-        // No change for an arbitrary explicit CLI --tab-url request.
         if prefer_existing_pool_if_missing && dedicated_browser_pool() {
             existing_only_fallback=true;
         } else {
@@ -1203,7 +1177,6 @@ pub(super) async fn select_or_open_leased_tab(
                 .copied()
                 .filter(|tab| gemini_tab_urls_match(&tab.url, &sess.chat_url))
                 .collect();
-            // A target id is only a preference among tabs with the correct conversation.
             matches.sort_by_key(|tab| tab.id != sess.target_id);
             for found in matches {
                 matched_any = true;
@@ -1218,12 +1191,8 @@ pub(super) async fn select_or_open_leased_tab(
             return Err("target tab for --continue is currently leased by another active worker".into());
         }
         if let Some(sess) = session.filter(|s| is_specific_gemini_chat_url(&s.chat_url)) {
-            // A completed task's owned tab may have been reclaimed. Reopening its saved
-            // conversation preserves the original chat and the explicit --continue request.
             let _ui_guard = CdpUiDispatchGuard::acquire(cdp_port, ui_lock_timeout).await
                 .map_err(|e| format!("failed to acquire CDP UI dispatch lock: {e}"))?;
-            // Re-read under the guard: another worker may have reopened this
-            // conversation since our original target snapshot.
             let live = list_targets(cdp_port, Duration::from_secs(5)).await
                 .map_err(|e| format!("cannot refresh saved Gemini conversation: {e}"))?;
             let mut live_matches: Vec<_> = live.iter().filter(|tab|
@@ -1257,8 +1226,6 @@ pub(super) async fn select_or_open_leased_tab(
         }
         return Err("no saved Gemini session conversation found for --continue; start a fresh chat with --new-chat".into());
     }
-    // Dedicated mode allows explicit adoption of verified idle existing
-    // Gemini chats. Always prefer a landing page, then a safe old conversation.
     let dedicated = dedicated_browser_pool();
     let deadline = tokio::time::Instant::now() + slot_wait_timeout;
     let hydration_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1269,9 +1236,6 @@ pub(super) async fn select_or_open_leased_tab(
             .map_err(|e| format!("cannot refresh Gemini tabs: {e}"))?;
         let strict = cleanup_selectors(selectors);
         if existing_only_fallback {
-            // A missing old chat is different from a human gate. Never route
-            // this recovery around an authentication, approval or rate-limit
-            // block elsewhere in the dedicated pool, and do not open a tab.
             if live.iter().any(|t|t.target_type=="page"
                 && managed_tab_origin(cdp_port,&t.id).ok().flatten().is_some()
                 && (t.url.contains("accounts.google.com/")||t.url.contains("/sorry/"))) {
@@ -1310,8 +1274,6 @@ pub(super) async fn select_or_open_leased_tab(
             }
             if pool_fresh(&probe) && gemini_tab_urls_match(&probe.url, &candidate.url)
                 && idle_tab_input_is_empty(&cdp, &strict).await {
-                // Explicit dedicated opt-in is the only way to adopt a preexisting
-                // unowned page. The lease and strict live proof are held.
                 if origin.is_none() {
                     remember_managed_tab(cdp_port, &candidate.id, Some(task_id), batch_id, true)
                         .map_err(|e| format!("could not record dedicated pool adoption: {e}"))?;
@@ -1327,8 +1289,6 @@ pub(super) async fn select_or_open_leased_tab(
             let Some(landing) = pool_landing_url(&candidate.url) else { continue; };
             let Ok(nav) = cdp.navigate(&landing).await else { continue; };
             if nav.get("errorText").and_then(Value::as_str).is_some_and(|v| !v.is_empty()) { continue; }
-            // Do not send into a stale/old conversation. Wait for the same target
-            // to return to the correct account's landing and an empty composer.
             for _ in 0..10 {
                 let Ok(refreshed) = list_targets(cdp_port, Duration::from_secs(5)).await else { break; };
                 let Some(tab) = refreshed.into_iter().find(|t| t.id == candidate.id
@@ -1348,7 +1308,6 @@ pub(super) async fn select_or_open_leased_tab(
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
-        // Never use a new window to get around a managed page's security challenge.
         if dedicated && (human_block.is_some() || live.iter().any(|t| t.target_type=="page"
             && managed_tab_origin(cdp_port, &t.id).ok().flatten().is_some()
             && (t.url.contains("accounts.google.com/") || t.url.contains("/sorry/")))) {
@@ -1369,8 +1328,6 @@ pub(super) async fn select_or_open_leased_tab(
                 if t.target_type=="page" && !is_fresh_gemini_app_url(&t.url)
                     && !is_specific_gemini_chat_url(&t.url)
                     && managed_tab_origin(cdp_port, &t.id).ok().flatten().is_some() {
-                    // Budget only: count redirected managed slots, never treat
-                    // their real URL as a Gemini page for navigation or dispatch.
                     t.url = GEMINI_APP_URL.to_owned();
                 }
             }
@@ -1383,13 +1340,10 @@ pub(super) async fn select_or_open_leased_tab(
                 match CdpTargetLease::try_acquire(cdp_port, &tab.id, task_id, batch_id, ttl_sec) {
                     Ok(Some(lease)) => return Ok((tab, false, true, lease)),
                     Ok(None) => {},
-                    // Keep the page on lease errors rather than closing the last Chrome page.
                     Err(err) => return Err(format!("failed to lease newly opened Gemini tab: {err}")),
                 }
             }
             Err(capacity) => {
-                // An existing managed landing may still be hydrating or another
-                // worker may be recycling its leased page. Do not open another.
                 let may_become_available = live.iter().any(|t| t.target_type == "page"
                     && (dedicated || super::cdp_lease::managed_tab_origin(cdp_port, &t.id).ok().flatten().is_some())
                     && (is_fresh_gemini_app_url(&t.url)
@@ -1563,7 +1517,6 @@ pub(super) fn save_session_for_task(
     let path = task_session_path(root, task_id)?;
     let parent = path.parent().ok_or_else(|| "missing parent".to_owned())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    // Re-check after create_dir_all in case a component was replaced.
     let path = task_session_path(root, task_id)?;
     let mut temp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     temp.write_all(&serde_json::to_vec_pretty(session).map_err(|e| e.to_string())?)

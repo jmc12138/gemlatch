@@ -34,7 +34,6 @@ impl<'a> Parser<'a> {
                 }
             }
             token.line = line;
-            // Include literal contents in line counting before the next token.
             at = token.start;
         }
         let mut mates = vec![tokens.len(); tokens.len()];
@@ -139,9 +138,6 @@ impl<'a> Parser<'a> {
         if self.declaration_start(i) {
             return true;
         }
-        // ASI must not append the next ordinary expression to a type alias.
-        // Conversely, calls, indexing, type continuations and binary operators
-        // can continue on the next line. Tagged templates can do so as well.
         if self.tokens[i].kind == Kind::Literal {
             return !self.text(i).starts_with('`');
         }
@@ -217,8 +213,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Balanced generic parameters/arguments; braces inside type constraints
-    /// are types, never declaration bodies. `=>` is a separate token.
+    #[doc = " Balanced generic parameters/arguments; braces inside type constraints"]
+    #[doc = " are types, never declaration bodies. `=>` is a separate token."]
     pub(super) fn angle_end(&self, start: usize, limit: usize) -> Option<usize> {
         if self.text(start) != "<" {
             return None;
@@ -365,8 +361,8 @@ impl<'a> Parser<'a> {
         None
     }
 
-    /// Find a body/arrow after a return type without mistaking an object type
-    /// (including union, conditional and function return types) for a body.
+    #[doc = " Find a body/arrow after a return type without mistaking an object type"]
+    #[doc = " (including union, conditional and function return types) for a body."]
     pub(super) fn type_end(
         &self,
         mut i: usize,
@@ -393,8 +389,6 @@ impl<'a> Parser<'a> {
                 }
                 "(" => {
                     let end = self.after_group(i, limit);
-                    // In an arrow's return annotation a top-level function type
-                    // can itself have =>. Parenthesized unions are not params.
                     let function_params = generic_function
                         || end == i + 2
                         || (i + 1..end.saturating_sub(1))

@@ -142,8 +142,6 @@ pub(super) async fn summarize(
     match tokio::time::timeout_at(deadline, collect).await {
         Ok(Ok(summary)) => summary,
         _ => {
-            // Individual child processes have the same deadline; a dropped
-            // summary never extends the text tool's overall response budget.
             if timeout_cancel.is_cancelled() {
                 String::new()
             } else {

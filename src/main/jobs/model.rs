@@ -1,4 +1,4 @@
-//! Validated Managed Lead plans and immutable output metadata.
+#![doc = " Validated Managed Lead plans and immutable output metadata."]
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::{Path, PathBuf}, fs, io::{Read, Seek, SeekFrom}};
@@ -9,7 +9,6 @@ pub(super) const MAX_ROUNDS: u32 = 128;
 pub(super) const MAX_TASK_TIMEOUT_SEC:u64=43_200;
 pub(super) const WHOLE_QUEUE_LIMIT:usize=12;
 pub(super) const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
-// Plans are durable structured data, not the host or worker prompt budget.
 pub(super) const MAX_PLAN_BYTES: usize = 256 * 1024;
 pub(super) const MAX_PROMPT_BYTES: usize = 24 * 1024;
 
@@ -66,9 +65,6 @@ pub(super) fn parse_json<T:serde::de::DeserializeOwned>(text:&str)->Res<T>{
     match serde_json::from_str(inner) {
         Ok(v) => Ok(v),
         Err(original) => {
-            // Some rendered Gemini replies include literal LF/CR/tab inside
-            // otherwise intact JSON strings, or raw backslashes in file paths.
-            // Preserve original characters; never infer content or alter structure.
             let (normalized, changed) = normalize_literal_json_string_escapes(inner);
             if changed {
                 if let Ok(v) = serde_json::from_str(&normalized) { return Ok(v); }
@@ -91,10 +87,6 @@ fn normalize_literal_json_string_escapes(input: &str) -> (String, bool) {
         }
         if escaped {
             escaped = false;
-            // Preserve legal JSON escapes verbatim. A non-JSON escape in a
-            // quoted string can only be represented losslessly as a literal
-            // backslash followed by its original character (e.g. D:\jmc).
-            // Strict deserialization and plan/review scope checks still run.
             if !matches!(ch, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') {
                 out.push('\\');
                 changed = true;
@@ -217,9 +209,9 @@ pub(super) fn wave(p:&Plan,done:&BTreeSet<String>,cap:usize)->Vec<Task>{
     }
     out
 }
-/// Whole-task policy keeps a ready backlog, not batches of exactly four.
- /// Parent/child path conflicts (including read-only directory contexts) are
- /// real dependencies; only independently publishable units share a queue.
+#[doc = " Whole-task policy keeps a ready backlog, not batches of exactly four."]
+ #[doc = " Parent/child path conflicts (including read-only directory contexts) are"]
+ #[doc = " real dependencies; only independently publishable units share a queue."]
  fn overlaps(a:&str,b:&str)->bool{
     let a=a.to_lowercase();let b=b.to_lowercase();
     a==b||a.strip_prefix(&b).is_some_and(|s|s.starts_with('/'))||b.strip_prefix(&a).is_some_and(|s|s.starts_with('/'))
@@ -265,7 +257,6 @@ pub(super) fn artifact(root:&Path,path:&str)->Res<Artifact>{
         let tail_len=m.len().min(4096);reader.seek(SeekFrom::End(-(tail_len as i64))).map_err(|e|e.to_string())?;
         let mut tail=vec![];reader.read_to_end(&mut tail).map_err(|e|e.to_string())?;
         if !tail.windows(5).any(|w|w==b"%%EOF"){return Err(format!("PDF EOF missing: {path}"));}
-        // pdfinfo performs an independent parser check if installed. Fail closed if unavailable.
         let mut output=tempfile::tempfile().map_err(|e|e.to_string())?;
         let mut cmd=std::process::Command::new("pdfinfo");
         cmd.arg(gemlatch::sandbox::strip_verbatim_prefix(&f)).stdout(output.try_clone().map_err(|e|e.to_string())?).stderr(std::process::Stdio::null());

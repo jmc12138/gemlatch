@@ -1,9 +1,9 @@
-//! Code-level write fence for `safe_patch`.
-//!
-//! The fence is matched against the workspace-relative path of every file a
-//! patch would create or modify. It only constrains `safe_patch`: it is not an
-//! OS sandbox, and `scoped_exec`, `shell_exec` and acceptance commands are not
-//! limited by it.
+#![doc = " Code-level write fence for `safe_patch`."]
+#![doc = ""]
+#![doc = " The fence is matched against the workspace-relative path of every file a"]
+#![doc = " patch would create or modify. It only constrains `safe_patch`: it is not an"]
+#![doc = " OS sandbox, and `scoped_exec`, `shell_exec` and acceptance commands are not"]
+#![doc = " limited by it."]
 
 use globset::GlobBuilder;
 
@@ -39,8 +39,8 @@ struct Pattern {
     matcher: globset::GlobMatcher,
 }
 
-/// One layer of the fence. The allowlist supplies the static layer; a
-/// delegated task may add a second, stricter layer for its own lifetime.
+#[doc = " One layer of the fence. The allowlist supplies the static layer; a"]
+#[doc = " delegated task may add a second, stricter layer for its own lifetime."]
 #[derive(Clone, Debug, Default)]
 pub struct WriteFence {
     patterns: Vec<Pattern>,
@@ -59,9 +59,7 @@ impl WriteFence {
                 });
             }
             let regex = GlobBuilder::new(&raw)
-                // `*` must never cross a path separator.
                 .literal_separator(true)
-                // `.GITHUB/workflows/ci.yml` must not bypass `.github/**`.
                 .case_insensitive(cfg!(any(windows, target_os = "macos")))
                 .backslash_escape(true)
                 .build()
@@ -98,8 +96,8 @@ impl WriteFence {
             .collect()
     }
 
-    /// Checks every layer. All layers are trusted configuration, so a file is
-    /// writable only when no layer forbids it and every narrowing layer allows it.
+    #[doc = " Checks every layer. All layers are trusted configuration, so a file is"]
+    #[doc = " writable only when no layer forbids it and every narrowing layer allows it."]
     pub fn check_layers(relative: &str, layers: &[&WriteFence]) -> Result<(), Violation> {
         let mut allowed = Vec::new();
         for layer in layers {
@@ -130,7 +128,7 @@ impl WriteFence {
     }
 }
 
-/// Workspace-relative path with forward slashes, as the fence patterns see it.
+#[doc = " Workspace-relative path with forward slashes, as the fence patterns see it."]
 pub fn normalize_relative(path: &std::path::Path) -> String {
     let mut text = path.to_string_lossy().replace('\\', "/");
     while let Some(stripped) = text.strip_prefix("./") {
@@ -169,7 +167,6 @@ mod tests {
             WriteFence::check_layers("Cargo.toml", &[&fence]),
             Err(Violation::NotAllowed { .. })
         ));
-        // `*.md` is a single path component: nested documents are not covered.
         assert!(WriteFence::check_layers("docs/guide/setup.md", &[&fence]).is_err());
     }
 
@@ -185,7 +182,6 @@ mod tests {
             Err(Violation::Forbidden { .. })
         ));
         assert!(WriteFence::check_layers("src/main.rs", &[&fence]).is_ok());
-        // Windows and macOS file systems are case-insensitive by default.
         if cfg!(any(windows, target_os = "macos")) {
             assert!(matches!(
                 WriteFence::check_layers(".GITHUB/workflows/ci.yml", &[&fence]),
@@ -201,12 +197,10 @@ mod tests {
         let task_layer = fence(&["src/tools/**"], &["src/tools/patch.rs"]);
         let layers = [&static_layer, &task_layer];
         assert!(WriteFence::check_layers("src/tools/read.rs", &layers).is_ok());
-        // Allowed by the task but not by the allowlist.
         assert!(matches!(
             WriteFence::check_layers("src/main.rs", &layers),
             Err(Violation::NotAllowed { .. })
         ));
-        // Allowed by the allowlist but not by the task.
         assert!(matches!(
             WriteFence::check_layers("src/git_diff.rs", &layers),
             Err(Violation::NotAllowed { .. })

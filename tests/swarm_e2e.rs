@@ -139,6 +139,9 @@ impl GatewayGuard {
             cmd.args(["--max-global-workers", &max_workers.to_string()]);
         }
         cmd.env("GEMLATCH_WORKTREE_CACHE", &worktree_cache);
+        cmd.env("GEMLATCH_DEDICATED_BROWSER_POOL", "1")
+            .env("GEMLATCH_MAX_GEMINI_CHAT_TABS", "8")
+            .env_remove("GEMLATCH_FIXED_CHAT_LANES_FILE");
         let mut child = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -241,6 +244,9 @@ async fn run_cli(args: Vec<String>) -> std::process::Output {
             .args(&args)
             .env("GEMLATCH_NO_NOTIFY", "1")
             .env("GEMLATCH_SWARM_STAGGER_MS", "0")
+            .env("GEMLATCH_DEDICATED_BROWSER_POOL", "1")
+            .env("GEMLATCH_MAX_GEMINI_CHAT_TABS", "8")
+            .env_remove("GEMLATCH_FIXED_CHAT_LANES_FILE")
             .env_remove("GEMLATCH_MENTION")
             .env_remove("GEMLATCH_UI_MODE")
             .env_remove("GEMLATCH_WEB_MODEL")
@@ -758,16 +764,16 @@ impl MockSwarmCdp {
                                         "captcha_or_rate_limit": false,
                                         "input_ready": true,
                                         "input_empty": pending_id.is_none() || dispatched,
-                                        "last_user_task_id": if dispatched { pending_id } else { None },
+                                        "last_user_task_id": if dispatched { pending_id.clone() } else { None },
                                         "user_message_count": usize::from(dispatched && !matches!(scenario, SwarmScenario::SendStateUnknown)),
-                                        "send_enabled": true,
+                                        "send_enabled": pending_id.is_some() && !dispatched,
                                         "generating": false,
                                         "approval_card_visible": approval,
                                         "reply_count": reply_count,
                                         "last_reply_len": reply_str.trim().len(),
                                         "last_reply_preview": reply_str.trim(),
                                         "ui_mode": "task",
-                                        "web_model": "Hydrogen"
+                                        "web_model": "Neon"
                                     });
                                     if let SwarmScenario::BeforeSendApproval(blocked) = &scenario {
                                         probe["approval_card_visible"] =
@@ -777,6 +783,8 @@ impl MockSwarmCdp {
                                         probe["last_reply"] = json!(reply_str);
                                     }
                                     probe
+                                } else if expr.contains("seen.add(label)") {
+                                    json!([{"label": "Neon", "disabled": false}])
                                 } else if expr.contains("assistant_message")
                                     || expr.contains("model-response")
                                 {
@@ -821,7 +829,6 @@ async fn drive_task(
 ) {
     match scenario {
         SwarmScenario::LoseCheckpoint(_) | SwarmScenario::SendStateUnknown => {
-            // Intentionally do not claim or complete; confirmation never arrives.
         }
         SwarmScenario::BeforeSendApproval(_) => {
             mcp_call(
@@ -850,7 +857,6 @@ async fn drive_task(
                 json!({ "task_id": task_id }),
             )
             .await;
-            // Stay active until cancelled externally.
         }
         SwarmScenario::Benchmark { expect_context } => {
             let claim = benchmark_worker_call(
@@ -962,10 +968,8 @@ async fn drive_task(
             original_repo,
             expected_base_sha,
         } => {
-            // Wait until both concurrent tasks are simultaneously active on the gateway.
             barrier.wait().await;
 
-            // 1. Calling batch_read WITHOUT task_id as a Worker while 2 tasks are active MUST fail closed.
             let missing_tid = mcp_call_path(
                 gw_port,
                 &format!("/mcp/{gw_key}"),
@@ -986,7 +990,6 @@ async fn drive_task(
                 ));
             }
 
-            // 2. Claim task with task_id.
             let claim_rpc = mcp_call(
                 gw_port,
                 gw_key,
@@ -1004,8 +1007,6 @@ async fn drive_task(
             }
             let prompt = claimed["prompt"].as_str().unwrap_or("");
 
-            // 3. Attempting safe_patch with task_id targeting an absolute path in the ORIGINAL repo
-            // MUST fail closed even when gateway runs with --unrestricted-fs.
             let escape_target = original_repo.join("file.txt");
             let escape_rpc = mcp_call(
                 gw_port,
@@ -1028,7 +1029,6 @@ async fn drive_task(
                 ));
             }
 
-            // 4. Apply isolated edit inside each task's own worktree.
             let (rel_file, content) = if prompt.contains("TASK_A") {
                 ("a.txt", "hello from task A\n")
             } else {
@@ -1060,7 +1060,6 @@ async fn drive_task(
                     .push(format!("safe_patch failed for {rel_file}: {patch_rpc}"));
             }
 
-            // 5. Call report_task_done twice to verify idempotent replay.
             let done_args = json!({
                 "task_id": task_id,
                 "status": "completed",
@@ -1179,7 +1178,6 @@ async fn drive_task(
                 )
                 .await;
             } else {
-                // Finish slightly after FAIL_TASK so we prove sibling failure does not cancel us.
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 let _ = mcp_call(
                     gw_port,
@@ -1233,7 +1231,6 @@ async fn drive_task(
             }
 
             if prompt.contains("TASK_2_APPROVAL") && approval_active.load(Ordering::SeqCst) {
-                // Both tasks must have been dispatched before the approval interrupts the batch.
                 tokio::time::timeout(Duration::from_secs(15), t1_sent.notified())
                     .await
                     .unwrap();
@@ -1411,7 +1408,6 @@ async fn swarm_preflight_rejects_invalid_parallel_bounds_duplicates_and_cycles()
     )
     .unwrap();
 
-    // 1. --max-parallel 0
     let out_zero = run_cli(vec![
         "delegate-batch".into(),
         "--batch-file".into(),
@@ -1429,7 +1425,6 @@ async fn swarm_preflight_rejects_invalid_parallel_bounds_duplicates_and_cycles()
     let j0 = cli_json(&out_zero, 1);
     assert_eq!(j0["reason"], "local_error");
 
-    // 2. --max-parallel above MAX_PARALLEL_LIMIT (9)
     let over_limit = (gemlatch::delegate::MAX_PARALLEL_LIMIT + 1).to_string();
     let out_over = run_cli(vec![
         "delegate-batch".into(),
@@ -1472,7 +1467,6 @@ async fn swarm_preflight_rejects_invalid_parallel_bounds_duplicates_and_cycles()
     .await;
     assert_eq!(cli_json(&unsafe_defaults, 1)["reason"], "local_error");
 
-    // 3. Duplicate task IDs
     let dup_manifest = dir.path().join("dup.json");
     fs::write(
         &dup_manifest,
@@ -1501,7 +1495,6 @@ async fn swarm_preflight_rejects_invalid_parallel_bounds_duplicates_and_cycles()
     let jdup = cli_json(&out_dup, 1);
     assert_eq!(jdup["reason"], "local_error");
 
-    // 4. depends_on cycle
     let cycle_manifest = dir.path().join("cycle.json");
     fs::write(
         &cycle_manifest,
@@ -1643,7 +1636,6 @@ async fn swarm_two_concurrent_write_tasks_isolated_pinned_base_and_unrestricted_
         );
     }
 
-    // Original repo must remain completely clean and untouched.
     let status_out = git_in(gw.root(), &["status", "--porcelain"]);
     assert!(
         status_out.is_empty(),
@@ -1657,7 +1649,6 @@ async fn swarm_two_concurrent_write_tasks_isolated_pinned_base_and_unrestricted_
     assert!(!gw.root().join("a.txt").exists());
     assert!(!gw.root().join("b.txt").exists());
 
-    // Verify `gemlatch task batch-status <batch_id> --port <port>` returns persisted checkpoint.
     let batch_id = report["batch_id"].as_str().unwrap();
     let status_out = run_cli(vec![
         "task".into(),
@@ -1749,7 +1740,6 @@ async fn swarm_four_parallel_mixed_tasks_with_depends_on_and_exclusive_group() {
         "dependent task r3 started before dependency w1 completed"
     );
 
-    // Distinct target_ids across concurrent wave.
     let items = report["items"].as_array().unwrap();
     let target_ids: HashSet<&str> = items
         .iter()
@@ -1810,8 +1800,6 @@ async fn swarm_at_capacity_reserves_one_wave_and_routes_each_read_once() {
     let cp: BatchCheckpoint = get_json(gw.port, "/local/batches/capacity", Duration::from_secs(5))
         .await
         .unwrap();
-    // Initial reservation, one preparation wave, one save per result,
-    // final batch status, and the final report path.
     assert_eq!(cp.revision, count as u64 + 4);
     assert_eq!(cp.items.len(), count);
     let mut targets = HashSet::new();
@@ -1942,7 +1930,6 @@ async fn pause_and_resume(initial: usize, resumed: usize) {
     )
     .unwrap();
 
-    // Initial run: t2 triggers needs_human (exit 4), t1 completes, t3 is never dispatched.
     let out1 = run_cli(vec![
         "delegate-batch".into(),
         "--batch-file".into(),
@@ -1986,7 +1973,6 @@ async fn pause_and_resume(initial: usize, resumed: usize) {
         "Task 3 must never be dispatched to CDP during paused initial run"
     );
 
-    // Clear simulated approval cards in mock CDP before resuming.
     approval_active.store(false, Ordering::SeqCst);
     {
         let mut st = cdp.state.lock().unwrap();
@@ -2010,8 +1996,6 @@ async fn pause_and_resume(initial: usize, resumed: usize) {
         "json".into(),
     ])
     .await;
-    // Task 2 already had send_phase=="sent" + needs_human so it is preserved without unsafe replay,
-    // while Task 1 is skipped (still 1 send total) and Task 3 runs and completes.
     let report2: Value = serde_json::from_slice(&out2.stdout).unwrap_or_else(|err| {
         panic!(
             "invalid resume JSON ({err}): stdout={} stderr={}",
@@ -2193,7 +2177,6 @@ async fn swarm_send_state_unknown_is_not_resent_on_resume() {
     let checkpoint = cli_json(&status_out, 0);
     assert_eq!(checkpoint["items"][0]["send_phase"], "send_state_unknown");
 
-    // Resume must NOT re-send an item whose send_phase is send_state_unknown.
     let out2 = run_cli(vec![
         "delegate-batch".into(),
         "--resume".into(),
@@ -2315,6 +2298,9 @@ async fn swarm_batch_cancel_command_cancels_active_batch() {
             ])
             .env("GEMLATCH_NO_NOTIFY", "1")
             .env("GEMLATCH_SWARM_STAGGER_MS", "0")
+            .env("GEMLATCH_DEDICATED_BROWSER_POOL", "1")
+            .env("GEMLATCH_MAX_GEMINI_CHAT_TABS", "8")
+            .env_remove("GEMLATCH_FIXED_CHAT_LANES_FILE")
             .env_remove("GEMLATCH_MENTION")
             .env_remove("GEMLATCH_UI_MODE")
             .env_remove("GEMLATCH_WEB_MODEL")
@@ -2325,7 +2311,6 @@ async fn swarm_batch_cancel_command_cancels_active_batch() {
             .unwrap(),
     );
 
-    // Wait until both tasks appear active on /health.
     let deadline = Instant::now() + Duration::from_secs(20);
     let active_ids: Vec<String> = loop {
         if let Some(status) = batch_child.0.try_wait().unwrap() {
@@ -2347,8 +2332,6 @@ async fn swarm_batch_cancel_command_cancels_active_batch() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
 
-    // Verify POST /local/batches/{batch_id}/item updated task_id and send_phase mid-flight
-    // while both workers are still active (before either finishes).
     let item_patch_deadline = Instant::now() + Duration::from_secs(5);
     let live_cp: BatchCheckpoint = loop {
         let cp: BatchCheckpoint = get_json(
@@ -2432,7 +2415,6 @@ async fn swarm_batch_cancel_command_cancels_active_batch() {
         );
     }
 
-    // Ensure the delegate-batch process exits cleanly without hanging.
     let exit_deadline = Instant::now() + Duration::from_secs(20);
     let exit_status = loop {
         if let Some(status) = batch_child.0.try_wait().unwrap() {
@@ -2664,7 +2646,6 @@ async fn swarm_resume_never_replays_crashed_running_item_without_task_id() {
         ..Default::default()
     };
 
-    // Emulate a persisted v1 checkpoint without running the new gateway's write path.
     let checkpoint_path = gw
         .runtime_dir()
         .join("batches")
@@ -2686,7 +2667,6 @@ async fn swarm_resume_never_replays_crashed_running_item_without_task_id() {
         "json".into(),
     ])
     .await;
-    // Item 1 becomes send_state_unknown (EXIT_CDP_UNAVAILABLE), item 2 completes (0).
     let cdp_err_code = gemlatch::delegate::EXIT_CDP_UNAVAILABLE;
     let report = cli_json(&out, cdp_err_code);
     let upgraded: BatchCheckpoint =
@@ -2734,7 +2714,6 @@ async fn swarm_resume_never_replays_crashed_running_item_without_task_id() {
         "only item 2 should be sent to CDP during resume"
     );
 
-    // Verify persisted checkpoint reflects item 1 as send_state_unknown and item 2 updated via /item.
     let final_cp: BatchCheckpoint = get_json(
         gw.port,
         &format!("/local/batches/{batch_id}"),
@@ -2790,7 +2769,6 @@ async fn standalone_delegate_concurrent_completes_incrementally_and_requires_iso
         .await
         .expect("slow concurrent task should claim and hold active slot");
 
-    // While SLOW_RECON is still running, FAST_RECON runs concurrently and finishes first.
     let fast_out = run_cli(vec![
         "delegate".into(),
         "--prompt".into(),
@@ -2819,7 +2797,6 @@ async fn standalone_delegate_concurrent_completes_incrementally_and_requires_iso
         "fast task must return before slow task finishes"
     );
 
-    // Concurrent write without --isolate must fail closed before touching CDP.
     let bad_write = run_cli(vec![
         "delegate".into(),
         "--prompt".into(),
@@ -2837,7 +2814,6 @@ async fn standalone_delegate_concurrent_completes_incrementally_and_requires_iso
     .await;
     assert_eq!(bad_write.status.code(), Some(1));
 
-    // Release slow task and confirm both finished cleanly on distinct tasks/tabs.
     release_slow.notify_one();
     let slow_out = slow_handle.await.unwrap();
     let slow_report = cli_json(&slow_out, 0);
@@ -2890,8 +2866,6 @@ async fn mcp_batch_submit_wait_status_and_cancel_use_durable_background_runs() {
         "cdp_port": cdp.cdp_port,
         "idempotency_key": "mcp-batch-retry-test"
     });
-    // No guarantee which request wins the lock: exactly one submission may
-    // create the batch, and the other must replay the same ID.
     let (first, second) = tokio::join!(
         mcp_call(gw.port, &gw.key, 1, "batch_submit", submit_args.clone()),
         mcp_call(gw.port, &gw.key, 99, "batch_submit", submit_args.clone()),
@@ -3033,8 +3007,6 @@ async fn mcp_batch_submit_wait_status_and_cancel_use_durable_background_runs() {
         cdp.state.lock().unwrap().scenario_errors
     );
 
-    // Replay the submitted request through a fresh process backed by the
-    // same runtime, as a caller would after losing a receipt or reconnecting.
     gw.restart().await;
     let after_restart = mcp_call(gw.port, &gw.key, 23, "batch_submit", submit_args).await;
     assert_ne!(after_restart["result"]["isError"], true, "{after_restart}");
@@ -3123,7 +3095,6 @@ async fn queued_batch_cancel_immediately_marks_cancelled_without_dispatch() {
     assert_eq!(saved["status"], "queued");
     assert_eq!(saved["revision"], 1);
 
-    // No delay: cancel while the checkpoint is still queued.
     let cancelled = mcp_call(
         gw.port,
         &gw.key,
@@ -3722,7 +3693,6 @@ async fn swarm_benchmark_mock_provider_pipeline_reports_median_p95_and_calls() {
 
 #[tokio::test]
 async fn web_lead_default_off_role_isolation_and_secret_protection() {
-    // 1. Default-off security: gateway WITHOUT --enable-web-lead.
     let default_gw = GatewayGuard::spawn(false).await;
     let default_host = format!("127.0.0.1:{}", default_gw.port);
     for path in [
@@ -3762,7 +3732,6 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
     assert_eq!(default_health["max_global_workers"], 4, "{default_health}");
     drop(default_gw);
 
-    // 2. Web Lead enabled gateway with --unrestricted-fs and --enable-shell-exec.
     let gw = GatewayGuard::spawn_with_options(GatewayOptions {
         unrestricted_fs: true,
         enable_web_lead: true,
@@ -3791,7 +3760,6 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
         "/health must never contain lead_key"
     );
 
-    // Cross-key endpoint isolation: secret_key on /mcp/lead/* and lead_key on /mcp/* both 404.
     let host = format!("127.0.0.1:{}", gw.port);
     let list_body = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string();
     for wrong_path in [
@@ -3811,7 +3779,6 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
         assert_eq!(status, 404, "mismatched key path {wrong_path} must 404");
     }
 
-    // Worker anti-recursion isolation (tunnel headers on /mcp/<secret_key>).
     let worker_path = format!("/mcp/{secret_key}");
     let worker_tools = mcp_list_tools(gw.port, &worker_path, 10, TUNNEL_HEADERS).await;
     for forbidden in [
@@ -3865,7 +3832,6 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
         );
     }
 
-    // Secret leakage defense under --unrestricted-fs.
     let runtime_parent = gw.base_dir().join(".runtime");
     fs::create_dir_all(&runtime_parent).unwrap();
     let lead_url_file = runtime_parent.join("current-lead-mcp-url.txt");
@@ -3919,7 +3885,6 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
         );
     }
 
-    // shell_exec echoing lead_key must be completely scrubbed by Redactor.
     let shell_rpc = mcp_call_path(
         gw.port,
         &worker_path,
@@ -3935,7 +3900,6 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
         "shell_exec output must never contain lead_key after redaction"
     );
 
-    // WebLead anti-claim isolation (tunnel headers on /mcp/lead/<lead_key>).
     let lead_path = format!("/mcp/lead/{lead_key}");
     let (init_status, init_rpc) = mcp_initialize(gw.port, &lead_path, 50, TUNNEL_HEADERS).await;
     assert_eq!(
@@ -3995,7 +3959,6 @@ async fn web_lead_default_off_role_isolation_and_secret_protection() {
         );
     }
 
-    // Anti-recursion depth guard: WebLead batch_submit with depth: 1 is rejected.
     let depth_denied = mcp_call_path(
         gw.port,
         &lead_path,
@@ -4030,7 +3993,6 @@ async fn web_lead_swarm_inspection_lease_conflict_and_workspace_switch() {
     let worker_path = format!("/mcp/{}", gw.key);
     let lead_path = format!("/mcp/lead/{}", gw.lead_key());
 
-    // 1. Non-isolated active worker blocks WebLead main-repo mutation, allows read-only.
     let non_iso: Value = post_json(
         gw.port,
         "/local/tasks",
@@ -4121,13 +4083,6 @@ async fn web_lead_swarm_inspection_lease_conflict_and_workspace_switch() {
     .await
     .unwrap();
 
-    // 2. Two isolated active swarm workers:
-    //    - Worker without task_id rejected
-    //    - WebLead read-only without task_id succeeds on main repo
-    //    - WebLead read-only WITH worker task_id reads isolated worktree
-    //    - WebLead safe_patch WITH worker task_id rejected
-    //    - WebLead safe_patch WITHOUT task_id succeeds on main repo
-    //    - WebLead batch_submit with active worker caller_task_id rejected
     let iso1: Value = post_json(
         gw.port,
         "/local/tasks",
@@ -4156,7 +4111,6 @@ async fn web_lead_swarm_inspection_lease_conflict_and_workspace_switch() {
     .unwrap();
     let w2_id = iso2["task_id"].as_str().unwrap().to_owned();
 
-    // Worker calling batch_read WITHOUT task_id must still be rejected.
     let worker_missing_tid = mcp_call_path(
         gw.port,
         &worker_path,
@@ -4175,7 +4129,6 @@ async fn web_lead_swarm_inspection_lease_conflict_and_workspace_switch() {
         "{worker_missing_tid}"
     );
 
-    // WebLead calling batch_read WITHOUT task_id succeeds on main repo.
     let lead_main_read = mcp_call_path(
         gw.port,
         &lead_path,
@@ -4191,7 +4144,6 @@ async fn web_lead_swarm_inspection_lease_conflict_and_workspace_switch() {
     );
     assert!(mcp_result_text(&lead_main_read).contains("base content"));
 
-    // Modify a file inside Worker 1's isolated worktree via Worker 1's task_id.
     let w1_patch = mcp_call_path(
         gw.port,
         &worker_path,
@@ -4215,7 +4167,6 @@ async fn web_lead_swarm_inspection_lease_conflict_and_workspace_switch() {
         "worker 1 write must remain isolated from main repo"
     );
 
-    // WebLead calling batch_read WITH Worker 1's task_id reads Worker 1's isolated worktree.
     let lead_w1_read = mcp_call_path(
         gw.port,
         &lead_path,
@@ -4234,7 +4185,6 @@ async fn web_lead_swarm_inspection_lease_conflict_and_workspace_switch() {
         "{lead_w1_read}"
     );
 
-    // WebLead calling safe_patch WITH Worker 1's task_id is REJECTED.
     let lead_w1_mutate = mcp_call_path(
         gw.port,
         &lead_path,
@@ -4256,7 +4206,6 @@ async fn web_lead_swarm_inspection_lease_conflict_and_workspace_switch() {
         "WebLead safe_patch with worker task_id must be rejected: {lead_w1_mutate}"
     );
 
-    // WebLead calling safe_patch WITHOUT task_id SUCCEEDS on main repo (all workers are isolated).
     let lead_main_patch = mcp_call_path(
         gw.port,
         &lead_path,
@@ -4282,7 +4231,6 @@ async fn web_lead_swarm_inspection_lease_conflict_and_workspace_switch() {
         "written by web lead while isolated workers run\n"
     );
 
-    // WebLead calling batch_submit with caller_task_id equal to active Worker 1 is REJECTED.
     let caller_denied = mcp_call_path(
         gw.port,
         &lead_path,
@@ -4304,7 +4252,6 @@ async fn web_lead_swarm_inspection_lease_conflict_and_workspace_switch() {
         "{caller_denied}"
     );
 
-    // Recover/release both isolated tasks so gateway returns to idle.
     for tid in [&w1_id, &w2_id] {
         let _: Value = post_json(
             gw.port,
@@ -4316,7 +4263,6 @@ async fn web_lead_swarm_inspection_lease_conflict_and_workspace_switch() {
         .unwrap();
     }
 
-    // 3. Lead workspace_switch tool when idle (must not self-deadlock on in_flight_calls).
     let other_repo_dir = tempdir().unwrap();
     let other_repo = other_repo_dir.path().to_path_buf();
     let _ = init_git_repo(&other_repo);
@@ -4381,7 +4327,6 @@ async fn dual_lead_concurrent_batches_respect_global_worker_cap_and_origin() {
     let local_path = format!("/mcp/{}", gw.key);
     let lead_path = format!("/mcp/lead/{}", gw.lead_key());
 
-    // Simultaneously submit two 2-item parallel batches competing for --max-global-workers 2.
     let (sub_a_rpc, sub_b_rpc) = tokio::join!(
         mcp_call_path(
             gw.port,
@@ -4430,7 +4375,6 @@ async fn dual_lead_concurrent_batches_respect_global_worker_cap_and_origin() {
     let batch_a_id = sub_a["batch_id"].as_str().unwrap().to_owned();
     let batch_b_id = sub_b["batch_id"].as_str().unwrap().to_owned();
 
-    // batch_list via WebLead discovers both batches with accurate origin, and origin filter works.
     let all_listed = mcp_call_path(
         gw.port,
         &lead_path,
@@ -4472,7 +4416,6 @@ async fn dual_lead_concurrent_batches_respect_global_worker_cap_and_origin() {
     assert_eq!(web_batches[0]["batch_id"], batch_b_id);
     assert_eq!(web_batches[0]["origin"], "web_lead");
 
-    // Drive batch_wait on both batches until both converge to "completed".
     let wait_until_done = |path: String,
                            headers: &'static [(&'static str, &'static str)],
                            batch_id: String,
@@ -4542,7 +4485,6 @@ async fn dual_lead_concurrent_batches_respect_global_worker_cap_and_origin() {
         cdp.state.lock().unwrap().scenario_errors
     );
 
-    // Gateway /health root must STILL be repo_a (cross-repo workspace_root must not mutate default root).
     let health: Value = get_json(gw.port, "/health", Duration::from_secs(5))
         .await
         .unwrap();
@@ -4556,7 +4498,6 @@ async fn dual_lead_concurrent_batches_respect_global_worker_cap_and_origin() {
         "gateway default root must remain repo_a: {health}"
     );
 
-    // Verify Batch B's isolated commits were created against repo_b's HEAD (not repo_a's).
     let b_results = done_b["results"].as_array().unwrap();
     assert_eq!(b_results.len(), 2, "{done_b}");
     for res in b_results {
@@ -4578,7 +4519,6 @@ async fn dual_lead_concurrent_batches_respect_global_worker_cap_and_origin() {
         );
     }
 
-    // Cross-lead batch_cancel: submit slow batch from WebLead, cancel via LocalHost.
     let slow_cdp = MockSwarmCdp::spawn(gw.port, gw.key.clone(), SwarmScenario::SlowForCancel).await;
     let slow_sub = mcp_call_path(
         gw.port,
@@ -4621,8 +4561,6 @@ async fn dual_lead_concurrent_batches_respect_global_worker_cap_and_origin() {
 
 #[tokio::test]
 async fn web_lead_cross_workspace_max_parallel_one_sandbox_switch_and_wait_timeout() {
-    // 1. Unrestricted WebLead gateway: cross-workspace batch_submit with max_parallel = 1
-    // must route worker edits to repo_b (not repo_a), not leak task_tools, and allow workspace_switch afterwards.
     let gw = GatewayGuard::spawn_with_options(GatewayOptions {
         unrestricted_fs: true,
         enable_web_lead: true,
@@ -4719,7 +4657,6 @@ async fn web_lead_cross_workspace_max_parallel_one_sandbox_switch_and_wait_timeo
         "repo_a must not be modified by repo_b worker"
     );
 
-    // workspace_switch must succeed immediately afterwards (no leaked task_tools or lease).
     let repo_c_dir = tempdir().unwrap();
     let switched = mcp_call_path(
         gw.port,
@@ -4736,7 +4673,6 @@ async fn web_lead_cross_workspace_max_parallel_one_sandbox_switch_and_wait_timeo
     );
     assert_eq!(switched["result"]["structuredContent"]["ok"], true);
 
-    // 2. Healthy active batches continue polling after an ordinary batch_wait timeout.
     let slow_cdp = MockSwarmCdp::spawn(gw.port, gw.key.clone(), SwarmScenario::SlowForCancel).await;
     let slow_sub = mcp_call_path(
         gw.port,
@@ -4760,7 +4696,6 @@ async fn web_lead_cross_workspace_max_parallel_one_sandbox_switch_and_wait_timeo
         .as_str()
         .unwrap()
         .to_owned();
-    // Wait briefly so the batch enters running state, then wait with unchanged token and short timeout.
     tokio::time::sleep(Duration::from_millis(350)).await;
     let status_rpc = mcp_call_path(
         gw.port,
@@ -4817,7 +4752,6 @@ async fn web_lead_cross_workspace_max_parallel_one_sandbox_switch_and_wait_timeo
     )
     .await;
 
-    // 3. Sandbox gateway (without --unrestricted-fs) rejects WebLead workspace_switch.
     let sandbox_gw = GatewayGuard::spawn_with_options(GatewayOptions {
         unrestricted_fs: false,
         enable_web_lead: true,

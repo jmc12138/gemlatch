@@ -189,7 +189,6 @@ fn rust_walk(items: &[syn::Item], prefix: &str, symbols: &mut Vec<Symbol>) {
                 for field in api.fields.iter_mut() {
                     field.attrs.clear();
                     if !public(&field.vis) {
-                        // Private field names and types are implementation details.
                         field.ident = field
                             .ident
                             .as_ref()
@@ -228,7 +227,6 @@ fn rust_walk(items: &[syn::Item], prefix: &str, symbols: &mut Vec<Symbol>) {
                 let mut api = item.clone();
                 for member in &mut api.items {
                     if let syn::TraitItem::Fn(member) = member {
-                        // Retain the presence of a default without hashing its body.
                         if member.default.is_some() {
                             member.default = Some(syn::parse_quote!({}));
                         }

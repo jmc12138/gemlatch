@@ -111,8 +111,8 @@ struct RestoreEntry {
     staged: Option<PathBuf>,
 }
 
-/// The full plan is immutable during replacement. Each synced byte authorizes
-/// one more entry, in order, so recovery also covers a crash during rename.
+#[doc = " The full plan is immutable during replacement. Each synced byte authorizes"]
+#[doc = " one more entry, in order, so recovery also covers a crash during rename."]
 struct Progress(File);
 
 impl Progress {
@@ -157,7 +157,6 @@ impl PatchTransaction<'_> {
         fs::rename(self.dir.join(PREPARED), self.dir.join(MANIFEST_FILE))?;
         let _ = fs::remove_file(self.dir.join(PATCH));
         let _ = fs::remove_file(self.dir.join("patch.progress"));
-        // Publication is the commit point. A retention failure must never undo it.
         if let Err(error) = sync_parent(&self.dir.join(MANIFEST_FILE)) {
             eprintln!("snapshot directory sync failed: {error}");
         }
@@ -218,7 +217,7 @@ impl RestoreJournal {
     }
 }
 
-/// Stores pre-write copies and restores files from a selected snapshot.
+#[doc = " Stores pre-write copies and restores files from a selected snapshot."]
 #[derive(Clone, Debug)]
 pub struct SnapshotManager {
     sandbox: SandboxPath,
@@ -449,7 +448,7 @@ impl SnapshotManager {
         Ok(journal.report(path))
     }
 
-    /// Expose the existing selection logic so callers can ledger the exact id.
+    #[doc = " Expose the existing selection logic so callers can ledger the exact id."]
     pub fn most_recent_id(&self) -> Result<String, SnapshotError> {
         if let Some((_, journal)) = self.pending_journals()?.first() {
             return Ok(journal.snapshot_id.clone());
@@ -457,7 +456,7 @@ impl SnapshotManager {
         self.latest_snapshot_id(&self.trash_root(false)?)
     }
 
-    /// Legacy API preserves failure semantics while including the complete recovery receipt.
+    #[doc = " Legacy API preserves failure semantics while including the complete recovery receipt."]
     pub fn restore_snapshot(&self, snapshot_id: Option<&str>) -> Result<(), SnapshotError> {
         let report = self.restore_snapshot_detailed(snapshot_id)?;
         if report.status == "restored" {
@@ -476,7 +475,7 @@ impl SnapshotManager {
         self.restore_with_hook(snapshot_id, &mut |_, _| Ok(()))
     }
 
-    /// Read-only restart diagnostics; damaged journals fail closed.
+    #[doc = " Read-only restart diagnostics; damaged journals fail closed."]
     pub fn pending_restores(&self) -> Result<Vec<RestoreReport>, SnapshotError> {
         Ok(self
             .pending_journals()?
@@ -485,7 +484,7 @@ impl SnapshotManager {
             .collect())
     }
 
-    /// Health diagnostics validate journals without reading target file contents.
+    #[doc = " Health diagnostics validate journals without reading target file contents."]
     pub fn pending_restore_summaries(&self) -> Result<Vec<RestoreSummary>, SnapshotError> {
         Ok(self
             .pending_journals()?
@@ -678,8 +677,6 @@ impl SnapshotManager {
         if journal_path.try_exists()? {
             let mut journal = self.read_journal(&journal_path, &id)?;
             if journal.pending() {
-                // First retry compensates an interrupted operation. A later explicit
-                // call starts a fresh restore, so externally edited files are not lost.
                 for entry in &journal.entries {
                     authorize(&entry.result.path)?;
                 }
@@ -697,7 +694,6 @@ impl SnapshotManager {
         let content = dir.join(CONTENT_DIR);
         let mut targets = HashSet::new();
         let mut entries = Vec::new();
-        // Complete preflight before changing any target or publishing a transaction.
         for (index, source) in manifest.files.into_iter().enumerate() {
             hook("preflight", index)?;
             let target = self.resolve_entry(&source)?;
@@ -732,7 +728,6 @@ impl SnapshotManager {
             let mut parent = target.parent();
             while let Some(path) = parent {
                 if path.exists() {
-                    // Exercise directory write permission without modifying a target.
                     let probe = NamedTempFile::new_in(path)?;
                     probe.as_file().sync_all()?;
                     break;
@@ -857,7 +852,6 @@ impl SnapshotManager {
     ) -> Result<RestoreReport, SnapshotError> {
         let path = dir.join(JOURNAL);
         journal.status = "compensating".into();
-        // The last persisted journal still identifies all potentially changed files.
         let persistence_error = self
             .save_journal(&path, journal)
             .err()
@@ -941,8 +935,6 @@ impl SnapshotManager {
             match fs::create_dir(&snapshot_dir) {
                 Ok(()) => return Ok((snapshot_id, snapshot_dir)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    // Snapshot ids have millisecond precision; wait for the next
-                    // tick rather than replacing an existing snapshot.
                     thread::sleep(Duration::from_millis(1));
                 }
                 Err(error) => return Err(error.into()),
@@ -1028,8 +1020,6 @@ impl SnapshotManager {
             .parent()
             .ok_or_else(|| SnapshotError::InvalidManifestPath(safe_target.clone()))?;
         fs::create_dir_all(parent)?;
-        // Re-resolve after creating parent directories so a newly introduced
-        // symlink cannot redirect the write outside the sandbox.
         let safe_target = self.sandbox.resolve_for_write(&safe_target)?;
         let parent = safe_target
             .parent()
@@ -1042,13 +1032,10 @@ impl SnapshotManager {
             return Err(SnapshotError::NotAFile(source.to_owned()));
         }
         let permissions = metadata.permissions();
-        // The source can grow after preflight. Never publish a partial or
-        // oversized temporary copy over the target.
         copy_bounded(backup, &mut temporary, MAX_FILE_BYTES)?;
         temporary.as_file().set_permissions(permissions)?;
         temporary.as_file().sync_all()?;
         if let Some((current, expected)) = transition {
-            // The source and destination can both change during the bounded copy.
             if file_state(temporary.path())? != *expected {
                 return Err(SnapshotError::Integrity(source.to_owned()));
             }
@@ -1132,9 +1119,6 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// The ledger is written immediately before the manifest is published. A crash
-// in between leaves a patch journal but no committed snapshot. A pruned or
-// legacy snapshot has no such journal and its history remains valid.
 pub(crate) fn unpublished_patch(root: &Path, id: &str) -> bool {
     if !valid_snapshot_id(id) {
         return false;

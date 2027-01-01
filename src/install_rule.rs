@@ -39,8 +39,8 @@ pub enum RuleScope {
     Project,
 }
 
-/// `hybrid` installs a short always-on routing rule plus the full on-demand skill. `always_on`
-/// keeps the legacy full rule, and `skill` installs only the on-demand `SKILL.md`.
+#[doc = " `hybrid` installs a short always-on routing rule plus the full on-demand skill. `always_on`"]
+#[doc = " keeps the legacy full rule, and `skill` installs only the on-demand `SKILL.md`."]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum RuleMode {
     #[default]
@@ -154,7 +154,6 @@ fn install_rule(opts: &InstallRuleOptions, stdout: &mut impl Write) -> io::Resul
                     "Existing GemLatch MCP configuration will be kept unchanged."
                 )?;
             } else {
-                // Only preview the generated block, never other servers or tokens.
                 if opts.mode==RuleMode::ManagedLead {write!(stdout,"{}",native_codex_mcp_config_block()?)?;}else{write!(stdout,"{}",codex_mcp_config_block())?;}
             }
         }
@@ -518,7 +517,6 @@ fn native_codex_mcp_config_block()->io::Result<String>{
 fn update_codex_mcp_config(existing: &str) -> io::Result<String> {update_codex_mcp_config_with(existing,codex_mcp_config_block())}
 fn update_codex_mcp_config_with(existing:&str,block:&str)->io::Result<String>{
     let parsed = toml::from_str::<toml::Value>(existing).map_err(|_| {
-        // TOML's diagnostic can contain the entire line, including credentials.
         io::Error::other("existing Codex config is invalid TOML; no config was written")
     })?;
     if let Some(existing_server) = parsed
@@ -530,8 +528,6 @@ fn update_codex_mcp_config_with(existing:&str,block:&str)->io::Result<String>{
                 "existing mcp_servers.gemlatch must be a table; no config was written",
             ));
         }
-        // Existing entries are user-owned, including the transport, an explicit
-        // empty or restricted list, and the intentional absence of a list.
         return Ok(existing.to_owned());
     }
 

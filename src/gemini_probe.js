@@ -176,8 +176,6 @@ function modeControlLabel(el) {
         const full = raw.replace(/\s+/g, ' ').toLowerCase();
         if (/\b(?:new chat|temporary chat)\b/.test(full)) return null;
     }
-    // The observed zh-CN/zh-TW landing controls use exact localized labels.
-    // Do not infer modes from page headings, model names, or arbitrary prompt text.
     const localizedMode = (label) => {
         const v = label.replace(/\s+/g, '');
         const normalized = v.replace(/^(?:\u5207\u6362\u5230|\u5207\u63db\u5230|\u9009\u62e9|\u9078\u64c7|\u4f7f\u7528)/u, '');
@@ -207,7 +205,6 @@ function modeControlLabel(el) {
                     continue;
                 }
                 if (badgeRe.test(line)) continue;
-                // Material icon ligatures are strictly lowercase single tokens (e.g. spark, auto_awesome).
                 if (/^[a-z][a-z0-9_]*$/.test(line)) continue;
                 valid = false;
                 break;
@@ -242,7 +239,7 @@ function isModeControlActive(el) {
 function findModeControls(selectors, input) {
     const candidates = new Map();
     for (const selector of selectors || []) {
-        try { for (const el of document.querySelectorAll(selector)) candidates.set(el, true); } catch (_) { /* ignore invalid overrides */ }
+        try { for (const el of document.querySelectorAll(selector)) candidates.set(el, true); } catch (_) { }
     }
     const semanticSelectors = ['button', '[role="button"]', '[role="tab"]', '[role="radio"]', '[role="menuitemradio"]', '[role="menuitem"]', '[role="option"]'];
     for (const selector of semanticSelectors) {
@@ -324,7 +321,6 @@ function findMentionOption(selectors, target, domClick) {
             collected.push(el);
         }
     }
-    // Prefer leaf actionable items: skip outer wrappers containing another candidate option.
     const leafItems = collected.filter(el => !collected.some(other => other !== el && el.contains?.(other)));
 
     const extractLines = (el) => {
@@ -388,7 +384,7 @@ function findMentionOption(selectors, target, domClick) {
     if (!menuVisible) {
         try {
             menuVisible = Array.from(document.querySelectorAll('.at-mentions-v2-panel, .at-mentions-menu-redesign-panel')).some(isVis);
-        } catch (_) { /* ignore */ }
+        } catch (_) { }
     }
     return { found: false, menuVisible, candidates };
 }
@@ -450,7 +446,7 @@ function isMentionChipSelected(inputSelectors, chipSelectors, target) {
                 for (const root of scope === input ? [input] : [input, scope]) {
                     try {
                         for (const node of root.querySelectorAll(q)) chipNodes.add(node);
-                    } catch (_) { /* ignore invalid selector */ }
+                    } catch (_) { }
                 }
             }
             for (const el of chipNodes) {
@@ -458,8 +454,6 @@ function isMentionChipSelected(inputSelectors, chipSelectors, target) {
                 if (el.getAttribute?.('contenteditable') === 'true') continue;
                 if (el.contains?.(input)) continue;
                 if (!isVis(el) || el.closest?.('[hidden],[aria-hidden="true"],[inert]')) continue;
-                // Lexical uses ordinary bold text for selected mentions. Do not apply
-                // the looser toolbar-chip matching rules to formatted editor text.
                 if (el.matches('strong[data-lexical-text="true"]')) {
                     if (el.closest('[data-lexical-editor="true"]') === input
                         && normalizeMentionText(el.innerText).toLowerCase() === '@' + needle) return true;

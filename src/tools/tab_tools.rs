@@ -1,5 +1,5 @@
-//! Host-only Gemini tab management. CDP port is the same fixed local bridge
-//! used by the default delegate runner; no arbitrary URLs or browser actions.
+#![doc = " Host-only Gemini tab management. CDP port is the same fixed local bridge"]
+#![doc = " used by the default delegate runner; no arbitrary URLs or browser actions."]
 use std::time::Duration;
 
 use rmcp::model::CallToolRequestParams;
@@ -26,27 +26,27 @@ const CLEANUP_TASK: &str = "t_c1ea0000";
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TabListArgs {
-    /// Inspect live readiness (generation, draft, security/permission prompts) for Gemini tabs; default false.
+    #[doc = " Inspect live readiness (generation, draft, security/permission prompts) for Gemini tabs; default false."]
     inspect_pages: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TabOpenArgs {
-    /// Optional exact completed GemLatch conversation to navigate back to the landing page. Never closes the tab or deletes its chat history.
+    #[doc = " Optional exact completed GemLatch conversation to navigate back to the landing page. Never closes the tab or deletes its chat history."]
     recycle: Option<RecycleArgs>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RecycleArgs {
-    /// Exact CDP target currently showing the completed conversation.
+    #[doc = " Exact CDP target currently showing the completed conversation."]
     target_id: String,
-    /// Exact terminal task verified against report and live page.
+    #[doc = " Exact terminal task verified against report and live page."]
     task_id: String,
-    /// Exact terminal batch that owns this finished task.
+    #[doc = " Exact terminal batch that owns this finished task."]
     batch_id: String,
-    /// Preview by default. Set false only after checking the preview.
+    #[doc = " Preview by default. Set false only after checking the preview."]
     #[serde(default = "default_dry_run")]
     dry_run: bool,
 }
@@ -54,9 +54,9 @@ struct RecycleArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TabCloseArgs {
-    /// Exact target_id returned by tab_list.
+    #[doc = " Exact target_id returned by tab_list."]
     target_id: String,
-    /// Preview only by default. Set false after reviewing the target.
+    #[doc = " Preview only by default. Set false after reviewing the target."]
     #[serde(default = "default_dry_run")]
     dry_run: bool,
 }
@@ -207,8 +207,8 @@ async fn idle_gateway(port: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// Require independently persisted terminal task and report, not merely a
-/// page that looks idle. For batched tasks require checkpoint association too.
+#[doc = " Require independently persisted terminal task and report, not merely a"]
+#[doc = " page that looks idle. For batched tasks require checkpoint association too."]
 async fn completed_url(port: u16, origin: &ManagedTabOrigin) -> Result<String, String> {
     let task_id = origin.task_id.as_deref().ok_or("tab has no owner task")?;
     let task: Value = get_json(port, &format!("/local/tasks/{task_id}"), HTTP_TIMEOUT).await
@@ -269,7 +269,6 @@ async fn close(port: u16, args: TabCloseArgs, cancel: &CancellationToken) -> Res
     if args.dry_run {
         return Ok(json!({"target_id": args.target_id, "dry_run": true, "would_close": true}));
     }
-    // Refresh again while holding both guards; never close based on the preview.
     idle_gateway(port).await?;
     let tabs = live_tabs().await?;
     let current = tabs.iter().find(|t| t.id == args.target_id).ok_or("tab no longer exists")?;
@@ -283,10 +282,10 @@ async fn close(port: u16, args: TabCloseArgs, cancel: &CancellationToken) -> Res
     Ok(json!({"target_id": args.target_id, "dry_run": false, "closed": true}))
 }
 
-/// Recycle an exact completed task's conversation into an idle landing without
-/// closing any user tab or modifying chat history. A task's verified report and
-/// batch association, exact visible URL and last task marker are required even
-/// for adopted (unowned) pages. This never promotes an adopted page to managed.
+#[doc = " Recycle an exact completed task's conversation into an idle landing without"]
+#[doc = " closing any user tab or modifying chat history. A task's verified report and"]
+#[doc = " batch association, exact visible URL and last task marker are required even"]
+#[doc = " for adopted (unowned) pages. This never promotes an adopted page to managed."]
 fn validate_recycle(args: &RecycleArgs) -> Result<(), String> {
     if args.target_id.is_empty() || args.target_id.len() > 256 {
         return Err("invalid target id".into());
@@ -312,8 +311,6 @@ async fn recycle(port: u16, args: RecycleArgs, cancel: &CancellationToken) -> Re
     }
     let tabs = live_tabs().await?;
     let tab = tabs.iter().find(|t| t.id == args.target_id).ok_or("tab no longer exists")?;
-    // The exact persisted report plus live last-user task marker is stronger
-    // than an idle-page heuristic. It must be the completed work conversation.
     verify_close(port, tab, &proof).await?;
     if args.dry_run {
         return Ok(json!({"target_id": args.target_id, "dry_run": true, "would_recycle": true,
@@ -330,8 +327,6 @@ async fn recycle(port: u16, args: RecycleArgs, cancel: &CancellationToken) -> Re
     if navigation.get("errorText").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
         return Err("navigation failed; inspect tab_list".into());
     }
-    // Keep the original owner metadata if any. A reused, unowned landing
-    // continues to be protected against tab_close.
     for _ in 0..5 {
         if live_tabs().await?.iter().any(|t| t.id == args.target_id && fresh_url(&t.url)) {
             return Ok(json!({"target_id":args.target_id,"recycled":true,"dry_run":false,
@@ -346,8 +341,6 @@ async fn open(port: u16, cancel: &CancellationToken) -> Result<Value, String> {
         .map_err(|_| "dispatch is busy; no tab opened")?;
     idle_gateway(port).await?;
     let tabs = live_tabs().await?;
-    // Never create extra landing tabs merely because an existing one is
-    // user-owned, still loading or protected. Leave it untouched.
     if let Some(tab) = tabs.iter().find(|t| t.target_type == "page" && fresh_url(&t.url)) {
         return Ok(json!({"target_id": tab.id, "opened": false,
             "note": "Gemini landing tab already exists; unchanged. Delegate will verify suitability."}));
@@ -357,8 +350,6 @@ async fn open(port: u16, cancel: &CancellationToken) -> Result<Value, String> {
     if cancel.is_cancelled() { return Err("cancelled before tab open".into()); }
     let tab = open_tab(CDP_PORT, GEMINI_APP_URL, HTTP_TIMEOUT).await
         .map_err(|_| "tab open result uncertain; run tab_list before retrying")?;
-    // If recording fails, preserve the new page as unverified rather than
-    // claim that it is safe to close.
     let managed = match CdpTargetLease::try_acquire(CDP_PORT, &tab.id, CLEANUP_TASK, None, 300) {
         Ok(Some(_lease)) => remember_managed_tab(CDP_PORT, &tab.id, None, None, true).is_ok(),
         _ => false,

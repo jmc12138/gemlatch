@@ -21,7 +21,6 @@ pub(super) struct Scanner<'a> {
 pub(super) struct LexState {
     expression: bool,
     previous: Option<(usize, usize)>,
-    // Delimiter and whether closing it permits a regex/JSX expression.
     groups: Vec<(u8, bool)>,
 }
 
@@ -157,7 +156,6 @@ impl<'a> Scanner<'a> {
             self.pos = end;
         } else {
             kind = Kind::Punct;
-            // Keep angle brackets separate, including >> in nested type arguments.
             let width = [
                 "...", "===", "!==", "**=", "&&=", "||=", "??=", "=>", "?.", "==", "!=", "++",
                 "--", "&&", "||", "??", "**", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
@@ -170,7 +168,6 @@ impl<'a> Scanner<'a> {
         let token = Token {
             start,
             end: self.pos,
-            // Filled in one linear pass by Parser::new, not by rescanning prefixes.
             line: 0,
             kind,
         };
@@ -268,7 +265,7 @@ impl LexState {
     }
 }
 
-/// Start at `{`, skipping all nested code including nested templates and JSX.
+#[doc = " Start at `{`, skipping all nested code including nested templates and JSX."]
 fn braced_end(source: &str, start: usize, depth: usize) -> usize {
     if depth >= 64 {
         return source.len();
@@ -307,7 +304,7 @@ fn jsx_name_end(source: &str, mut i: usize) -> usize {
     i
 }
 
-/// Accept only a complete JSX element/fragment, not a generic parameter list.
+#[doc = " Accept only a complete JSX element/fragment, not a generic parameter list."]
 fn jsx_end(source: &str, start: usize, depth: usize) -> Option<usize> {
     if depth >= 64 {
         return Some(source.len());
@@ -332,14 +329,12 @@ fn jsx_end(source: &str, start: usize, depth: usize) -> Option<usize> {
                 '>' => break,
                 '\'' | '"' => i = quoted_end(source, i),
                 '{' => i = braced_end(source, i, depth + 1),
-                // These cannot occur unquoted in a JSX opening tag. In
-                // particular `<T,>` must remain a generic arrow's type list.
                 '<' | ',' | ';' | '(' | ')' | '`' => return None,
                 _ => i += c.len_utf8(),
             }
         }
     }
-    i += 1; // >
+    i += 1;
     while i < source.len() {
         let rest = &source[i..];
         if rest.starts_with("</") {

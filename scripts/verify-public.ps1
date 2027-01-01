@@ -1,5 +1,4 @@
 #requires -Version 5.1
-# Read-only public endpoint check. Never prints the secret key.
 [CmdletBinding()]
 param(
     [string]$RuntimeDir = (Join-Path (Split-Path -Parent $PSScriptRoot) '.runtime'),

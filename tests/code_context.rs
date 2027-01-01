@@ -222,7 +222,6 @@ async fn already_dirty_workspace_edit_invalidates_cursor_even_when_matches_are_u
     let stable = fixture.context(&args).await;
     assert_ne!(first["sections"][0]["line"], stable["sections"][0]["line"]);
 
-    // No new match, no match has moved, and Git remains dirty.
     fs::write(&file, format!("{original}a different unselected line\n")).unwrap();
     let stale = fixture.request(&args).await;
     assert_eq!(stale["isError"], true, "{stale}");
@@ -240,8 +239,6 @@ async fn already_dirty_workspace_edit_invalidates_cursor_even_when_matches_are_u
     assert_eq!(first["sections"], fresh["sections"], "{fresh}");
     assert_ne!(first["next_cursor"], fresh["next_cursor"], "{fresh}");
 
-    // Adding a matching row ahead of an existing page cannot cause a repeat
-    // at the next offset in the previously issued cursor.
     args["cursor"] = fresh["next_cursor"].clone();
     fs::write(
         &file,

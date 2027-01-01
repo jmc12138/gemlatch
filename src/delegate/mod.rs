@@ -1,4 +1,4 @@
-//! Orchestration for `gemlatch delegate` and `gemlatch task` subcommands.
+#![doc = " Orchestration for `gemlatch delegate` and `gemlatch task` subcommands."]
 pub mod advice;
 pub mod attach;
 mod batch;
@@ -541,8 +541,6 @@ pub async fn run_batch_status(port: u16, batch_id: Option<&str>, summary: bool) 
     }
     match get_json::<Value>(port, &path, Duration::from_secs(5)).await {
         Ok(mut val) if summary => {
-            // Older gateways ignore the query and send the entire checkpoint.
-            // Only print the summary fields, including on mixed-version installs.
             let records = match &mut val {
                 Value::Array(records) => records.as_mut_slice(),
                 record => std::slice::from_mut(record),

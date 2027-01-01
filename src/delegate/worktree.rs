@@ -70,7 +70,6 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
         return Err(io::Error::other("Git returned an invalid commit ID"));
     }
     let cache = cache_dir()?;
-    // Test containment before and after directory creation to catch symlinks.
     let cache = crate::sandbox::SandboxPath::new(&repo_root)
         .map_err(io::Error::other)?
         .with_unrestricted(true)
@@ -232,8 +231,6 @@ fn cache_dir() -> io::Result<PathBuf> {
     let base = base
         .filter(|base| base.is_absolute())
         .ok_or_else(|| io::Error::other("could not resolve the local worktree cache"))?;
-    // Packaged Windows hosts can redirect new children of an existing LocalAppData
-    // directory into a different physical parent. Select the physical cache upfront.
     #[cfg(windows)]
     let base = windows_cache_root(base)?;
     Ok(base.join("gemlatch").join("worktrees"))
@@ -302,8 +299,8 @@ pub fn validate_checkout(lease: &Lease) -> io::Result<()> {
     Ok(())
 }
 
-/// A durable receipt binds cleanup to the exact tree reconstructed from a local,
-/// private recovery artifact. It is never treated as permission to delete newer work.
+#[doc = " A durable receipt binds cleanup to the exact tree reconstructed from a local,"]
+#[doc = " private recovery artifact. It is never treated as permission to delete newer work."]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Preservation {
     task_id: String,
@@ -362,7 +359,6 @@ async fn collect_preserved(
     let isolation = lease.isolation.as_ref().expect("isolation checked");
     verify_location(isolation)?;
     let private = private_directory(lease, runtime).await?;
-    // Invalidate a previous cleanup receipt before capturing a new attempt.
     private_write(
         &private.join("manifest.json"),
         &serde_json::to_vec_pretty(&Preservation {
@@ -412,7 +408,6 @@ async fn collect_preserved(
         .into(),
     );
 
-    // Preserve first, then reject unexpected histories. No error path loses data.
     let branch = checked(
         isolation_git(&isolation.worktree_path, runtime).args(["symbolic-ref", "--short", "HEAD"]),
         "verify isolation branch",
@@ -442,8 +437,6 @@ async fn collect_preserved(
     let scope = if scope.as_os_str().is_empty() {
         std::ffi::OsString::from(".")
     } else {
-        // Git uses '/' as the pathspec separator on every platform. Preserve
-        // literal Unix backslashes and non-Unicode names without lossy decoding.
         let mut literal = std::ffi::OsString::from(":(literal)");
         for (index, component) in scope.components().enumerate() {
             if index != 0 {
@@ -463,8 +456,6 @@ async fn collect_preserved(
     let delivery = tree_diff(isolation, runtime, &deliverable_tree, &scopes, true).await?;
     let delivery_path = private.join("delivery.patch");
     private_write(&delivery_path, delivery.as_bytes())?;
-    // Identical bytes applied to the same base already rebuilt full_tree above.
-    // Check the persisted delivery before reusing that verification.
     let delivery_tree = if delivery == patch {
         if crate::budgets::read_file(&delivery_path, MAX_PATCH_BYTES)? != patch.as_bytes() {
             return Err(io::Error::other(
@@ -523,7 +514,6 @@ async fn collect_preserved(
             "create complete scoped delivery commit",
         )
         .await?;
-        // Keep the synthetic delivery reachable without rewriting the task's history.
         checked(
             isolation_git(&isolation.worktree_path, runtime).args([
                 "update-ref",
@@ -682,8 +672,6 @@ async fn private_directory(lease: &Lease, runtime: &RuntimeState) -> io::Result<
     }
     #[cfg(windows)]
     {
-        // Remove inherited access before writing raw content. Resolve the token's
-        // SID, never interpolate a user name into a shell command.
         let identity = checked(
             Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]),
             "resolve recovery artifact owner",
@@ -857,7 +845,7 @@ pub async fn remove(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
     Ok(())
 }
 
-/// Only called after a successful `worktree add -b` and failed task insertion.
+#[doc = " Only called after a successful `worktree add -b` and failed task insertion."]
 pub async fn discard_unsubmitted_branch(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
     let Some(isolation) = &lease.isolation else {
         return Ok(());

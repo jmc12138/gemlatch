@@ -35,7 +35,7 @@ impl AdvicePolicy {
         Self::conservative(global_ceiling).with_operator_limits()
     }
 
-    /// Dedicated execution lanes have known capacity even without model history.
+    #[doc = " Dedicated execution lanes have known capacity even without model history."]
     pub fn fixed_lanes(workers: usize) -> Self {
         Self::lane_defaults(workers).with_operator_limits()
     }
@@ -383,7 +383,6 @@ fn model_candidates(
     item: &BatchTaskItem,
     defaults: &BatchDefaults,
 ) -> (Vec<String>, Option<TaskReasoning>) {
-    // An item reasoning preset supersedes the default model, just as in dispatch.
     if let Some(reasoning) = item.task_reasoning {
         return (Vec::new(), Some(reasoning));
     }
@@ -415,7 +414,6 @@ fn model_candidates(
     if !environment.is_empty() {
         return (environment, None);
     }
-    // Match the actual Task default; avoid advising work for a cooling-down Neon model.
     (vec!["Neon".into()], None)
 }
 

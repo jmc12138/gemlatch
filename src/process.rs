@@ -1,17 +1,17 @@
-//! Supervised process execution, not an OS/filesystem sandbox.
-//!
-//! Both streams are drained concurrently and continuously, including after the
-//! immediate process exits. The deadline covers waiting *and* pipe EOF. Dropping
-//! this future (including task abort) kills the supervised tree via an RAII guard.
-//! Windows creates the process suspended, assigns a non-breakaway Job Object,
-//! then resumes its initial thread; inability to supervise is an error. Unix
-//! uses a new process group (a deliberately daemonizing program can escape it).
-//!
-//! `max_bytes` is a **per-stream raw-byte** retention budget. `HeadTail` keeps
-//! up to 8 KiB at the front and the remaining budget at the back (64 KiB means
-//! 8 KiB + 56 KiB); an omission marker is extra. `Prefix` keeps only the first
-//! `max_bytes`, without a marker, for machine-consumed output such as git diff.
-//! UTF-8 cut points move inward; malformed bytes elsewhere are decoded lossily.
+#![doc = " Supervised process execution, not an OS/filesystem sandbox."]
+#![doc = ""]
+#![doc = " Both streams are drained concurrently and continuously, including after the"]
+#![doc = " immediate process exits. The deadline covers waiting *and* pipe EOF. Dropping"]
+#![doc = " this future (including task abort) kills the supervised tree via an RAII guard."]
+#![doc = " Windows creates the process suspended, assigns a non-breakaway Job Object,"]
+#![doc = " then resumes its initial thread; inability to supervise is an error. Unix"]
+#![doc = " uses a new process group (a deliberately daemonizing program can escape it)."]
+#![doc = ""]
+#![doc = " `max_bytes` is a **per-stream raw-byte** retention budget. `HeadTail` keeps"]
+#![doc = " up to 8 KiB at the front and the remaining budget at the back (64 KiB means"]
+#![doc = " 8 KiB + 56 KiB); an omission marker is extra. `Prefix` keeps only the first"]
+#![doc = " `max_bytes`, without a marker, for machine-consumed output such as git diff."]
+#![doc = " UTF-8 cut points move inward; malformed bytes elsewhere are decoded lossily."]
 
 use std::collections::VecDeque;
 use std::io;
@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 const HEAD_BYTES: usize = 8 * 1024;
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Start a noninteractive Git command even when the caller has no console.
+#[doc = " Start a noninteractive Git command even when the caller has no console."]
 pub fn background_git() -> std::process::Command {
     #[cfg(windows)]
     {
@@ -35,8 +35,6 @@ pub fn background_git() -> std::process::Command {
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
         let mut command = std::process::Command::new("git");
         command.creation_flags(CREATE_NO_WINDOW);
-        // Nested inputs can exceed MAX_PATH under a snapshot or linked worktree.
-        // Keep this process-local even when global and system config are disabled.
         command.args(["-c", "core.longpaths=true"]);
         command
     }
@@ -62,16 +60,16 @@ pub struct ProcessResult {
     pub truncated: bool,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
-    /// Raw bytes actually read, before UTF-8 decoding or truncation. On forced
-    /// termination these do not include bytes a child never managed to write.
+    #[doc = " Raw bytes actually read, before UTF-8 decoding or truncation. On forced"]
+    #[doc = " termination these do not include bytes a child never managed to write."]
     pub stdout_total_bytes: u64,
     pub stderr_total_bytes: u64,
     pub stdout_omitted_bytes: u64,
     pub stderr_omitted_bytes: u64,
 }
 
-/// Run with a per-stream head/tail capture budget. Stdin is closed; stdout and
-/// stderr are always captured. No shell is implicitly added by this function.
+#[doc = " Run with a per-stream head/tail capture budget. Stdin is closed; stdout and"]
+#[doc = " stderr are always captured. No shell is implicitly added by this function."]
 pub async fn run(
     command: Command,
     timeout_ms: u64,
@@ -88,9 +86,9 @@ pub async fn run(
     .await
 }
 
-/// Like `run`, with an explicit output retention policy. A zero timeout or
-/// capture budget is rejected. Unlike shell::execute, this generic runner does
-/// not impose the shell-specific 300-second timeout cap.
+#[doc = " Like `run`, with an explicit output retention policy. A zero timeout or"]
+#[doc = " capture budget is rejected. Unlike shell::execute, this generic runner does"]
+#[doc = " not impose the shell-specific 300-second timeout cap."]
 pub async fn run_with_capture(
     mut command: Command,
     timeout_ms: u64,
@@ -119,7 +117,6 @@ pub async fn run_with_capture(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // There is intentionally no await between spawn and acquiring the guard.
     let (mut child, mut tree) = platform::spawn(&mut command)?;
     let mut stdout_pipe = child
         .stdout
@@ -154,10 +151,6 @@ pub async fn run_with_capture(
         }
     };
 
-    // Also kill descendants after normal completion, even if they closed their
-    // inherited pipes and outlived their parent. Windows closes the job here;
-    // Drop does the same if any earlier operation errors or the future is dropped.
-    // Cleanup is best effort so a kill failure cannot discard the child's result.
     let _ = tree.terminate();
     let (timed_out, cancelled) = match completion {
         Completion::Finished(result) => {
@@ -165,8 +158,6 @@ pub async fn run_with_capture(
             (false, false)
         }
         reason => {
-            // Killing the tree is synchronous; reaping and final pipe draining
-            // are bounded separately, never an unbounded wait after the deadline.
             let _ = child.start_kill();
             let _ = tokio::time::timeout(CLEANUP_TIMEOUT, async {
                 tokio::try_join!(
@@ -278,8 +269,6 @@ impl Capture {
     fn finish(mut self) -> (String, u64) {
         let retained = self.head.len() + self.tail.len();
         if self.total <= retained as u64 {
-            // Do not decode a complete character split between the head/tail
-            // buffers separately when no truncation actually happened.
             self.head.extend(self.tail);
             return (String::from_utf8_lossy(&self.head).into_owned(), 0);
         }
@@ -300,8 +289,8 @@ impl Capture {
     }
 }
 
-/// Strip only an incomplete final UTF-8 sequence, not malformed bytes inside
-/// the retained output (those are handled by from_utf8_lossy).
+#[doc = " Strip only an incomplete final UTF-8 sequence, not malformed bytes inside"]
+#[doc = " the retained output (those are handled by from_utf8_lossy)."]
 fn utf8_prefix_end(bytes: &[u8]) -> usize {
     let Some(mut start) = bytes.len().checked_sub(1) else {
         return 0;
@@ -349,14 +338,12 @@ mod platform {
 
     impl TreeGuard {
         pub(super) fn terminate(&mut self) -> io::Result<()> {
-            // KILL_ON_JOB_CLOSE applies even when the root process has exited.
             drop(self.job.take());
             Ok(())
         }
     }
 
     fn creation_flags(command: &Command) -> u32 {
-        // Tokio replaces the flags at spawn. Keep cmd attached for chcp.
         let program = std::path::Path::new(command.as_std().get_program());
         match program.file_name() {
             Some(name)
@@ -379,8 +366,6 @@ mod platform {
         assert_eq!(creation_flags(&Command::new("cmd.exe")), CREATE_SUSPENDED);
     }
 
-    // OwnedHandle's destructor supplies the kill-on-close RAII semantics even
-    // on panic, future drop or task abort; the handle is not inheritable.
     pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, TreeGuard)> {
         // SAFETY: null security attributes/name request a new non-inheritable,
         // unnamed job. All Windows handles below are owned exactly once.
@@ -403,7 +388,6 @@ mod platform {
             return Err(io::Error::last_os_error());
         }
         let guard = TreeGuard { job: Some(job) };
-        // The primary thread must not execute user code before assignment.
         command.creation_flags(creation_flags(command));
         let child = command.spawn()?;
         let process = child
@@ -413,8 +397,6 @@ mod platform {
             AssignProcessToJobObject(guard.job.as_ref().unwrap().as_raw_handle(), process)
         };
         if assigned == 0 {
-            // Child kill_on_drop kills the still-suspended root; no fallback
-            // to running an unsupervised process is allowed.
             return Err(io::Error::last_os_error());
         }
         resume_initial_thread(
@@ -426,9 +408,6 @@ mod platform {
     }
 
     fn resume_initial_thread(process_id: u32) -> io::Result<()> {
-        // std/tokio deliberately discard CreateProcess's primary thread handle.
-        // CREATE_SUSPENDED guarantees that its one initial thread still exists;
-        // use documented Toolhelp/OpenThread/ResumeThread APIs to recover it.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
@@ -478,8 +457,6 @@ mod platform {
                 // group. A negative PID sends SIGKILL to the entire group.
                 if unsafe { libc::kill(-group, libc::SIGKILL) } == -1 {
                     let error = io::Error::last_os_error();
-                    // A group that has exited (ESRCH) or cannot be signaled
-                    // (EPERM, possible with Chrome helpers on macOS) is non-fatal.
                     if !is_ignorable_kill_errno(error.raw_os_error()) {
                         return Err(error);
                     }

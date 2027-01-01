@@ -20,7 +20,6 @@ async fn spawn_mock_cdp() -> (String, tokio::task::JoinHandle<()>) {
             return;
         };
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-        // Send an unsolicited CDP event before any responses to verify filtering.
         let _ = ws
             .send(Message::Text(
                 json!({"method": "Page.loadEventFired", "params": {"timestamp": 1.0}})
@@ -36,7 +35,6 @@ async fn spawn_mock_cdp() -> (String, tokio::task::JoinHandle<()>) {
             let method = req["method"].as_str().unwrap_or("");
             match method {
                 "Runtime.evaluate" => {
-                    // Emit another noise event first.
                     let _ = ws
                         .send(Message::Text(
                             json!({"method": "Runtime.consoleAPICalled", "params": {}})
@@ -78,19 +76,16 @@ async fn cdp_correlates_ids_ignores_events_and_handles_timeout_and_disconnect() 
     let val = client.eval_json("1 + 1").await.unwrap();
     assert_eq!(val["echo"], "1 + 1");
 
-    // Concurrent calls should correlate cleanly.
     let (r1, r2) = tokio::join!(client.eval_json("first"), client.eval_json("second"));
     assert_eq!(r1.unwrap()["echo"], "first");
     assert_eq!(r2.unwrap()["echo"], "second");
 
-    // Timeout works cleanly.
     let err = client
         .call("Slow.method", json!({}), Duration::from_millis(80))
         .await
         .unwrap_err();
     assert!(matches!(err, CdpError::Timeout { .. }), "{err:?}");
 
-    // Disconnect fails pending call cleanly.
     let err = client
         .call("Disconnect.now", json!({}), Duration::from_secs(2))
         .await
@@ -306,7 +301,6 @@ async fn spawn_attach_mock_cdp(
 
 #[tokio::test]
 async fn cdp_events_and_attach_files_cover_primary_fallback_and_error_paths() {
-    // 1. Primary path: FileChooser interception + menu click + loading -> ready transition.
     let (ws_url, trace, _srv) = spawn_attach_mock_cdp(AttachMockMode::PrimaryMenu).await;
     let client = CdpClient::connect(&ws_url, Duration::from_secs(3))
         .await
@@ -325,7 +319,6 @@ async fn cdp_events_and_attach_files_cover_primary_fallback_and_error_paths() {
         assert!(t.node_id_files.is_empty());
     }
 
-    // 2. Fallback path: no upload button -> DOM.querySelector -> DOM.setFileInputFiles(nodeId).
     let (ws_url2, trace2, _srv2) = spawn_attach_mock_cdp(AttachMockMode::FallbackFileInput).await;
     let client2 = CdpClient::connect(&ws_url2, Duration::from_secs(3))
         .await
@@ -341,7 +334,6 @@ async fn cdp_events_and_attach_files_cover_primary_fallback_and_error_paths() {
         );
     }
 
-    // 3. Upload error path: toast error returns AttachmentFailed.
     let (ws_url3, trace3, _srv3) = spawn_attach_mock_cdp(AttachMockMode::UploadError).await;
     let client3 = CdpClient::connect(&ws_url3, Duration::from_secs(3))
         .await
@@ -378,7 +370,6 @@ async fn mouse_click_retries_only_transient_mouse_moved_timeout() {
                 if kind == "mouseMoved" {
                     moved_seen += 1;
                     if moved_seen == 1 {
-                        // Drop/delay the first mouseMoved beyond the test timeout to simulate hydration stall.
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         continue;
                     }
@@ -448,7 +439,6 @@ async fn standalone_gemlatch_dom_exceptions_append_to_unified_error_log() {
     let bad_selectors = dir.path().join("broken-selectors.toml");
     std::fs::write(&bad_selectors, "input = [unterminated").unwrap();
 
-    // 1. Invalid selectors TOML via real CLI (`probe-cdp`).
     let out1 = std::process::Command::new(env!("CARGO_BIN_EXE_gemlatch"))
         .args(["task", "probe-cdp", "--selectors"])
         .arg(&bad_selectors)
@@ -457,7 +447,6 @@ async fn standalone_gemlatch_dom_exceptions_append_to_unified_error_log() {
         .unwrap();
     assert_eq!(out1.status.code(), Some(1));
 
-    // 2. Real CDP WebSocket DOM exception during page probe (`probe-cdp`).
     let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws_port = ws_listener.local_addr().unwrap().port();
     let ws_srv = tokio::spawn(async move {

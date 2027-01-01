@@ -1,35 +1,22 @@
 #requires -Version 5.1
 [CmdletBinding()]
 param(
-    # Path to the workspace directory exposed through the MCP sandbox.
     [string]$Workspace = $env:GEMINI_MCP_WORKSPACE,
     [int]$Port = 3006,
-    # Used by rotate-key.ps1. The gateway rotates atomically during startup.
     [switch]$RotateKey,
-    # For automated diagnostics only; normal interactive use prints the full URL.
     [switch]$RedactUrl,
     [ValidateSet('cloudflared', 'ngrok', 'ju', 'auto')]
     [string]$Tunnel = 'auto',
     [string]$NgrokDomain = $env:GEMLATCH_NGROK_DOMAIN,
     [ValidateSet('auto', 'http2', 'quic')]
     [string]$TunnelProtocol = 'auto',
-    # Keep precheck verification enabled by default; set this only if one
-    # region fails precheck while another edge connection is registered.
     [switch]$AllowPartialPrecheck,
-    # Opt into the unrestricted shell_exec tool (10 tools). Off by default:
-    # the gateway then runs in safe mode with 9 tools and rejects shell_exec.
     [switch]$EnableShellExec,
-    # Opt into delegation task bus tools (get_pending_task, report_task_done, batch_*, workspace_switch).
     [switch]$EnableDelegate,
-    # Ignore Allow/Deny approval cards when an external auto-allow plugin/CDP helper is active.
     [switch]$IgnoreApprovalCards,
-    # Opt into Web Lead Mode (--enable-web-lead; requires -EnableDelegate). Off by default.
     [switch]$EnableWebLead,
-    # Rotate lead.key atomically during startup (works with -EnableWebLead or standalone while keeping Web Lead off).
     [switch]$RotateLeadKey,
-    # Optional custom path for lead.key (defaults to .runtime\lead.key).
     [string]$LeadKeyFile = '',
-    # Maximum global concurrent delegate workers (1..8).
     [ValidateRange(1, 8)]
     [int]$MaxGlobalWorkers = 4
 )
@@ -38,9 +25,6 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $runtimeDir = Join-Path $repoRoot '.runtime'
-# Resolve the gateway from either a source build (target\release) or a portable
-# unzipped release where gemlatch.exe sits in the extraction root. The actual
-# path is chosen below, after argument validation.
 $sourceBuildExe = Join-Path $repoRoot 'target\release\gemlatch.exe'
 $portableExe = Join-Path $repoRoot 'gemlatch.exe'
 $gatewayExe = $null
@@ -248,8 +232,6 @@ try {
         throw "Workspace directory does not exist: $Workspace"
     }
     $resolvedWorkspace = (Resolve-Path -LiteralPath $Workspace -ErrorAction Stop).ProviderPath
-    # Prefer the source build output, then fall back to the portable layout
-    # (gemlatch.exe next to this script's parent folder).
     if (Test-Path -LiteralPath $sourceBuildExe -PathType Leaf) {
         $gatewayExe = $sourceBuildExe
     } elseif (Test-Path -LiteralPath $portableExe -PathType Leaf) {
@@ -322,16 +304,13 @@ try {
     $previousKey = if (Test-Path -LiteralPath $keyFile -PathType Leaf) { Get-PrivateKey } else { $null }
     $previousLeadKey = if (($EnableWebLead -or $RotateLeadKey) -and (Test-Path -LiteralPath $leadKeyFile -PathType Leaf)) { Get-PrivateKey -Path $leadKeyFile -Label 'lead.key' } else { $null }
 
-    # Stop only this gateway/tunnel pair, never unrelated processes.
     & (Join-Path $PSScriptRoot 'stop.ps1') -Port $Port
     $cleanupNeeded = $true
 
-    # Never load allowlist.toml from inside the sandboxed workspace itself.
     $resolvedRepoRoot = (Resolve-Path -LiteralPath $repoRoot).ProviderPath.TrimEnd('\')
     $workspacePrefix = $resolvedWorkspace.TrimEnd('\') + '\'
     $allowlistArg = $repoAllowlist
     if ($resolvedRepoRoot -ieq $resolvedWorkspace.TrimEnd('\') -or $repoAllowlist.StartsWith($workspacePrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        # Copy allowlist.toml to $env:TEMP so it stays strictly outside --root.
         $runtimeAllowlist = Join-Path $env:TEMP 'gemlatch-allowlist.toml'
         Copy-Item -LiteralPath $repoAllowlist -Destination $runtimeAllowlist -Force
         $allowlistArg = $runtimeAllowlist
@@ -360,7 +339,6 @@ try {
     }
     if ($RotateKey) { $arguments += '--rotate-key' }
 
-    # Both programs log to stderr. Keep stdout separate because Start-Process cannot merge them.
     $gatewayProcess = Start-Process -FilePath $gatewayExe -ArgumentList $arguments -WorkingDirectory $repoRoot `
         -WindowStyle Hidden -RedirectStandardError $gatewayLog `
         -RedirectStandardOutput (Join-Path $runtimeDir 'gateway.stdout.log') -PassThru
@@ -494,7 +472,6 @@ try {
         Write-Host "Cloudflare edge connection registered (protocol=$TunnelProtocol)." -ForegroundColor Green
     }
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    # Probe the actual HTTPS MCP endpoint (or local reverse-proxy for ju) without logging its secret.
     $endpoint = "$origin/mcp/$key"
     $effectiveProbeOrigin = if (-not [string]::IsNullOrWhiteSpace($probeOrigin)) { $probeOrigin } else { $origin }
     $probeEndpoint = "$effectiveProbeOrigin/mcp/$key"

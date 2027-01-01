@@ -268,9 +268,6 @@ fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
 }
 
 fn toolchain_fingerprint(cwd: &Path) -> Option<String> {
-    // Status uses the same Git executable / configuration as the actual preset.
-    // Inherited Git overrides can make this view differ from the sandbox root.
-    // Rather than cache under those overrides, run the actual verifier.
     let mut overrides = std::env::vars_os()
         .filter(|(name, _)| {
             name.to_string_lossy()
@@ -279,9 +276,6 @@ fn toolchain_fingerprint(cwd: &Path) -> Option<String> {
         })
         .collect::<Vec<_>>();
     overrides.sort_unstable();
-    // Permit launcher-injected safe.directory entries (authorization, not a
-    // change to repository inputs). Fail closed for every other override that
-    // could alter the repository or config used by the actual verification.
     let auth_entries = match std::env::var("GIT_CONFIG_COUNT") {
         Ok(count) => count.parse::<usize>().ok().filter(|count| *count <= 64)?,
         Err(std::env::VarError::NotPresent) => 0,

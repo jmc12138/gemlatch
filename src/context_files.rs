@@ -72,7 +72,6 @@ pub(crate) fn parse_context_anchor(raw: &str) -> Result<ContextAnchor, String> {
 }
 
 pub(crate) fn simple_symbol_matches(candidate: &str, requested: &str) -> bool {
-    // Ignore generic arguments, but preserve the owner and any following method.
     fn normalize(value: &str) -> String {
         let mut depth = 0usize;
         let mut name = String::new();

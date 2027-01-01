@@ -53,9 +53,9 @@ struct BatchHealthResponse {
     legacy_lease_active: Option<bool>,
 }
 
-/// Bounded local concurrent future set (up to `MAX_PARALLEL_LIMIT` workers). Avoids `Send` bounds
-/// on inner `execute_delegate_internal` / `run_managed_foreground` futures
-/// while running all active workers concurrently on the Tokio reactor.
+#[doc = " Bounded local concurrent future set (up to `MAX_PARALLEL_LIMIT` workers). Avoids `Send` bounds"]
+#[doc = " on inner `execute_delegate_internal` / `run_managed_foreground` futures"]
+#[doc = " while running all active workers concurrently on the Tokio reactor."]
 struct LocalJoinSet<T> {
     futs: Vec<Pin<Box<dyn Future<Output = T>>>>,
 }
@@ -341,8 +341,8 @@ pub struct PreparedBatchSubmission {
     pub checkpoint: BatchCheckpoint,
 }
 
-/// Lower a batch's next wave when recent results show transport stalls or rate limits.
-/// Never increase above its admitted cap or interpret legitimate long Task generation as failure.
+#[doc = " Lower a batch's next wave when recent results show transport stalls or rate limits."]
+#[doc = " Never increase above its admitted cap or interpret legitimate long Task generation as failure."]
 fn adaptive_wave_cap(cap: usize, items: &[BatchCheckpointItem]) -> usize {
     let mut recent: Vec<_> = items.iter().filter(|i| i.send_phase == "sent" &&
         matches!(i.status.as_str(), "completed" | "failed" | "timed_out" | "rate_limited" | "completed_unreported")).collect();
@@ -357,9 +357,9 @@ fn adaptive_wave_cap(cap: usize, items: &[BatchCheckpointItem]) -> usize {
     cap.max(1)
 }
 
-/// Parse the canonical `preset:<name> [args...]` syntax accepted by MCP batch
-/// submission. Leading/trailing whitespace and an empty preset name are
-/// rejected so a malformed value can never fall through to raw shell execution.
+#[doc = " Parse the canonical `preset:<name> [args...]` syntax accepted by MCP batch"]
+#[doc = " submission. Leading/trailing whitespace and an empty preset name are"]
+#[doc = " rejected so a malformed value can never fall through to raw shell execution."]
 pub fn parse_preset_acceptance_command(command: &str) -> Result<(String, Vec<String>), String> {
     if command.trim() != command {
         return Err(
@@ -392,9 +392,9 @@ fn canonical_preset_command(name: &str, args: &[String]) -> String {
     canonical
 }
 
-/// Validate an inline batch submitted through the local MCP orchestration surface.
-/// File-backed task prompts and relative attachments are intentionally excluded so
-/// a remote worker cannot turn batch submission into an arbitrary local file read.
+#[doc = " Validate an inline batch submitted through the local MCP orchestration surface."]
+#[doc = " File-backed task prompts and relative attachments are intentionally excluded so"]
+#[doc = " a remote worker cannot turn batch submission into an arbitrary local file read."]
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_batch_submission(
     mut manifest: BatchManifest,
@@ -794,15 +794,12 @@ pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usi
     {
         return compact;
     }
-    // Drop optional merge preflight detail before any lossy item trimming.
     if trimmed.merge_readiness.take().is_some()
         && let Ok(compact) = serde_json::to_string(&trimmed)
         && compact.len() <= max_bytes
     {
         return compact;
     }
-    // Detailed timings remain in the saved report. Keep item IDs, evidence
-    // links and aggregate counters in stdout ahead of per-item telemetry.
     if trimmed.items.iter().any(|item| !item.metrics.is_zero()) {
         for item in &mut trimmed.items {
             item.metrics = TaskMetrics::default();
@@ -813,7 +810,6 @@ pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usi
             return compact;
         }
     }
-    // Step 2a: shrink summaries on ordinary completed items first.
     for cap in [128usize, 48, 0] {
         for item in &mut trimmed.items {
             if is_critical_batch_item(item) {
@@ -831,7 +827,6 @@ pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usi
             return compact;
         }
     }
-    // Step 2b: shrink summaries on all items.
     for cap in [128usize, 48, 0] {
         for item in &mut trimmed.items {
             if cap == 0 {
@@ -846,7 +841,6 @@ pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usi
             return compact;
         }
     }
-    // Step 3a: clear report_path on ordinary completed items first.
     for item in &mut trimmed.items {
         if !is_critical_batch_item(item) {
             item.report_path = None;
@@ -857,7 +851,6 @@ pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usi
     {
         return compact;
     }
-    // Step 3b: clear report_path on all items.
     for item in &mut trimmed.items {
         item.report_path = None;
     }
@@ -866,7 +859,6 @@ pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usi
     {
         return compact;
     }
-    // Step 4: drop ordinary completed items before ever dropping critical items.
     while let Some(pos) = trimmed
         .items
         .iter()
@@ -887,7 +879,6 @@ pub fn serialize_bounded_batch_json(report: &BatchDelegateReport, max_bytes: usi
             return compact;
         }
     }
-    // Step 5: minimal fallback JSON.
     let mut minimal =
         serde_json::json!({"exit_code":report.exit_code,"truncated":true,"total":report.total});
     if report.report_error.is_some() {
@@ -1434,7 +1425,6 @@ pub(super) fn validate_and_plan_manifest(
         });
     }
 
-    // Validate depends_on targets and detect cycles via Kahn's algorithm.
     let n = planned.len();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut in_degree: Vec<usize> = vec![0; n];
@@ -1475,9 +1465,7 @@ pub(super) fn validate_and_plan_manifest(
         return Err("dependency cycle detected in batch manifest depends_on graph".into());
     }
 
-    // Concurrent-mode cross-task checks.
     if max_parallel > 1 {
-        // Reachability matrix: reachable[u][v] == true iff v transitively depends on u.
         let mut reachable = vec![vec![false; n]; n];
         for start in 0..n {
             let mut stack = adj[start].clone();
@@ -1733,9 +1721,6 @@ async fn persist_checkpoint(
                     get_json::<BatchCheckpoint>(port, &path, Duration::from_secs(5)).await
                 && current.status == "cancelled"
             {
-                // Cancellation increments the gateway revision. A scheduler
-                // holding the previous revision must observe that durable
-                // stop instead of treating the conflict as a gateway outage.
                 checkpoint.status = "cancelled".into();
                 checkpoint.paused_reason = None;
                 checkpoint.revision = current.revision;
@@ -1744,7 +1729,6 @@ async fn persist_checkpoint(
             return Err(err);
         }
     };
-    // Older gateways do not acknowledge manifest reuse and need full snapshots.
     if let Some(hash) = resp["manifest_hash"].as_str().filter(|s| !s.is_empty()) {
         checkpoint.manifest_hash = hash.to_owned();
         checkpoint.manifest_json = None;
@@ -2226,7 +2210,6 @@ async fn reconcile_resume_checkpoint(
                         precompleted_map.insert(task.index, compact);
                         continue;
                     }
-                    // Still active on gateway — never re-dispatch.
                     cp_item.summary = Some(
                         "Task is still active on gateway; skipped re-dispatch on resume".into(),
                     );
@@ -2234,7 +2217,6 @@ async fn reconcile_resume_checkpoint(
                     continue;
                 }
                 Err(LocalHttpError::HttpStatus { status: 404, .. }) if was_preparing_not_sent => {
-                    // Verified absent before send — safe to re-queue.
                     cp_item.task_id = None;
                     cp_item.status = "queued".into();
                     cp_item.send_phase = "not_sent".into();
@@ -2244,7 +2226,6 @@ async fn reconcile_resume_checkpoint(
                     continue;
                 }
                 Err(_) => {
-                    // 404 or unreachable with non-preparing/post-send state — fail closed without replay.
                     mark_item_send_state_unknown(
                         cp_item,
                         "Could not verify prior task state on gateway; preserved without replay",
@@ -2255,7 +2236,6 @@ async fn reconcile_resume_checkpoint(
             }
         }
 
-        // CRITICAL FAIL-CLOSED RULE: never auto-requeue running or post-send items.
         if cp_item.status == "running"
             || matches!(
                 cp_item.send_phase.as_str(),
@@ -2377,8 +2357,6 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         {
             return invalid("batch checkpoint id or schema mismatch".into());
         }
-        // The progress record and manifest each have their own HTTP budget.
-        // A legacy gateway ignores the query and returns an inline manifest.
         let external = cp.manifest_external;
         if external {
             cp.manifest_json = match get_json(
@@ -2426,8 +2404,6 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 "max_parallel must be between 1 and {MAX_PARALLEL_LIMIT}"
             ));
         }
-        // The saved manifest carries the original isolation contract, including for
-        // v1 checkpoints that did not explicitly inline the per-task settings.
         let original_parallel = manifest.max_parallel.unwrap_or(1).max(cp.max_parallel);
         let mut plan = match validate_and_plan_manifest(
             manifest,
@@ -2467,7 +2443,6 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             return batch_error(&cli, err);
         }
 
-        // Check cooldown if paused due to rate limit.
         if cp.paused_reason.as_deref() == Some("rate_limited")
             && let Ok(cooldowns) = get_json::<BTreeMap<String, u64>>(
                 cli.port,
@@ -2489,7 +2464,6 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             return batch_error(&cli, err);
         }
 
-        // Reconcile existing checkpoint items with strict fail-closed non-replay guarantees.
         let precompleted_map = reconcile_resume_checkpoint(cli.port, &plan, &mut cp).await;
 
         cp.max_parallel = plan.max_parallel;
@@ -2577,7 +2551,6 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         (plan, manifest_dir, cp, HashMap::new(), scheduler_lock)
     };
 
-    // Gateway health preflight.
     let health_res =
         get_json::<BatchHealthResponse>(cli.port, "/health", Duration::from_secs(2)).await;
     if plan.swarm {
@@ -2712,7 +2685,6 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         checkpoint.workspace_root = report_workspace_root.clone();
     }
 
-    // Resolve pinned base_head per unique canonical repo root before dispatching any worker when isolation is used.
     let mut pinned_heads_by_root: HashMap<PathBuf, Option<String>> = HashMap::new();
     let mut pinned_base_head: Option<String> = checkpoint.base_head.clone();
     if plan.needs_base_head {
@@ -2765,7 +2737,6 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
     checkpoint.scheduler_pid = Some(std::process::id());
     checkpoint.scheduler_identity = process_identity(std::process::id());
     checkpoint.scheduler_id = Some(new_managed_id());
-    // A successful initial save reserves the batch id on the gateway.
     let mut checkpoint_path: Option<String> =
         match persist_checkpoint(cli.port, &mut checkpoint).await {
             Ok(path) => path,
@@ -2848,7 +2819,6 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         }
 
         loop {
-            // Propagate dependency failures to pending tasks (fixed-point for chains).
             let mut propagated = true;
             while propagated {
                 propagated = false;
@@ -2880,7 +2850,6 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 }
             }
 
-            // Launch runnable tasks up to max_parallel.
             if !dispatch_paused.is_cancelled()
                 && paused_reason.is_none()
                 && stop_launching_reason.is_none()
@@ -2931,8 +2900,6 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     }
                     ready.push(idx);
                 }
-                // Reserve the entire wave atomically before polling any new worker.
-                // Workers still checkpoint their individual send transitions.
                 if !ready.is_empty() {
                     match persist_checkpoint(cli.port, &mut checkpoint).await {
                         Ok(_) if checkpoint.status == "cancelled" => {
@@ -3133,7 +3100,6 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 error_codes.push(EXIT_NEEDS_HUMAN);
             }
         }
-        // Finalize any remaining Pending or unexpectedly Running items as skipped.
         let mut items_out: Vec<BatchItemCompact> = Vec::with_capacity(n);
         for (idx, state) in states.into_iter().enumerate() {
             match state {

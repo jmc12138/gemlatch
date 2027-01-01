@@ -459,7 +459,6 @@ def summarize_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
             "success_rate": len(successful) / len(selected) if selected else None,
             "failure_count": len(failed),
             "failure_reasons": failures,
-            # Keep the original fields as the successful duration distributions.
             "duration_ms": _distribution(values(successful, "duration_ms")),
             "adjusted_duration_ms": _distribution(values(successful, "adjusted_duration_ms")),
             "all_attempt_duration_ms": _distribution(values(selected, "duration_ms")),

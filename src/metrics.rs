@@ -4,24 +4,24 @@ use serde::{Deserialize, Serialize};
 pub struct TaskMetrics {
     #[serde(default)]
     pub queue_wait_ms: u64,
-    /// Legacy aggregate from tab selection through send and dispatch pacing.
+    #[doc = " Legacy aggregate from tab selection through send and dispatch pacing."]
     #[serde(default)]
     pub cdp_dispatch_wait_ms: u64,
-    /// Legacy post-send watchdog time minus acceptance, not model inference.
+    #[doc = " Legacy post-send watchdog time minus acceptance, not model inference."]
     #[serde(default)]
     pub generation_ms: u64,
-    /// The initial UI-lock wait, excluding tab selection and lock hold.
+    #[doc = " The initial UI-lock wait, excluding tab selection and lock hold."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cdp_ui_lock_wait_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cdp_connect_ms: Option<u64>,
-    /// Under-lock browser readiness, gates, attachments and send confirmation.
+    #[doc = " Under-lock browser readiness, gates, attachments and send confirmation."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cdp_prepare_and_send_ms: Option<u64>,
-    /// Entire initial UI-lock hold, including activation and configured pacing.
+    #[doc = " Entire initial UI-lock hold, including activation and configured pacing."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cdp_ui_lock_held_ms: Option<u64>,
-    /// Post-send observation, including monitoring/worker/tool/acceptance time.
+    #[doc = " Post-send observation, including monitoring/worker/tool/acceptance time."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_send_observation_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,10 +36,10 @@ pub struct TaskMetrics {
     pub acceptance_ms: u64,
     #[serde(default)]
     pub worktree_prepare_ms: u64,
-    /// Count of rate-limit responses observed, including terminal exits.
+    #[doc = " Count of rate-limit responses observed, including terminal exits."]
     #[serde(default)]
     pub rate_limit_events: u64,
-    /// Count of actual retry attempts, not advisory cooldowns.
+    #[doc = " Count of actual retry attempts, not advisory cooldowns."]
     #[serde(default)]
     pub rate_limit_retries: u64,
     #[serde(default)]
@@ -50,10 +50,10 @@ pub struct TaskMetrics {
     pub total_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_model_turns: Option<u64>,
-    /// Serialized MCP call parameters, excluding the JSON-RPC/HTTP envelope.
+    #[doc = " Serialized MCP call parameters, excluding the JSON-RPC/HTTP envelope."]
     #[serde(default)]
     pub mcp_request_bytes: u64,
-    /// Serialized MCP tool result, excluding the JSON-RPC/HTTP envelope.
+    #[doc = " Serialized MCP tool result, excluding the JSON-RPC/HTTP envelope."]
     #[serde(default)]
     pub mcp_response_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,7 +82,6 @@ pub struct BatchMetrics {
     pub cdp_dispatch_wait_ms: u64,
     #[serde(default)]
     pub generation_ms: u64,
-    // Sums of measured task spans; they may overlap and are not wall time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cdp_ui_lock_wait_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

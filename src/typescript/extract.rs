@@ -4,8 +4,8 @@ use super::lexer::Kind;
 use super::parser::{Callable, Parser, TypeEnd};
 
 impl<'a> Parser<'a> {
-    /// Skip an entire statement, not merely braces: unbraced control bodies
-    /// must not turn their function/const declarations into file-level entries.
+    #[doc = " Skip an entire statement, not merely braces: unbraced control bodies"]
+    #[doc = " must not turn their function/const declarations into file-level entries."]
     pub(super) fn statement_end(&self, start: usize, limit: usize) -> usize {
         self.statement_end_inner(start, limit, 0)
     }
@@ -164,8 +164,6 @@ impl<'a> Parser<'a> {
         if start >= limit || depth >= 64 {
             return None;
         }
-        // Parentheses enclosing the initializer (optionally followed by a
-        // type assertion) are transparent, but an invoked IIFE is not.
         if self.text(start) == "("
             && self.mates[start] < limit
             && (self.mates[start] + 1 == limit
@@ -207,8 +205,6 @@ impl<'a> Parser<'a> {
                 elided: false,
             });
         }
-        // React.memo / React.forwardRef and their unqualified imports. Do not
-        // classify arbitrary calls (or callbacks passed to them) as components.
         i = start;
         if !self.word(i) {
             return None;
@@ -234,8 +230,6 @@ impl<'a> Parser<'a> {
             inner.elided = true;
             Some(inner)
         } else if arg_end > i + 1 {
-            // memo(ExistingComponent): retain its first argument, not a custom
-            // comparator callback (which can contain arbitrary declarations).
             Some(Callable {
                 end: arg_end,
                 closings: 1,
@@ -248,7 +242,6 @@ impl<'a> Parser<'a> {
 
     fn member_name(&self, mut i: usize, limit: usize) -> Option<(usize, usize)> {
         i = self.decorators_end(i, limit);
-        // A modifier can itself be a method name: static(), get(), async(), …
         while matches!(
             self.text(i),
             "public"
@@ -396,7 +389,6 @@ impl<'a> Parser<'a> {
             if !result.is_empty() && !tight_left && !tight_right {
                 result.push(' ');
             }
-            // An entry must stay on one line, even with multiline defaults.
             for (n, part) in text.split_whitespace().enumerate() {
                 if n > 0 {
                     result.push(' ');

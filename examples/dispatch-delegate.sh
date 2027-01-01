@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Single-turn dispatch helper for `gemlatch delegate` on Linux / macOS.
 set -euo pipefail
 
 TASK_FILE=""

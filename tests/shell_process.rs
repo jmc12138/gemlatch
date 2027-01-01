@@ -20,7 +20,6 @@ fn fixture_command(mode: &str) -> Command {
     command
 }
 
-// Only subprocesses with the explicit fixture environment variable sleep.
 #[test]
 #[allow(
     clippy::zombie_processes,
@@ -45,9 +44,6 @@ fn fixture_process() {
         )
         .unwrap();
         if mode == "tree_exit" {
-            // Dropping std::process::Child does not terminate the descendant.
-            // It inherits stdout/stderr, so the runner must still enforce its
-            // deadline after this immediate parent has exited successfully.
             return;
         }
         std::thread::sleep(Duration::from_secs(30));
@@ -106,8 +102,6 @@ async fn dropping_future_via_task_abort_kills_descendant_tree() {
         }
     })
     .await;
-    // Always abort, including a failed fixture startup, to avoid leaving a
-    // background task alive when an assertion fails.
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     let pid = published.expect("fixture did not publish its PID within 5 seconds");
@@ -162,8 +156,6 @@ async fn assert_process_exited(pid: u32) {
 async fn assert_process_exited(pid: u32) {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            // An orphaned descendant can remain a zombie until the host's init
-            // reaps it; that is already terminated, not a surviving process.
             if let Ok(stat) = tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await
                 && stat
                     .rsplit_once(')')

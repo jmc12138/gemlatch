@@ -131,7 +131,7 @@ pub struct IsolationResult {
     pub worktree_prepare_ms: u64,
 }
 
-/// Separate versioned record keeps historical leases readable.
+#[doc = " Separate versioned record keeps historical leases readable."]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkerHealth {
@@ -213,7 +213,7 @@ pub struct BatchCheckpoint {
     #[serde(default)]
     pub origin: BatchOrigin,
     pub max_parallel: usize,
-    /// Opted-in adaptive wave scheduling; false omitted for legacy checkpoint compatibility.
+    #[doc = " Opted-in adaptive wave scheduling; false omitted for legacy checkpoint compatibility."]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adaptive_parallelism: bool,
     pub base_head: Option<String>,
@@ -221,11 +221,11 @@ pub struct BatchCheckpoint {
     pub scheduler_pid: Option<u32>,
     pub scheduler_identity: Option<String>,
     pub scheduler_id: Option<String>,
-    /// Advances on full scheduler saves. Gateway item updates merge into that revision.
+    #[doc = " Advances on full scheduler saves. Gateway item updates merge into that revision."]
     pub revision: u64,
     pub manifest_hash: String,
     pub manifest_json: Option<serde_json::Value>,
-    /// Set on disk and in progress responses. Full reads hydrate the manifest.
+    #[doc = " Set on disk and in progress responses. Full reads hydrate the manifest."]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub manifest_external: bool,
     pub created_at: String,
@@ -313,7 +313,7 @@ pub struct RuntimeState {
     recovery: PathBuf,
     batches: PathBuf,
     batch_summaries: Mutex<BTreeMap<PathBuf, CachedSummary>>,
-    /// Serialize progress read/modify/write without waiting for unrelated Git operations.
+    #[doc = " Serialize progress read/modify/write without waiting for unrelated Git operations."]
     pub batch_update: tokio::sync::Mutex<()>,
     batch_changed: tokio::sync::watch::Sender<u64>,
     cooldown_lock: Mutex<()>,
@@ -349,8 +349,8 @@ impl RuntimeState {
         })
     }
 
-    /// Retain all recovery artifacts until explicit operator cleanup. Refuse new
-    /// managed tasks at the budget instead of evicting possibly referenced data.
+    #[doc = " Retain all recovery artifacts until explicit operator cleanup. Refuse new"]
+    #[doc = " managed tasks at the budget instead of evicting possibly referenced data."]
     pub fn ensure_report_capacity(&self) -> io::Result<()> {
         let mut count = 0usize;
         let mut bytes = 0u64;
@@ -359,7 +359,6 @@ impl RuntimeState {
             for entry in fs::read_dir(directory)? {
                 let entry = entry?;
                 count += 1;
-                // On Windows directory enumeration already supplies the file size and kind.
                 let metadata = entry.metadata()?;
                 if metadata.is_dir() && !metadata.file_type().is_symlink() {
                     directories.push(entry.path());
@@ -683,9 +682,9 @@ impl RuntimeState {
         write_atomic(&self.batch_change_log_path(&checkpoint.batch_id)?, &bytes)
     }
 
-    /// Return changed item indexes since `after_token`. If the bounded history no
-    /// longer contains a complete token chain, return every current item and set
-    /// `resync_required` so callers treat the result as a full snapshot.
+    #[doc = " Return changed item indexes since `after_token`. If the bounded history no"]
+    #[doc = " longer contains a complete token chain, return every current item and set"]
+    #[doc = " `resync_required` so callers treat the result as a full snapshot."]
     pub fn batch_changed_items_since(
         &self,
         checkpoint: &BatchCheckpoint,
@@ -785,8 +784,8 @@ impl RuntimeState {
         Ok(self.batches.join(format!("{hash}.manifest")))
     }
 
-    /// Progress updates use the small record directly. Full reads and resume also
-    /// verify and hydrate the saved manifest, including legacy inline manifests.
+    #[doc = " Progress updates use the small record directly. Full reads and resume also"]
+    #[doc = " verify and hydrate the saved manifest, including legacy inline manifests."]
     pub fn batch_progress(&self, batch_id: &str) -> io::Result<Option<BatchCheckpoint>> {
         let path = self.batch_checkpoint_path(batch_id)?;
         let cp = read_json::<BatchCheckpoint>(&path, crate::budgets::REPORT_BYTES)?;
@@ -819,8 +818,8 @@ impl RuntimeState {
         Ok(cp)
     }
 
-    /// Publish immutable data first. A crash before the atomic progress rename
-    /// leaves the previous revision and its manifest readable together.
+    #[doc = " Publish immutable data first. A crash before the atomic progress rename"]
+    #[doc = " leaves the previous revision and its manifest readable together."]
     pub fn prepare_batch_manifest(&self, cp: &mut BatchCheckpoint) -> io::Result<()> {
         if let Some(manifest) = &cp.manifest_json {
             let encoded = crate::budgets::encode_json(manifest, crate::budgets::REPORT_BYTES)?;
@@ -904,7 +903,7 @@ impl RuntimeState {
         Ok(summaries)
     }
 
-    /// Active durable batch IDs; uses the bounded/cached progress summaries.
+    #[doc = " Active durable batch IDs; uses the bounded/cached progress summaries."]
     pub fn active_batch_ids(&self) -> io::Result<Vec<String>> {
         Ok(self.list_batch_summaries()?.into_iter()
             .filter(|summary| matches!(summary.status.as_str(), "queued" | "running"))
@@ -912,7 +911,7 @@ impl RuntimeState {
             .collect())
     }
 
-    /// Recent progress records, without hydrating large saved manifests.
+    #[doc = " Recent progress records, without hydrating large saved manifests."]
     pub fn recent_batch_progress(&self, limit: usize) -> io::Result<Vec<BatchCheckpoint>> {
         let mut summaries = self.list_batch_summaries()?;
         summaries.sort_by(|a,b| b.updated_at.cmp(&a.updated_at));
@@ -945,7 +944,6 @@ impl RuntimeState {
         {
             return Ok(Some(cached.summary.clone()));
         }
-        // Do not hold the cache lock during legacy manifest reads or validation.
         let Some(cp) = self.batch_progress(id)? else {
             return Ok(None);
         };
@@ -964,7 +962,7 @@ impl RuntimeState {
         Ok(Some(summary))
     }
 
-    /// Bound the complete list while building it, even for long-lived gateways.
+    #[doc = " Bound the complete list while building it, even for long-lived gateways."]
     pub fn batch_history_json(&self) -> io::Result<Vec<u8>> {
         let mut output = vec![b'['];
         for path in self.batch_paths()?.keys() {
@@ -1219,7 +1217,6 @@ fn read_json<T: DeserializeOwned>(path: &Path, limit: usize) -> io::Result<Optio
 fn read_json_contents<T: DeserializeOwned>(path: &Path, limit: usize) -> io::Result<Option<T>> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
-        // A concurrent release may remove the lease after the metadata check.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
@@ -1239,11 +1236,11 @@ pub fn worker_may_be_alive(pid: u32, recorded_identity: Option<&str>) -> bool {
     }
     match (recorded_identity, process_identity(pid)) {
         (Some(expected), Some(current)) => expected == current,
-        _ => true, // permission or inspection failure is not proof of PID reuse
+        _ => true,
     }
 }
 
-/// Process start identity prevents a recycled PID from owning an old lease.
+#[doc = " Process start identity prevents a recycled PID from owning an old lease."]
 #[cfg(windows)]
 pub fn process_identity(pid: u32) -> Option<String> {
     use windows_sys::Win32::{
@@ -1303,7 +1300,6 @@ pub fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    // A process that denies inspection may still own the lease.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
@@ -1330,7 +1326,6 @@ mod tests {
         assert!(fs::symlink_metadata(&record).unwrap().file_type().is_file());
         fs::remove_file(&record).unwrap();
 
-        // Exercise the open immediately following read_json's metadata check.
         assert_eq!(
             read_json_contents::<serde_json::Value>(&record, 64).unwrap(),
             None
@@ -1406,15 +1401,12 @@ mod tests {
     }
 }
 
-/// Kernel-owned exclusive lock: crashes release ownership without stale lock deletion.
+#[doc = " Kernel-owned exclusive lock: crashes release ownership without stale lock deletion."]
 pub struct WorkspaceLock {
     _file: fs::File,
 }
 impl Drop for WorkspaceLock {
     fn drop(&mut self) {
-        // On Unix the lock belongs to the open file description. A child
-        // concurrently starting up may still hold an inherited descriptor,
-        // so closing our descriptor alone need not release ownership yet.
         if let Err(error) = self._file.unlock() {
             eprintln!("workspace lock release failed: {error}");
         }
@@ -1476,8 +1468,6 @@ mod recovery_tests {
     fn workspace_lock_release_does_not_wait_for_inherited_descriptor() {
         let temp = tempfile::tempdir().unwrap();
         let owner = WorkspaceLock::acquire(temp.path()).unwrap();
-        // dup shares the same open file description, as does a descriptor
-        // inherited across fork before the child's close-on-exec runs.
         let inherited = owner._file.try_clone().unwrap();
         drop(owner);
         let next = WorkspaceLock::acquire(temp.path()).unwrap();
@@ -1598,7 +1588,6 @@ mod recovery_tests {
         let all_rec = runtime.all_recovery_diagnostics().unwrap();
         assert_eq!(all_rec.len(), 2);
 
-        // Clearing task A leaves task B and legacy task C intact.
         runtime.clear_lease_for("t_aaaa").unwrap();
         assert!(runtime.lease_for("t_aaaa").unwrap().is_none());
         assert!(runtime.worker_health_for("t_aaaa").unwrap().is_none());
@@ -1606,7 +1595,6 @@ mod recovery_tests {
         assert!(runtime.lease_for("t_bbbb").unwrap().is_some());
         assert!(runtime.lease_for("t_cccc").unwrap().is_some());
 
-        // Clearing legacy task C removes legacy lease + recovery.
         runtime.clear_lease_for("t_cccc").unwrap();
         assert!(runtime.legacy_lease().unwrap().is_none());
         assert!(runtime.lease_for("t_cccc").unwrap().is_none());

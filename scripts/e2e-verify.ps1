@@ -129,7 +129,6 @@ function Get-GitStatus {
     return [pscustomobject]@{ ExitCode = $code; Lines = @($output | ForEach-Object { [string]$_ }) }
 }
 
-# Resolve workspace from -Workspace, running gateway process --root, or last-workspace.txt.
 $WorkspaceRoot = $Workspace
 if ([string]::IsNullOrWhiteSpace($WorkspaceRoot)) {
     try {

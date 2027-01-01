@@ -61,7 +61,6 @@ const DEFAULT_READY_TIMEOUT_SEC: u64 = 60;
 const MISSING_GATE_HYDRATION_GRACE: Duration = Duration::from_secs(20);
 
 fn missing_gate_grace_elapsed(elapsed: Duration, ready_timeout: Duration) -> bool {
-    // Respect a caller-shortened overall readiness deadline; start explicit gate verification only after the bounded grace.
     elapsed >= MISSING_GATE_HYDRATION_GRACE.min(ready_timeout)
 }
 
@@ -269,7 +268,6 @@ impl DelegatePage<'_> {
             )
             .await;
             report.retry_after_sec = Some(retry);
-            // A terminal rate limit records an event, not a retry or an actual wait.
             report.metrics.rate_limit_events = report.metrics.rate_limit_events.saturating_add(1);
             update_persisted_full_report(&mut report);
             return confirmed_report(report, confirmation);
@@ -284,7 +282,6 @@ impl DelegatePage<'_> {
         let reply = {
             let captured = self.capture_reply(reply_preview).await;
             if approval_card && captured.is_empty() {
-                // The approval UI can mount just before the partial text appears.
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 self.capture_reply(reply_preview).await
             } else {
@@ -416,8 +413,6 @@ impl PreparedDelegate {
     }
 }
 
-// Managed tasks finalize through the worker. Cancelling them here would replace
-// the failure reason in their durable report with a generic cancellation.
 async fn handle_dispatch_error(opts: &DelegateOptions, task_id: &str, blocking: bool) {
     if blocking && let Some(pause) = &opts.dispatch_paused {
         pause.cancel();
@@ -488,7 +483,6 @@ async fn patch_batch_item(
         payload["process_identity"] = json!(v);
     }
     let path = format!("/local/batches/{batch_id}/item");
-    // A review shares the primary index. Its task id must never replace the writer's.
     if opts.model_source.as_deref() == Some("review") {
         if send_phase != Some("sending") {
             return Ok(());
@@ -525,10 +519,7 @@ pub(super) async fn execute_delegate_internal(
     result
 }
 
-// Apply installation defaults only after item/CLI/defaults/environment resolution.
 pub(super) fn apply_model_policy(opts: &mut DelegateOptions) {
-    // The local Task workflow defaults to Neon, independent of prompt type.
-    // Explicit model and reasoning selections remain authoritative.
     if opts.ui_mode.is_none() {
         opts.ui_mode = Some("task".to_owned());
     }
@@ -545,7 +536,6 @@ pub(super) fn apply_model_policy(opts: &mut DelegateOptions) {
         && opts.web_model_candidates.is_empty()
     {
         opts.web_model_candidates.push("Neon".into());
-        // Review dispatch relies on this source to protect the primary task ID.
         if opts.model_source.as_deref() != Some("review") {
             opts.model_source = Some("default-neon".into());
         }
@@ -1075,6 +1065,8 @@ pub(super) async fn execute_prepared(
             handle_dispatch_error(&opts, &task_id, true).await;
             let kind = if err.starts_with("Gemini chat tab limit reached") {
                 DelegateErrorKind::TabCapacity
+            } else if err.starts_with("Gemini pool human action required") && err.contains("rate limited; wait normally") {
+                DelegateErrorKind::RateLimited
             } else if err.starts_with("Gemini pool human action required") {
                 DelegateErrorKind::HumanRequired
             } else { DelegateErrorKind::CdpUnavailable };
@@ -1082,9 +1074,6 @@ pub(super) async fn execute_prepared(
         }
     };
     if super::session::fixed_chat_lanes_enabled() {
-        // The selector has proven the lane role, exact last receipt, idle
-        // state and a fresh lease. Use the conversation already in that lane,
-        // never a different role or an additional browser tab.
         if opened_new_tab{handle_dispatch_error(&opts,&task_id,true).await;return Err(DelegateError::new(DelegateErrorKind::LocalError,"fixed lane unexpectedly opened an additional tab").with_send_phase("not_sent"));}
         if is_specific_gemini_chat_url(&target.url)&&skip_mention{
             let prior=super::session::fixed_lane_prior_task(&target.id).map_err(|e|DelegateError::new(DelegateErrorKind::LocalError,e).with_send_phase("not_sent"))?.ok_or_else(||DelegateError::new(DelegateErrorKind::LocalError,"fixed conversation last task cannot be verified").with_send_phase("not_sent"))?;
@@ -1097,9 +1086,6 @@ pub(super) async fn execute_prepared(
             handle_dispatch_error(&opts,&task_id,true).await;return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable,"fixed lane is neither a verified prior conversation nor first-use landing").with_send_phase("not_sent"));
         }
     }else if opts.tab_url.as_deref().is_some_and(|expected|!gemini_tab_urls_match(&target.url,expected)) {
-        // Selector may return a verified idle existing pool landing only for
-        // the exact operator continuation preference. The work specification
-        // and task nonce remain unchanged; only the browser context is fresh.
         if opts.continuation_prior_task_id.is_some()&&dedicated_browser_pool()&&!opened_new_tab&&!skip_mention&&is_fresh_gemini_app_url(&target.url) {
             opts.tab_url=None;
             opts.continue_chat=false;
@@ -1109,8 +1095,6 @@ pub(super) async fn execute_prepared(
             return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable,"selected conversation does not match continuation preference").with_send_phase("not_sent"));
         }
     }
-    // Record origin while the target lease is held. Failure disables later host cleanup;
-    // it does not interrupt dispatch or convert an adopted user tab into a managed tab.
     let _ = super::cdp_lease::remember_managed_tab(
         opts.cdp_port, &target.id, Some(&task_id), opts.batch_id.as_deref(), opened_new_tab,
     );
@@ -1195,7 +1179,6 @@ pub(super) async fn execute_prepared(
         }
     };
     let ui_hold_started = Instant::now();
-    // Best-effort bring tab forward so Chrome does not throttle cold-start hydration.
     let _ = activate_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
     let connect_started = Instant::now();
     let cdp = match CdpClient::connect(ws_url, Duration::from_secs(5)).await {
@@ -1405,14 +1388,10 @@ pub(super) async fn execute_prepared(
         && let Some(report_path)=report.report_path.as_deref()
     {
         if let Err(e)=super::session::persist_fixed_lane_chat(opts.cdp_port,&session_state.target_id,&task_id,chat_url,report_path).await{
-            // Preserve the task receipt. Do not reclaim or send anything else
-            // into a lane whose durable binding is uncertain.
             eprintln!("gemlatch: fixed lane receipt persistence failed: {e}");
         }
     }
     if opts.managed.is_none()&&report.send_phase.as_deref()==Some("not_sent"){if let Err(e)=super::session::release_fixed_unsent(opts.cdp_port,&task_id).await{eprintln!("gemlatch: fixed lane unsent settlement failed: {e}");}}
-    // Only the current recorded managed task may recycle, including a reused
-    // managed landing. Never navigate a user-owned or explicitly supplied tab.
     let origin = super::cdp_lease::managed_tab_origin(opts.cdp_port, &session_state.target_id)
         .ok().flatten();
     if cleanup_owns_current_tab(origin.as_ref(), &task_id, opts.batch_id.as_deref(), opts.tab_url.as_deref())
@@ -1606,10 +1585,6 @@ impl DelegatePage<'_> {
                         break baseline;
                     }
                 } else if page_interactive {
-                    // Heavy promo assets on Gemini landing pages can keep readyState="interactive"
-                    // long after Angular/Quill controls are mounted. Require two consecutive
-                    // responsive probes even when gates are mounted so initial hydration settles
-                    // before dispatching CDP mouse clicks.
                     interactive_ready_streak = interactive_ready_streak.saturating_add(1);
                     let interactive_ok =
                         interactive_ready_streak >= 2 && (!has_gates || gates_mounted);
@@ -1640,7 +1615,6 @@ impl DelegatePage<'_> {
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         };
-        // Hard fail-closed gate for UI mode (e.g. "task") and Web model candidates.
         if let Some(req_mode) = opts.ui_mode.as_deref() {
             if opts.continue_chat && web_meta.ui_mode.is_none() {
                 let saved_mode = session.and_then(|s| s.ui_mode.as_deref());
@@ -1855,9 +1829,6 @@ impl DelegatePage<'_> {
                     .with_send_phase("send_state_unknown"),
                 ));
             }
-            // The exact task was claimed despite the missing page acknowledgement.
-            // A known fresh landing may now bind the created chat once, but only
-            // when that page also exposes our exact task ID in its user turn.
             *allow_created_chat = is_fresh_gemini_app_url(current_url);
         }
         web_meta.send_phase = Some("sent".into());
@@ -1974,7 +1945,6 @@ try {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // Dropping the child keeps the notification running and lets Tokio reap it.
         let _ = tokio::process::Command::from(command).spawn();
     }
 }
@@ -2133,8 +2103,6 @@ impl ReplyStability {
         self.idle_samples >= 3
     }
 
-    // A task-specific closing delimiter lets us recheck an idle DOM sooner.
-    // Unmarked output always uses the normal three spaced idle samples.
     fn marked_ready(&mut self, probe: &PageProbe, nonce: Option<&str>, idle: bool) -> bool {
         if !idle
             || probe.generating
@@ -2168,8 +2136,8 @@ fn available_reply<'a>(preview: &'a str, saved_reply: Option<&'a str>) -> &'a st
     }
 }
 
-/// Acceptance may outlive execution, but its allowance is fixed at first observation.
-/// Wall time identifies the phase start; monotonic time enforces the frozen deadline.
+#[doc = " Acceptance may outlive execution, but its allowance is fixed at first observation."]
+#[doc = " Wall time identifies the phase start; monotonic time enforces the frozen deadline."]
 struct AcceptanceDeadline {
     execution: Instant,
     execution_unix: u64,
@@ -2255,7 +2223,6 @@ async fn watchdog_loop(
             page.task_id
         );
         let wait_fut = async { Ok(observe_task(page.opts.port, &wait_path).await) };
-        // Break out even when the gateway long poll has yet to return.
         let probe_fut = async {
             match observe_page(&mut page.cdp, page.selectors).await {
                 Ok(probe) => match HumanBlock::from_probe_with_options(
@@ -2295,7 +2262,6 @@ async fn watchdog_loop(
         let round = match round {
             Ok(result) => result,
             Err(_) => {
-                // A tool may have begun acceptance while the page probe was stalled.
                 let path = format!("/local/tasks/{}", page.task_id);
                 if let Ok(env) = Box::pin(get_json::<TaskEnvelope>(
                     page.opts.port,
@@ -2421,8 +2387,6 @@ async fn watchdog_loop(
             Err(err) => return Err(page.cdp_monitor_error(err).await),
         };
         if !bound_probe {
-            // Keep observing the exact task bus receipt, but never consume an
-            // unrelated browser reply or send a follow-up into that conversation.
             stability.reset_idle();
             sleep_remainder(iter_started, Duration::from_millis(500)).await;
             continue;
@@ -2441,10 +2405,6 @@ async fn watchdog_loop(
             env.mcp_heartbeat.in_flight_calls > 0
                 || (!read_only && recent_activity(&env.mcp_heartbeat, Duration::from_secs(15)))
         });
-        // Gemini Web virtualizes the conversation and keeps at most ~10 rendered replies, so a
-        // long `--continue` chat can hold `reply_count == baseline_replies` after a new reply
-        // replaced the oldest one. Treat a changed last-reply fingerprint or length as a new
-        // reply as well.
         let has_new_reply = (probe.reply_count > baseline_replies
             || (probe.reply_count > 0
                 && (probe.last_reply_fingerprint != baseline_fingerprint
@@ -3077,20 +3037,17 @@ mod tests {
             acceptance_started_unix: 1050,
             ..Default::default()
         };
-        // First fresh observation can arrive after the execution timeout.
         let deadline = budget.observe(start + Duration::from_secs(62), 1062, &heartbeat, 600, 2);
         assert_eq!(deadline, start + Duration::from_secs(1280));
         assert_eq!(
             budget.observe(start + Duration::from_secs(600), 1600, &heartbeat, 600, 2),
             deadline
         );
-        // Concurrent reads cannot hide the dedicated acceptance state.
         heartbeat.last_tool_name = Some("batch_read".into());
         assert_eq!(
             budget.observe(start + Duration::from_secs(601), 1601, &heartbeat, 600, 2),
             deadline
         );
-        // Wall-clock rollback cannot renew the same phase's frozen allowance.
         assert_eq!(
             budget.observe(start + Duration::from_secs(700), 1060, &heartbeat, 600, 2),
             deadline

@@ -14,8 +14,6 @@ fn conflict(message: impl std::fmt::Display) -> HttpError {
     error(StatusCode::CONFLICT, "batch_resume_blocked", message)
 }
 
-// This is only a conservative preview. The durable scheduler independently
-// reconciles task IDs, gateway reports and send phases before dispatching.
 fn candidate(item: &BatchCheckpointItem) -> bool {
     if item.status == "completed"
         || item.exit_code == Some(EXIT_COMPLETED)
@@ -59,8 +57,6 @@ pub(super) async fn resume_batch(
     if cp.items.is_empty() || manifest.tasks.len() != cp.items.len() {
         return Err(conflict("Saved batch task count does not match its manifest"));
     }
-    // Use the same token as batch_status/batch_wait (the progress record
-    // excludes an externally stored manifest).
     let progress = runtime.batch_progress(&batch_id).map_err(internal)?
         .ok_or_else(|| conflict("Checkpoint disappeared"))?;
     let token = RuntimeState::batch_state_token(&progress);
@@ -99,8 +95,6 @@ pub(super) async fn resume_batch(
     if other_launch {
         blockers.push("another_batch_scheduler_is_launching_or_running".into());
     }
-    // The cached history is lightweight and also covers CLI schedulers
-    // not started by this gateway instance.
     let summaries = runtime.list_batch_summaries().map_err(internal)?;
     if summaries.iter().any(|summary| {
         let Ok(value) = serde_json::to_value(summary) else { return true; };
@@ -134,8 +128,6 @@ pub(super) async fn resume_batch(
         blockers.push("quota_cooldown_active".into());
     }
 
-    // An external CLI scheduler may own the same batch even before its PID
-    // reaches the checkpoint. The real scheduler reacquires this OS lock.
     match WorkspaceLock::acquire_batch(state.port, &batch_id) {
         Ok(lock) => drop(lock),
         Err(_) => blockers.push("batch_scheduler_lock_is_unavailable".into()),

@@ -1,7 +1,7 @@
-//! Small timestamp compatibility layer backed by maintained Jiff primitives.
-//!
-//! Persisted timestamps retain the existing RFC 3339 representation. This is
-//! intentionally limited to the formats used by GemLatch, not a general date API.
+#![doc = " Small timestamp compatibility layer backed by maintained Jiff primitives."]
+#![doc = ""]
+#![doc = " Persisted timestamps retain the existing RFC 3339 representation. This is"]
+#![doc = " intentionally limited to the formats used by GemLatch, not a general date API."]
 use std::marker::PhantomData;
 use std::ops::{Add, Sub};
 use std::str::FromStr;
@@ -40,7 +40,6 @@ pub struct LocalDateTime(jiff::ZonedDateTime);
 
 impl LocalDateTime {
     pub fn format(&self, pattern: &str) -> String {
-        // Chrono's bare %3f is milliseconds without a decimal point.
         self.0.strftime(pattern).to_string()
     }
 }

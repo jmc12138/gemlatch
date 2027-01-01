@@ -1,13 +1,13 @@
-//! Protocol-safe secret redaction shield.
-//!
-//! Every egress path (tool responses, `state.json`, `tasks.json`, delegate
-//! reports) runs raw text through [`Redactor`] *before* line slicing, byte
-//! truncation or JSON serialization. Redaction never changes the number of
-//! newlines, so line numbers stay meaningful after redaction.
-//!
-//! This is a best-effort text filter, not a data-loss-prevention boundary: it
-//! does not inspect image pixels and cannot recognize an unmarked key body
-//! (for example the tail of a PEM file printed without its header).
+#![doc = " Protocol-safe secret redaction shield."]
+#![doc = ""]
+#![doc = " Every egress path (tool responses, `state.json`, `tasks.json`, delegate"]
+#![doc = " reports) runs raw text through [`Redactor`] *before* line slicing, byte"]
+#![doc = " truncation or JSON serialization. Redaction never changes the number of"]
+#![doc = " newlines, so line numbers stay meaningful after redaction."]
+#![doc = ""]
+#![doc = " This is a best-effort text filter, not a data-loss-prevention boundary: it"]
+#![doc = " does not inspect image pixels and cannot recognize an unmarked key body"]
+#![doc = " (for example the tail of a PEM file printed without its header)."]
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -18,29 +18,29 @@ use serde::Deserialize;
 
 use crate::sandbox::is_sensitive_filename;
 
-/// Every placeholder produced by this module starts with this marker.
+#[doc = " Every placeholder produced by this module starts with this marker."]
 pub const PLACEHOLDER_PREFIX: &str = "[REDACTED";
 const PRIVATE_KEY_PLACEHOLDER: &str = "[REDACTED:PRIVATE_KEY]";
 const VALUE_PLACEHOLDER: &str = "[REDACTED]";
 const LITERAL_PLACEHOLDER: &str = "[REDACTED:LITERAL]";
 
-/// Quoted literals shorter than this are never treated as embedded
-/// credentials in source code (`token: "abc"` stays readable).
+#[doc = " Quoted literals shorter than this are never treated as embedded"]
+#[doc = " credentials in source code (`token: \"abc\"` stays readable)."]
 const SOURCE_LITERAL_MIN_LEN: usize = 16;
-/// Shorter literals are never erased verbatim, so common words and
-/// placeholders cannot trigger the exact-secret rule.
+#[doc = " Shorter literals are never erased verbatim, so common words and"]
+#[doc = " placeholders cannot trigger the exact-secret rule."]
 const EXACT_SECRET_MIN_LEN: usize = 16;
 
-/// Which low-false-positive rule set applies to a piece of text.
+#[doc = " Which low-false-positive rule set applies to a piece of text."]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextKind {
-    /// Source code and generic text: only high-confidence rules and long
-    /// string literals assigned to secret-looking keys are redacted.
+    #[doc = " Source code and generic text: only high-confidence rules and long"]
+    #[doc = " string literals assigned to secret-looking keys are redacted."]
     Source,
-    /// `.env`, `*.ini`, `*.toml`, `*.yaml`, `*.properties`, `*.conf`: any
-    /// value bound to a secret-looking key is redacted.
+    #[doc = " `.env`, `*.ini`, `*.toml`, `*.yaml`, `*.properties`, `*.conf`: any"]
+    #[doc = " value bound to a secret-looking key is redacted."]
     Config,
-    /// Command output: source rules plus environment-dump style `KEY=value`.
+    #[doc = " Command output: source rules plus environment-dump style `KEY=value`."]
     Output,
 }
 
@@ -49,11 +49,11 @@ pub enum TextKind {
 pub struct RedactionConfig {
     pub enabled: bool,
     pub block_sensitive_files: bool,
-    /// Additional case-insensitive regular expressions replaced by
-    /// `[REDACTED]`.
+    #[doc = " Additional case-insensitive regular expressions replaced by"]
+    #[doc = " `[REDACTED]`."]
     pub extra_patterns: Vec<String>,
-    /// Files or directories (absolute, or relative to the workspace root)
-    /// exempt from the sensitive-filename block, e.g. test fixtures.
+    #[doc = " Files or directories (absolute, or relative to the workspace root)"]
+    #[doc = " exempt from the sensitive-filename block, e.g. test fixtures."]
     pub allow_paths: Vec<PathBuf>,
 }
 
@@ -80,33 +80,28 @@ pub struct RedactionError {
 struct Rule {
     regex: Regex,
     replacement: &'static str,
-    /// Values of capture group 2 that are structural literals, not secrets.
+    #[doc = " Values of capture group 2 that are structural literals, not secrets."]
     keep_values: &'static [&'static str],
 }
 
-/// YAML/TOML literals that may legitimately be bound to a secret-looking key.
+#[doc = " YAML/TOML literals that may legitimately be bound to a secret-looking key."]
 const NON_SECRET_VALUES: &[&str] = &[
     "null", "Null", "NULL", "None", "nil", "true", "false", "True", "False", "~",
 ];
 
 struct Rules {
     high: Vec<Rule>,
-    /// Config files: any value bound to a secret-looking key.
+    #[doc = " Config files: any value bound to a secret-looking key."]
     kv_config: Vec<Rule>,
-    /// Source code: only quoted literals of sufficient length.
+    #[doc = " Source code: only quoted literals of sufficient length."]
     kv_literal: Vec<Rule>,
-    /// Command output: `KEY=value` lines at column zero (`env`, `printenv`).
+    #[doc = " Command output: `KEY=value` lines at column zero (`env`, `printenv`)."]
     kv_env: Vec<Rule>,
-    /// Config files only: space separated `password hunter2` (`.netrc`).
+    #[doc = " Config files only: space separated `password hunter2` (`.netrc`)."]
     kv_config_space: Vec<Rule>,
 }
 
-// Secret-looking identifier: `API_KEY`, `clientSecret`, `db-password`,
-// `AWS_SECRET_ACCESS_KEY`, `credentials`, ... Type-like names such as
-// `password_hash` or `token_url` do not match.
 const KEY_NAME: &str = r"(?:[A-Za-z_][A-Za-z0-9_\-]*)?(?:(?:api|access|secret|private|signing|encryption|master|client)[_\-]?key|secret|token|password|passwd|credentials?)";
-// A value never starts with structural YAML/TOML syntax (`{`, `[`, `&`, `|`,
-// `>`), a variable reference (`$`) or a comment marker.
 const VALUE_CHARS: &str = r#"[^\s;{}\[\]&*|>!'"\x60$~]"#;
 
 fn rule(pattern: String, replacement: &'static str) -> Rule {
@@ -126,7 +121,6 @@ fn key_value_rule(pattern: String, replacement: &'static str) -> Rule {
 }
 
 static RULES: LazyLock<Rules> = LazyLock::new(|| {
-    // The regex crate has no backreferences, so each quote style is its own rule.
     let literal = |quote: char| {
         let pattern = format!(
             r#"(?i)(\b{KEY_NAME}"?[ \t]*(?::[^=\n"{q}']*=[^=\n"{q}']*|:=|=|:)[ \t]*){q}([^"\n{q}]{{{min},}}){q}"#,
@@ -208,16 +202,16 @@ static PEM_BEGIN: LazyLock<Regex> = LazyLock::new(|| {
 static PEM_END: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").expect("static PEM rule"));
 
-/// Redacts secrets from raw text. Cheap to clone; shared across the tools,
-/// workspace ledger and task bus of one workspace.
+#[doc = " Redacts secrets from raw text. Cheap to clone; shared across the tools,"]
+#[doc = " workspace ledger and task bus of one workspace."]
 #[derive(Clone)]
 pub struct Redactor {
     enabled: bool,
     block_sensitive_files: bool,
     extra: Arc<Vec<Rule>>,
-    /// Literal secrets (such as the gateway key) erased wherever they appear.
+    #[doc = " Literal secrets (such as the gateway key) erased wherever they appear."]
     exact: Arc<Vec<String>>,
-    /// Canonicalized absolute paths exempt from the filename block.
+    #[doc = " Canonicalized absolute paths exempt from the filename block."]
     allow_paths: Arc<Vec<PathBuf>>,
 }
 
@@ -237,7 +231,7 @@ impl Default for Redactor {
 }
 
 impl Redactor {
-    /// A redactor that passes every text through unchanged.
+    #[doc = " A redactor that passes every text through unchanged."]
     pub fn disabled() -> Self {
         Self {
             enabled: false,
@@ -248,7 +242,7 @@ impl Redactor {
         }
     }
 
-    /// `base_dir` resolves relative `allow_paths` (the workspace root).
+    #[doc = " `base_dir` resolves relative `allow_paths` (the workspace root)."]
     pub fn new(config: &RedactionConfig, base_dir: Option<&Path>) -> Result<Self, RedactionError> {
         let mut extra = Vec::with_capacity(config.extra_patterns.len());
         for (index, pattern) in config.extra_patterns.iter().enumerate() {
@@ -283,15 +277,15 @@ impl Redactor {
         })
     }
 
-    /// Overrides for CLI flags applied after the allowlist was loaded.
+    #[doc = " Overrides for CLI flags applied after the allowlist was loaded."]
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// Adds a literal that is erased verbatim from every output. Values
-    /// shorter than [`EXACT_SECRET_MIN_LEN`] are ignored so that a short or
-    /// empty key file cannot erase common words.
+    #[doc = " Adds a literal that is erased verbatim from every output. Values"]
+    #[doc = " shorter than [`EXACT_SECRET_MIN_LEN`] are ignored so that a short or"]
+    #[doc = " empty key file cannot erase common words."]
     pub fn with_exact_secret(mut self, secret: &str) -> Self {
         let secret = secret.trim();
         if secret.len() >= EXACT_SECRET_MIN_LEN {
@@ -312,7 +306,7 @@ impl Redactor {
         self.block_sensitive_files
     }
 
-    /// Whether the text tools must refuse to read `path`.
+    #[doc = " Whether the text tools must refuse to read `path`."]
     pub fn is_sensitive_file(&self, path: &Path) -> bool {
         self.is_sensitive_read(path, path)
     }
@@ -346,7 +340,6 @@ impl Redactor {
             (&mut result.stderr, result.stderr_truncated),
         ] {
             if truncated && self.enabled {
-                // A head/tail capture can omit the opening marker of a private key.
                 *text = "[output omitted: exceeded redaction capture limit]".to_owned();
             } else {
                 let (safe, count) = self.redact_counted(kind, text);
@@ -357,7 +350,7 @@ impl Redactor {
         hits
     }
 
-    /// Returns the redacted text and the number of secrets removed.
+    #[doc = " Returns the redacted text and the number of secrets removed."]
     pub fn redact_counted(&self, kind: TextKind, text: &str) -> (String, usize) {
         if text.is_empty() || (!self.enabled && self.exact.is_empty()) {
             return (text.to_owned(), 0);
@@ -371,8 +364,8 @@ impl Redactor {
         (text, hits)
     }
 
-    /// Single-line rules only (exact literals, platform tokens, key/value
-    /// bindings). Multi-line private keys are handled by the PEM pass.
+    #[doc = " Single-line rules only (exact literals, platform tokens, key/value"]
+    #[doc = " bindings). Multi-line private keys are handled by the PEM pass."]
     fn redact_rules(&self, kind: TextKind, text: &str) -> (String, usize) {
         let mut hits = 0usize;
         let mut stage = Cow::Borrowed(text);
@@ -416,7 +409,7 @@ impl Redactor {
         (text, hits)
     }
 
-    /// Redacts every string inside a JSON value in place (source rules).
+    #[doc = " Redacts every string inside a JSON value in place (source rules)."]
     pub fn redact_value(&self, value: &mut serde_json::Value) -> usize {
         let mut hits = 0usize;
         match value {
@@ -440,7 +433,7 @@ impl Redactor {
         hits
     }
 
-    /// Redacts each string of a list, returning the total number of secrets.
+    #[doc = " Redacts each string of a list, returning the total number of secrets."]
     pub fn redact_list(&self, kind: TextKind, items: &mut [String]) -> usize {
         items
             .iter_mut()
@@ -452,8 +445,8 @@ impl Redactor {
             .sum()
     }
 
-    /// Redacts a unified diff. Configuration files use the strict rules, every
-    /// other file the source rules, following the `--- a/` and `+++ b/` headers.
+    #[doc = " Redacts a unified diff. Configuration files use the strict rules, every"]
+    #[doc = " other file the source rules, following the `--- a/` and `+++ b/` headers."]
     pub fn redact_diff(&self, diff: &str) -> (String, usize) {
         if !self.enabled || diff.is_empty() {
             return self.redact_counted(TextKind::Source, diff);
@@ -483,8 +476,8 @@ impl Redactor {
     }
 }
 
-/// Rule set for a file being read: configuration files get the strict rules,
-/// everything else is treated as source code.
+#[doc = " Rule set for a file being read: configuration files get the strict rules,"]
+#[doc = " everything else is treated as source code."]
 pub fn text_kind_for_path(path: &Path) -> TextKind {
     if is_config_path(path) {
         TextKind::Config
@@ -493,8 +486,8 @@ pub fn text_kind_for_path(path: &Path) -> TextKind {
     }
 }
 
-/// Rule set for the output of `command`: output of `env`-like commands and of
-/// anything that names a configuration file is treated as configuration.
+#[doc = " Rule set for the output of `command`: output of `env`-like commands and of"]
+#[doc = " anything that names a configuration file is treated as configuration."]
 pub fn text_kind_for_command(command: &str) -> TextKind {
     let tokens: Vec<&str> = command
         .split_whitespace()
@@ -538,9 +531,9 @@ fn is_config_path(path: &Path) -> bool {
         })
 }
 
-/// Whether `new_str` would write a redaction placeholder that `old_str` did
-/// not already contain. Such an edit is always a model echoing redacted tool
-/// output back to disk.
+#[doc = " Whether `new_str` would write a redaction placeholder that `old_str` did"]
+#[doc = " not already contain. Such an edit is always a model echoing redacted tool"]
+#[doc = " output back to disk."]
 pub fn introduces_placeholder(old_str: &str, new_str: &str) -> bool {
     static MARKERS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\[REDACTED(?::[^\]\r\n]+)?\]").expect("static redaction markers")
@@ -593,17 +586,15 @@ fn replace_preserving_lines(text: &str, needle: &str, marker: &str) -> String {
     text.replace(needle, &format!("{marker}{}", "\n".repeat(extra_lines)))
 }
 
-/// Replaces PEM private key bodies while keeping every newline, so lines
-/// inside a key become empty lines instead of shifting later line numbers.
-/// A `BEGIN` marker without a closing `END` redacts through the end of text.
+#[doc = " Replaces PEM private key bodies while keeping every newline, so lines"]
+#[doc = " inside a key become empty lines instead of shifting later line numbers."]
+#[doc = " A `BEGIN` marker without a closing `END` redacts through the end of text."]
 fn redact_pem(text: &str) -> (String, usize) {
     if !text.contains("PRIVATE KEY-----") {
         return (text.to_owned(), 0);
     }
     let mut output = String::with_capacity(text.len() + 32);
     let mut hits = 0usize;
-    // A retained tail of streamed output may begin inside a key whose BEGIN
-    // marker was cut off: base64 body first, END marker later.
     let headless = !PEM_BEGIN.is_match(text)
         && PEM_END.is_match(text)
         && text
@@ -622,14 +613,13 @@ fn redact_pem(text: &str) -> (String, usize) {
     (output, hits)
 }
 
-/// Block state: `None` outside a key, `Some(already_counted)` inside one, so
-/// each block counts once and a second pass over redacted text reports zero.
+#[doc = " Block state: `None` outside a key, `Some(already_counted)` inside one, so"]
+#[doc = " each block counts once and a second pass over redacted text reports zero."]
 type PemBlock = Option<bool>;
 
 fn redact_pem_line(body: &str, in_block: &mut PemBlock, hits: &mut usize) -> String {
     if in_block.is_some() {
         if let Some(end) = PEM_END.find(body) {
-            // The key ends on this line: hide what precedes the marker.
             let head = body[..end.start()].trim();
             let already_counted = *in_block == Some(true);
             *in_block = None;
@@ -654,7 +644,6 @@ fn redact_pem_line(body: &str, in_block: &mut PemBlock, hits: &mut usize) -> Str
     } else if let Some(begin) = PEM_BEGIN.find(body) {
         let (head, rest) = body.split_at(begin.end());
         if let Some(end) = PEM_END.find(rest) {
-            // Single-line (often JSON-escaped) key: keep both markers.
             if rest[..end.start()].trim().is_empty() {
                 body.to_owned()
             } else {
@@ -665,12 +654,9 @@ fn redact_pem_line(body: &str, in_block: &mut PemBlock, hits: &mut usize) -> Str
             .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '\\'))
             .is_empty()
         {
-            // The body starts on the next line.
             *in_block = Some(false);
             body.to_owned()
         } else if looks_like_key_material(rest) {
-            // Truncated single-line key: everything after the marker is
-            // secret, but closing JSON/string punctuation stays visible.
             let trimmed = rest.trim_end();
             let secret_end = trimmed
                 .trim_end_matches(['"', '\'', '}', ']', ',', ';', ')'])
@@ -678,7 +664,6 @@ fn redact_pem_line(body: &str, in_block: &mut PemBlock, hits: &mut usize) -> Str
             *hits += 1;
             format!("{head}{PRIVATE_KEY_PLACEHOLDER}{}", &trimmed[secret_end..])
         } else {
-            // Prose that merely mentions the marker.
             body.to_owned()
         }
     } else {
@@ -686,7 +671,7 @@ fn redact_pem_line(body: &str, in_block: &mut PemBlock, hits: &mut usize) -> Str
     }
 }
 
-/// A full base64 line, as printed by the body of a PEM key.
+#[doc = " A full base64 line, as printed by the body of a PEM key."]
 fn looks_like_key_body(line: &str) -> bool {
     let trimmed = line.trim();
     trimmed.len() >= 32
@@ -695,8 +680,8 @@ fn looks_like_key_body(line: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
-/// Unquoted key bodies are base64; JSON escapes and closing punctuation
-/// around a single-line key are not part of the secret but may surround it.
+#[doc = " Unquoted key bodies are base64; JSON escapes and closing punctuation"]
+#[doc = " around a single-line key are not part of the secret but may surround it."]
 fn looks_like_key_material(text: &str) -> bool {
     let mut compact = text.replace("\\n", "").replace("\\r", "");
     compact.retain(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '\\'));
@@ -708,8 +693,6 @@ fn looks_like_key_material(text: &str) -> bool {
 }
 
 fn resolve_allow_path(path: &Path) -> PathBuf {
-    // Resolve the nearest existing ancestor so entries for not-yet-created
-    // fixture files keep matching after the file appears.
     let mut current = path.to_path_buf();
     let mut missing = Vec::new();
     loop {
@@ -773,7 +756,6 @@ mod tests {
             "intro\n-----BEGIN RSA PRIVATE KEY-----\n[REDACTED:PRIVATE_KEY]\n[REDACTED:PRIVATE_KEY]\n-----END RSA PRIVATE KEY-----\nafter\n"
         );
         assert_eq!(out.lines().count(), text.lines().count());
-        // Idempotent: a second pass changes nothing and reports no new hit.
         assert_eq!(redacts(TextKind::Source, &out), (out.clone(), 0));
     }
 
@@ -831,7 +813,6 @@ mod tests {
             out,
             "[REDACTED:PRIVATE_KEY]\n[REDACTED:PRIVATE_KEY]\n-----END PRIVATE KEY-----\n"
         );
-        // Ordinary output that merely mentions the END marker is untouched.
         let text = "ok\nthen the footer says -----END PRIVATE KEY----- done\n";
         assert_eq!(redacts(TextKind::Output, text), (text.to_owned(), 0));
     }
@@ -847,7 +828,6 @@ mod tests {
 
     #[test]
     fn high_confidence_platform_tokens_are_always_redacted() {
-        // Construct synthetic tokens at runtime so test fixtures never trigger secret push protection.
         let cases: [(String, &str); 9] = [
             (
                 format!("aws {}IOSFODNN7EXAMPLE end", "AKIA"),
@@ -907,7 +887,6 @@ mod tests {
                 assert!(out.contains(expected), "{input:?} -> {out:?}");
             }
         }
-        // The scheme and its separator survive; only the credential is hidden.
         assert_eq!(
             redacts(TextKind::Source, "Authorization: Bearer abc.def.ghi").0,
             "Authorization: Bearer [REDACTED:AUTH]"
@@ -926,7 +905,6 @@ mod tests {
             out,
             "db: postgres://[REDACTED]:[REDACTED]@db.internal:5432/app"
         );
-        // No password, code templates and ssh aliases are not credentials.
         for untouched in [
             "git@github.com:DicSeek/gemlatch.git",
             "format!(\"{}://{}:{}@{}\", scheme, user, pass, host)",
@@ -957,7 +935,6 @@ mod tests {
             redacts(TextKind::Config, "password = \"hunter2\"\n").0,
             "password = [REDACTED]\n"
         );
-        // Structural values, references and missing values are not secrets.
         for untouched in [
             "password:\n",
             "PASSWORD=\n",
@@ -971,7 +948,6 @@ mod tests {
         ] {
             assert_eq!(redacts(TextKind::Config, untouched).1, 0, "{untouched:?}");
         }
-        // `.netrc` style space separated values.
         assert_eq!(
             redacts(
                 TextKind::Config,
@@ -1037,7 +1013,6 @@ mod tests {
             out,
             "HOME=/home/me\nDB_PASSWORD=[REDACTED]\nPATH=/usr/bin\n"
         );
-        // Indented source that happens to be printed keeps its shape.
         assert_eq!(redacts(TextKind::Output, "    password: String,\n").1, 0);
         assert_eq!(
             redacts(TextKind::Output, "  \"password\": \"hunter2\"\n").1,
@@ -1132,7 +1107,6 @@ mod tests {
             (text.clone(), 0)
         );
         assert!(!disabled.blocks_sensitive_files());
-        // Placeholders produced by an earlier pass never match again.
         let out = redacts(TextKind::Config, "password = \"hunter2\"\n").0;
         let again = redacts(TextKind::Config, &out);
         assert_eq!(again.0, out);

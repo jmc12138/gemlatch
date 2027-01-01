@@ -111,10 +111,6 @@ impl AgentTools {
             self.sandbox.root()
         };
         let mut git = String::new();
-        // A workspace can be a subdirectory of a repository. The pathspec
-        // below always limits status/diff to this workspace, not its siblings.
-        // An extra read-only directory is not the workspace repository, so the
-        // workspace's own status/diff is never attached to it.
         if !resolved.in_extra_read_root
             && git_target
                 .ancestors()
@@ -180,7 +176,6 @@ impl AgentTools {
         } else {
             format!("\n[EXTRA READ ROOTS (read-only)]\n{}\n", aliases.join("\n"))
         };
-        // Explicitly reserve the tail for the ledger, even on a huge tree/diff.
         let preflight = if args.include_preflight.unwrap_or(false) {
             crate::preflight::summarize(
                 path,
@@ -313,8 +308,6 @@ impl AgentTools {
                     continue;
                 }
             };
-            // `dist` is skipped relative to the root that owns the file, so a
-            // read root whose own ancestors contain `dist` is not hidden.
             if !entry.file_type().is_some_and(|kind| kind.is_file())
                 || entry
                     .path()
@@ -411,8 +404,6 @@ impl AgentTools {
             if glob.starts_with('!') || glob.is_empty() {
                 return Err(problem("glob must be a nonempty positive glob"));
             }
-            // Globs are relative to the workspace root, or to the search
-            // subpath when it lives outside it (extra read roots, unrestricted).
             let override_root = if path.starts_with(self.sandbox.root()) {
                 self.sandbox.root()
             } else if path.is_file() {
@@ -470,8 +461,6 @@ impl AgentTools {
                 continue;
             }
             let relative = safe_path.display_path.clone();
-            // The whole file is redacted before matching, so a multi-line
-            // secret is hidden even when only one of its lines is a hit.
             let source = match read_lossy(&safe_path.path) {
                 Ok(Some(source)) => source,
                 Ok(None) => continue,
@@ -679,9 +668,6 @@ impl AgentTools {
         let mut match_fragment_candidates = Vec::<(String, usize)>::new();
         let mut coverage = BTreeSet::new();
         let mut snapshot = Sha256::new();
-        // Within this request, share a bounded set of exact UTF-8 sources
-        // between symbol, match and fragment evidence. Each caller still
-        // resolves paths and applies its normal redaction rules independently.
         let mut source_cache = BTreeMap::<PathBuf, String>::new();
         let mut source_cache_bytes = 0usize;
         let mut redacted = 0usize;
@@ -870,8 +856,6 @@ impl AgentTools {
                     };
                     scanned_bytes += raw.len();
                     snapshot_context_file(&mut snapshot, "match", &resolved.display_path, raw);
-                    // Redact the whole file before searching so a single matched
-                    // line cannot expose part of a multiline secret.
                     let (safe, hits) = self
                         .redactor
                         .redact_counted(text_kind_for_path(&resolved.path), raw);
@@ -1042,8 +1026,6 @@ impl AgentTools {
             }
         }
 
-        // Bind the cursor to this result set and the actual bytes read,
-        // not just HEAD or a dirty flag that stays true across edits.
         snapshot.update(serde_json::to_vec(&(&workspace, &sections, &coverage))?);
         let version = snapshot
             .finalize()
@@ -1070,8 +1052,6 @@ impl AgentTools {
             let candidate_bytes = section_bytes
                 + serde_json::to_vec(&sections[next])?.len()
                 + usize::from(next > offset);
-            // An empty array is included in the envelope size; add only its
-            // elements and separating commas.
             let envelope = code_context_response(
                 &workspace,
                 &[],
@@ -1392,8 +1372,6 @@ impl AgentTools {
     }
 
     pub async fn git_diff(&self, args: GitDiffArgs, cancel: CancellationToken) -> String {
-        // git_diff applies its own per-call limit and structured footer; it is
-        // never re-truncated through the generic read-only output wrapper.
         self.git_diff_inner(args, cancel).await.text
     }
 
@@ -1523,8 +1501,6 @@ fn code_context_workspace_identity(path: &Path) -> serde_json::Value {
     } else {
         path.parent().unwrap_or(path)
     };
-    // Porcelain v2 supplies both HEAD and the changed records regardless
-    // of the starting subdirectory; obtain them together in one Git process.
     let status = clean_command(cwd)
         .args([
             "status",
@@ -1569,8 +1545,6 @@ fn code_context_workspace_identity(path: &Path) -> serde_json::Value {
         }
         if !record.starts_with(b"# ") {
             dirty = true;
-            // Porcelain advertises all headers before the first file record;
-            // do not interpret a rename's subsequent old filename as a header.
             break;
         }
     }
@@ -1735,7 +1709,6 @@ fn parse_image_header(bytes: &[u8]) -> Result<(&'static str, u32, u32), &'static
         return Err("empty file");
     }
 
-    // PNG: 8-byte signature + IHDR chunk (width, height as BE u32)
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
             return Err("truncated or invalid PNG IHDR header");
@@ -1748,7 +1721,6 @@ fn parse_image_header(bytes: &[u8]) -> Result<(&'static str, u32, u32), &'static
         return Ok(("image/png", width, height));
     }
 
-    // JPEG: SOI (FF D8 FF) + segment walk to SOF (0xC0..=0xCF excluding C4/C8/CC)
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         let mut pos = 2usize;
         while pos < bytes.len() {
@@ -1792,7 +1764,6 @@ fn parse_image_header(bytes: &[u8]) -> Result<(&'static str, u32, u32), &'static
         return Err("missing JPEG SOF frame header");
     }
 
-    // WebP: RIFF....WEBP + VP8 / VP8L / VP8X
     if bytes.len() >= 16 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         match &bytes[12..16] {
             b"VP8 " => {
@@ -1833,7 +1804,6 @@ fn parse_image_header(bytes: &[u8]) -> Result<(&'static str, u32, u32), &'static
         }
     }
 
-    // GIF: GIF87a / GIF89a + Logical Screen Descriptor (LE u16)
     if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
         let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
         let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));

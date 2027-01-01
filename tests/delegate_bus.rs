@@ -688,7 +688,6 @@ fn local_tasks_are_rejected_when_delegate_disabled_and_finalize_prevents_overwri
     .unwrap();
     assert_eq!(sc, 200);
 
-    // Late report_task_done must NOT overwrite Cancelled task.
     let late = srv.rpc(
         "tools/call",
         Some(json!({
@@ -704,7 +703,6 @@ fn local_tasks_are_rejected_when_delegate_disabled_and_finalize_prevents_overwri
         "cancelled"
     );
 
-    // Finalize endpoint transitions to needs_human and clears active_task_id.
     let (s2, b2) = http_request(
         srv.port,
         "POST",
@@ -759,7 +757,6 @@ fn local_workspace_hot_switch_and_guards() {
     assert_eq!(ws["fs_mode"], "sandbox");
     assert_eq!(ws["unrestricted_fs"], false);
 
-    // Forwarding header rejected with 403
     let (s_fwd, _) = http_request(
         srv.port,
         "POST",
@@ -773,7 +770,6 @@ fn local_workspace_hot_switch_and_guards() {
     .unwrap();
     assert_eq!(s_fwd, 403);
 
-    // Safe mode rejects switching into directory containing allowlist.toml
     let allowlist_dir = srv._dir.path();
     let payload_bad =
         serde_json::json!({ "root": allowlist_dir.display().to_string() }).to_string();
@@ -787,7 +783,6 @@ fn local_workspace_hot_switch_and_guards() {
     .unwrap();
     assert_eq!(s_bad, 400, "{bad_body}");
 
-    // Switch to a clean new workspace directory
     let next_root = srv._dir.path().join("root2");
     fs::create_dir_all(&next_root).unwrap();
     fs::write(next_root.join("hello.txt"), "from-root2").unwrap();
@@ -812,7 +807,6 @@ fn local_workspace_hot_switch_and_guards() {
     );
     assert_eq!(health["fs_mode"], "sandbox");
 
-    // Busy guard: active task blocks hot-switching with 409 Conflict
     let (s_sub, _) = http_request(
         srv.port,
         "POST",
@@ -1070,7 +1064,6 @@ fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
         .unwrap_or(false);
     assert!(git_ok, "git init failed in test tempdir");
 
-    // 1. Fail once -> remains Running -> fix -> pass on 2nd attempt
     let fail_then_pass_cmd = if cfg!(windows) {
         "if (-not (Test-Path ok.txt)) { Write-Error 'missing ok.txt'; exit 1 }"
     } else {
@@ -1154,7 +1147,6 @@ fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
     assert_eq!(snap2["task"]["report"]["acceptance_passed"], true);
     assert_eq!(snap2["task"]["report"]["risk_points"][0], "none");
 
-    // 2. Exhaust max_acceptance_retries = 2 -> transitions to Failed
     let always_fail_cmd = if cfg!(windows) {
         "Write-Output 'boom'; exit 2"
     } else {

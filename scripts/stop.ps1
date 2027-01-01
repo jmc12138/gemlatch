@@ -31,7 +31,6 @@ try {
     catch [System.Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { throw 'Another gateway operation is running. Try again when it finishes.' }
 
-    # Check executable AND creation time so a recycled PID cannot kill an unrelated process.
     if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
         try { $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json }
         catch { throw "Cannot read process state; inspect $stateFile before retrying." }
@@ -57,9 +56,6 @@ try {
         }
     }
 
-    # Recover only when the state file is gone (a lost ledger), and only for a Quick
-    # Tunnel start.ps1 itself would have launched. With a state file present we stop
-    # exactly the recorded processes above and never touch a tunnel the user started.
     if (-not (Test-Path -LiteralPath $stateFile -PathType Leaf)) {
         $tunnels = @(Get-CimInstance Win32_Process -Filter "Name = 'cloudflared.exe'")
         foreach ($tunnel in $tunnels) {

@@ -43,8 +43,8 @@ pub struct ReadablePath {
     pub in_extra_read_root: bool,
 }
 
-/// Resolves paths while keeping filesystem access inside a canonical root
-/// unless explicit unrestricted mode is enabled.
+#[doc = " Resolves paths while keeping filesystem access inside a canonical root"]
+#[doc = " unless explicit unrestricted mode is enabled."]
 #[derive(Clone, Debug)]
 pub struct SandboxPath {
     root: PathBuf,
@@ -210,7 +210,7 @@ impl SandboxPath {
             .collect()
     }
 
-    /// The configured read root that contains `resolved`, if any.
+    #[doc = " The configured read root that contains `resolved`, if any."]
     pub fn read_root_for(&self, resolved: &Path) -> Option<&ReadRoot> {
         let stripped = strip_verbatim_prefix(resolved);
         self.read_roots
@@ -231,9 +231,9 @@ impl SandboxPath {
             .any(|protected| path_covers(protected, resolved))
     }
 
-    /// Workspace-relative path, `@alias/...` for files under an extra read
-    /// root (so the host user name in an absolute path is not exposed), or
-    /// the absolute path anywhere else.
+    #[doc = " Workspace-relative path, `@alias/...` for files under an extra read"]
+    #[doc = " root (so the host user name in an absolute path is not exposed), or"]
+    #[doc = " the absolute path anywhere else."]
     pub fn display_path(&self, resolved: &Path) -> String {
         let stripped_resolved = strip_verbatim_prefix(resolved);
         let stripped_root = strip_verbatim_prefix(&self.root);
@@ -260,8 +260,8 @@ impl SandboxPath {
         &self.root
     }
 
-    /// Resolve an existing path strictly inside `self.root` (unless unrestricted),
-    /// never allowing `extra_read_roots`.
+    #[doc = " Resolve an existing path strictly inside `self.root` (unless unrestricted),"]
+    #[doc = " never allowing `extra_read_roots`."]
     pub fn resolve_existing_in_root(
         &self,
         path: impl AsRef<Path>,
@@ -283,13 +283,13 @@ impl SandboxPath {
         Ok(canonical_candidate)
     }
 
-    /// Resolve an existing path and reject traversal or symlink escapes in sandbox mode.
+    #[doc = " Resolve an existing path and reject traversal or symlink escapes in sandbox mode."]
     pub fn resolve_existing(&self, path: impl AsRef<Path>) -> Result<PathBuf, SandboxError> {
         self.resolve_existing_in_root(path)
     }
 
-    /// Resolve an existing readable path inside `self.root` OR any configured `extra_read_roots`
-    /// (supports `@<alias>/<rel/path>`, relative paths under `self.root`, and absolute paths).
+    #[doc = " Resolve an existing readable path inside `self.root` OR any configured `extra_read_roots`"]
+    #[doc = " (supports `@<alias>/<rel/path>`, relative paths under `self.root`, and absolute paths)."]
     pub fn resolve_existing_readable(
         &self,
         path: impl AsRef<Path>,
@@ -387,8 +387,8 @@ impl SandboxPath {
         Err(SandboxError::OutsideRoot(raw.to_path_buf()))
     }
 
-    /// Resolve a path that may not exist yet, validating its nearest existing
-    /// ancestor after canonicalization so symlinks cannot redirect writes out.
+    #[doc = " Resolve a path that may not exist yet, validating its nearest existing"]
+    #[doc = " ancestor after canonicalization so symlinks cannot redirect writes out."]
     pub fn resolve_for_write(&self, path: impl AsRef<Path>) -> Result<PathBuf, SandboxError> {
         let path = path.as_ref();
         if !self.unrestricted
@@ -423,7 +423,6 @@ impl SandboxPath {
         let candidate = self.candidate(path)?;
         let canonical_root = fs::canonicalize(&self.root)?;
 
-        // Existing targets (including symlinks) must resolve within the root.
         if fs::symlink_metadata(&candidate).is_ok() {
             let canonical_candidate = fs::canonicalize(&candidate)?;
             self.ensure_inside(&canonical_root, &canonical_candidate)?;
@@ -450,8 +449,6 @@ impl SandboxPath {
             }
         }
 
-        // Canonicalizing the nearest existing entry detects both ordinary and
-        // dangling symlink escapes before missing path components are appended.
         let canonical_ancestor = fs::canonicalize(ancestor)?;
         self.ensure_inside(&canonical_root, &canonical_ancestor)?;
         let mut resolved = canonical_ancestor;
@@ -504,8 +501,6 @@ impl SandboxPath {
     }
 
     fn ensure_inside(&self, canonical_root: &Path, candidate: &Path) -> Result<(), SandboxError> {
-        // Canonicalize both sides at the point of comparison, including on
-        // Windows where canonicalize may return a `\\?\` verbatim prefix.
         let canonical_root = fs::canonicalize(canonical_root)?;
         let canonical_candidate = fs::canonicalize(candidate)?;
         if canonical_candidate.starts_with(&canonical_root) {
@@ -674,7 +669,7 @@ fn format_read_root_display(read_root: &ReadRoot, canonical_candidate: &Path) ->
     }
 }
 
-/// Remove a Windows verbatim path prefix for readable logs and diffs.
+#[doc = " Remove a Windows verbatim path prefix for readable logs and diffs."]
 pub fn strip_verbatim_prefix(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
     let display = path.to_string_lossy();
@@ -847,25 +842,21 @@ mod tests {
 
         assert_eq!(sandbox.read_root_aliases(), vec!["@shots", "@ro0"]);
 
-        // @alias resolution & display_path
         let readable = sandbox
             .resolve_existing_readable("@shots/sub/img.png")
             .unwrap();
         assert!(readable.in_extra_read_root);
         assert_eq!(readable.display_path, "@shots/sub/img.png");
 
-        // Absolute path under extra_read_root also maps to @alias/...
         let via_abs = sandbox
             .resolve_existing_readable(shots.join("sub/img.png"))
             .unwrap();
         assert!(via_abs.in_extra_read_root);
         assert_eq!(via_abs.display_path, "@shots/sub/img.png");
 
-        // Ancestor named target/dist resolves cleanly
         let under_target = sandbox.resolve_existing_readable("@ro0/pic.png").unwrap();
         assert_eq!(under_target.display_path, "@ro0/pic.png");
 
-        // resolve_existing_in_root & resolve_for_write reject extra_read_roots
         assert!(matches!(
             sandbox.resolve_existing_in_root(shots.join("sub/img.png")),
             Err(SandboxError::OutsideRoot(_))
@@ -879,13 +870,11 @@ mod tests {
             Err(SandboxError::OutsideRoot(_))
         ));
 
-        // Traversal rejected
         assert!(matches!(
             sandbox.resolve_existing_readable("@shots/../control/secret.key"),
             Err(SandboxError::ParentTraversal(_))
         ));
 
-        // Startup fail-closed: missing path & non-dir
         assert!(matches!(
             SandboxPath::new(&root)
                 .unwrap()
@@ -905,7 +894,6 @@ mod tests {
             Err(SandboxError::InvalidReadRoot(_))
         ));
 
-        // Startup fail-closed: covering control paths & residing inside .runtime
         assert!(matches!(
             SandboxPath::new(&root)
                 .unwrap()
@@ -927,7 +915,6 @@ mod tests {
             Err(SandboxError::InvalidReadRoot(_))
         ));
 
-        // Broad roots rejected unless allow_broad_read_root
         let fs_root = if cfg!(windows) {
             PathBuf::from(r"C:\")
         } else {
@@ -953,7 +940,6 @@ mod tests {
                 .is_ok()
         );
 
-        // Sensitive filenames
         assert!(is_sensitive_filename(Path::new(".env")));
         assert!(is_sensitive_filename(Path::new(".ENV.local")));
         assert!(is_sensitive_filename(Path::new("id_rsa")));

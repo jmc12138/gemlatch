@@ -147,7 +147,6 @@ fn manifest(
     if text.len() as u64 > MANIFEST_LIMIT {
         return Err(io::Error::other("manifest exceeds 128 KiB preflight limit"));
     }
-    // Parse original syntax below. Report fields are individually filtered before rendering.
     Ok(Some(text))
 }
 

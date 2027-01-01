@@ -88,12 +88,12 @@ fn inject_task_id_property(schema: &mut serde_json::Value) {
     }
 }
 
-/// Normalize `schemars` Draft 2020-12 output into a flat, single-type JSON Schema
-/// compatible with Gemini Web Connected Apps `FunctionDeclaration` compilation:
-/// - strips root `$schema` and schema-level `title` metadata,
-/// - inlines `$defs` / `$ref` (preserving field-level `description` / `default`),
-/// - collapses optional nullable unions (`type: ["T", "null"]` and `anyOf: [X, {type: "null"}]`),
-/// - removes Rust-specific integer `format` annotations (`uint*`, `int8`, `int16`, `int`).
+#[doc = " Normalize `schemars` Draft 2020-12 output into a flat, single-type JSON Schema"]
+#[doc = " compatible with Gemini Web Connected Apps `FunctionDeclaration` compilation:"]
+#[doc = " - strips root `$schema` and schema-level `title` metadata,"]
+#[doc = " - inlines `$defs` / `$ref` (preserving field-level `description` / `default`),"]
+#[doc = " - collapses optional nullable unions (`type: [\"T\", \"null\"]` and `anyOf: [X, {type: \"null\"}]`),"]
+#[doc = " - removes Rust-specific integer `format` annotations (`uint*`, `int8`, `int16`, `int`)."]
 fn normalize_mcp_input_schema(schema: &mut serde_json::Value) {
     let defs = schema
         .as_object_mut()
@@ -346,7 +346,6 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
     });
     let mut tools = DEFINITIONS.clone();
     if !options.allow_shell_exec {
-        // Safe-by-default: omit shell_exec entirely unless explicitly enabled.
         tools.retain(|tool| tool.name != "shell_exec");
     }
     if options.enable_delegate {
@@ -391,10 +390,6 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 "Read the currently pending delegated task specification, constraints, acceptance criteria and sanitized, bounded context previews. Pass task_id=\"task_20261215_000001_aabbcc\" in swarm mode. First delivery claims the task; later calls return the active task.",
                 get_schema.as_object().expect("argument schema is an object").clone(),
             )
-            // The first delivery claims the task, but repeated calls return the same active
-            // task, so the call is idempotent from the client's perspective. Gemini Web shows
-            // an approval card for every tool that is neither read-only nor idempotent, and
-            // gemlatch delegate aborts with exit code 4 as soon as it sees a card.
             .with_annotations(
                 ToolAnnotations::new()
                     .read_only(false)
@@ -618,7 +613,7 @@ fn code_context_output_schema() -> serde_json::Map<String, serde_json::Value> {
     .clone()
 }
 
-/// Every stateless HTTP request shares the same workspace, mutation lock and guard.
+#[doc = " Every stateless HTTP request shares the same workspace, mutation lock and guard."]
 #[derive(Clone)]
 pub struct McpServer {
     workspace: Arc<std::sync::RwLock<Arc<AgentTools>>>,
@@ -748,8 +743,6 @@ struct ActiveCall {
 
 impl Drop for ActiveCall {
     fn drop(&mut self) {
-        // Also runs if rmcp drops the handler future; do not leak registry entries
-        // or leave a detached verifier running after its HTTP call has gone away.
         self.cancel.cancel();
         self.guard.remove(&self.id);
     }
@@ -890,17 +883,17 @@ impl McpServer {
         self.guard.clone()
     }
 
-    /// Whether this server advertises and permits the `shell_exec` tool.
+    #[doc = " Whether this server advertises and permits the `shell_exec` tool."]
     pub fn allow_shell_exec(&self) -> bool {
         self.allow_shell_exec
     }
 
-    /// Whether this server advertises and permits delegation task bus tools.
+    #[doc = " Whether this server advertises and permits delegation task bus tools."]
     pub fn enable_delegate(&self) -> bool {
         self.enable_delegate
     }
 
-    /// Whether this server advertises and permits the `read_image` tool.
+    #[doc = " Whether this server advertises and permits the `read_image` tool."]
     pub fn allow_read_image(&self) -> bool {
         self.allow_read_image
     }
@@ -1135,7 +1128,6 @@ impl McpServer {
         let registered_count = self.task_tools.read().expect("task_tools lock").len();
         let explicit_required =
             bus.as_ref().is_some_and(|b| b.requires_explicit_task_id()) || registered_count > 1;
-        // Pin even the absence of a task. Revalidate after waiting for the mutation lock.
         let implicit_id = if requested_task_id.is_none() {
             bus.as_ref().and_then(|b| b.active_task_id())
         } else {
@@ -1333,9 +1325,6 @@ impl McpServer {
                         .into_result()
                         .into());
                     } else if default_core.isolation_branch().is_some() {
-                        // Loopback callers (including legacy single-task tests) operating while
-                        // default_core is swapped to a legacy isolated worktree follow the normal
-                        // worker path so heartbeats and WriteFence remain enforced.
                         (default_core, false, false)
                     } else {
                         if let Some(bus) = &bus
@@ -1461,7 +1450,6 @@ impl McpServer {
             None
         };
         let task_id = heartbeat.as_ref().and_then(|h| h.task_id.clone());
-        // JSON-RPC request IDs can be reused by different stateless clients.
         let id = format!("tool-{}", self.next_call.fetch_add(1, Ordering::Relaxed));
         let cancel = client_cancel.child_token();
         let _active = ActiveCall {
@@ -1474,8 +1462,6 @@ impl McpServer {
         let runtime = tokio::runtime::Handle::current();
         let is_report_done = request.name == "report_task_done";
         let timeout_ms = if is_shell {
-            // The process deadline starts after acquiring the mutation lock.
-            // Reserve cleanup time without extending other tools' 20s contract.
             request
                 .arguments
                 .as_ref()
@@ -1510,13 +1496,8 @@ impl McpServer {
                 _ = cancel.cancelled() => Ok(ToolOutput::failure("execution was cancelled", uses_json)),
                 output = async move {
                     if matches!(request.name.as_ref(),"shell_exec"|"scoped_exec") {
-                        // Supervise async commands independently of the blocking filesystem pool.
                         return tokio::spawn(dispatch_tool(core,request,worker_cancel,scope)).await.map_err(|_|McpError::internal_error("command worker failed",None))?;
                     }
-                    // Filesystem/AST work must not block the timer or /abort on
-                    // a Tokio runtime thread. Blocking I/O cancellation remains
-                    // cooperative; commit's non-awaiting atomic section finishes
-                    // consistently rather than being interrupted mid-rename.
                     tokio::task::spawn_blocking(move || runtime.block_on(async move {
                         tokio::select! {
                             biased;
@@ -1543,9 +1524,6 @@ impl McpServer {
             .map(str::to_owned);
         let mut call_result = tool_output.into_result();
         if role == RequestRole::Worker {
-            // Gemini Web Worker tools omit outputSchema; stripping duplicate
-            // structuredContent halves wire payload size (especially get_pending_task
-            // and code_context) while keeping content[0].text canonical.
             call_result.structured_content = None;
         }
         if let Some(hb) = heartbeat {
@@ -1638,10 +1616,10 @@ impl ToolOutput {
     }
 }
 
-/// Text tool output after redaction and before the response byte budget.
+#[doc = " Text tool output after redaction and before the response byte budget."]
 pub(crate) struct ToolText {
     pub text: String,
-    /// Secrets the redaction shield removed from the raw output.
+    #[doc = " Secrets the redaction shield removed from the raw output."]
     pub redacted: usize,
 }
 
@@ -1651,8 +1629,8 @@ impl From<String> for ToolText {
     }
 }
 
-/// The redaction notice is a second content block, never a suffix appended to
-/// structured text such as a BATCH_READ_TRUNCATION footer.
+#[doc = " The redaction notice is a second content block, never a suffix appended to"]
+#[doc = " structured text such as a BATCH_READ_TRUNCATION footer."]
 fn text_output(output: ToolText) -> ToolOutput {
     let is_error = output.text.starts_with("[ERROR]");
     let mut content = vec![ContentBlock::text(output.text)];
@@ -1682,8 +1660,6 @@ fn arguments<A: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<A, Mc
         .map_err(|error| McpError::invalid_params(error.to_string(), None))
 }
 
-// Per-call identity keeps same-root workers on the shared mutation lock,
-// snapshot manager, ledger and retirement flag.
 enum MutationScope {
     Implicit(Option<String>),
     Lead,
@@ -1856,10 +1832,10 @@ impl ServerHandler for McpServer {
     }
 }
 
-/// Transport-independent B-2 core. B-3 can share one instance for all MCP calls.
-/// The mutation lock spans patch -> verify -> ledger and also serializes exec /
-/// rollback. Each file is replaced atomically; a failed batch compensates all
-/// files it already replaced. Snapshots remain available after a process crash.
+#[doc = " Transport-independent B-2 core. B-3 can share one instance for all MCP calls."]
+#[doc = " The mutation lock spans patch -> verify -> ledger and also serializes exec /"]
+#[doc = " rollback. Each file is replaced atomically; a failed batch compensates all"]
+#[doc = " files it already replaced. Snapshots remain available after a process crash."]
 pub struct AgentTools {
     sandbox: SandboxPath,
     snapshots: SnapshotManager,
@@ -1911,7 +1887,6 @@ impl AgentTools {
         allow_broad_read_root: bool,
     ) -> ToolResult<Self> {
         let root = root.as_ref();
-        // Fail closed before the caller can expose any tool endpoint.
         let executor =
             AllowlistExecutor::load_with_unrestricted(root, allowlist, cli_unrestricted_fs)?;
         let unrestricted = cli_unrestricted_fs || executor.allow_unrestricted_fs();
@@ -2134,9 +2109,9 @@ impl AgentTools {
         self.sandbox.read_root_aliases()
     }
 
-    /// Applies operator overrides on top of `[redaction]` in allowlist.toml.
-    /// Every non-empty secret in `gateway_secrets` is erased verbatim from every
-    /// output and local ledger.
+    #[doc = " Applies operator overrides on top of `[redaction]` in allowlist.toml."]
+    #[doc = " Every non-empty secret in `gateway_secrets` is erased verbatim from every"]
+    #[doc = " output and local ledger."]
     pub fn with_redaction_secrets(
         mut self,
         no_redact: bool,
@@ -2164,9 +2139,9 @@ impl AgentTools {
         Ok(self)
     }
 
-    /// Applies operator overrides on top of `[redaction]` in allowlist.toml.
-    /// `gateway_secret` (the gateway key) is erased verbatim from every
-    /// output and local ledger.
+    #[doc = " Applies operator overrides on top of `[redaction]` in allowlist.toml."]
+    #[doc = " `gateway_secret` (the gateway key) is erased verbatim from every"]
+    #[doc = " output and local ledger."]
     pub fn with_redaction(self, no_redact: bool, gateway_secret: Option<&str>) -> ToolResult<Self> {
         match gateway_secret {
             Some(secret) => self.with_redaction_secrets(no_redact, &[secret]),

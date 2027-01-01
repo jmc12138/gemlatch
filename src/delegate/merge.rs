@@ -328,7 +328,6 @@ pub fn preflight(root: Option<&Path>, inputs: &[MergeTaskInput]) -> MergeReadine
             }
         }
     }
-    // Only include candidates actually admitted by the cumulative simulation.
     result.direct_merge_candidates = tasks
         .iter()
         .filter(|task| {
@@ -491,8 +490,6 @@ impl TemporaryMergeIndex {
             .output()
             .ok()?;
         init.status.success().then_some(())?;
-        // Use original objects as a read-only alternate. The isolated Git
-        // config excludes user-defined merge drivers and hooks.
         fs::write(
             index.repo.join("objects/info/alternates"),
             format!("{source_objects}\n"),
@@ -708,8 +705,8 @@ pub fn from_checkpoint_items(
     merged
 }
 
-/// Revalidate a persisted conclusion before returning it to a caller. Invalidate
-/// only the affected target group; callers should rerun preflight for new HEADs.
+#[doc = " Revalidate a persisted conclusion before returning it to a caller. Invalidate"]
+#[doc = " only the affected target group; callers should rerun preflight for new HEADs."]
 pub fn invalidate_stale_targets(
     readiness: &mut MergeReadiness,
     root: Option<&Path>,

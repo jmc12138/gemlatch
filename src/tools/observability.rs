@@ -1,4 +1,4 @@
-//! Bounded host-only observation; never return raw task or report records.
+#![doc = " Bounded host-only observation; never return raw task or report records."]
 use std::{collections::{BTreeMap, BTreeSet}, time::Duration};
 use futures_util::stream::{self, StreamExt};
 use rmcp::model::CallToolRequestParams;
@@ -14,23 +14,23 @@ const REPORT_LIMIT: usize = 24;
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TaskStatusArgs {
-    /// Optional task ID; omit to inspect active tasks, or latest when idle.
+    #[doc = " Optional task ID; omit to inspect active tasks, or latest when idle."]
     task_id: Option<String>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HealthCheckArgs {
-    /// Local Chrome DevTools port; defaults to 9222.
+    #[doc = " Local Chrome DevTools port; defaults to 9222."]
     cdp_port: Option<u16>,
-    /// Explicitly test authenticated initialization over the operator-configured HTTPS public endpoint. No URL overrides.
+    #[doc = " Explicitly test authenticated initialization over the operator-configured HTTPS public endpoint. No URL overrides."]
     public_probe: Option<bool>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UsageDiagnosticsArgs {
-    /// Optional persisted batch ID.
+    #[doc = " Optional persisted batch ID."]
     batch_id: Option<String>,
-    /// Recent batch limit, 1..=20, default 10.
+    #[doc = " Recent batch limit, 1..=20, default 10."]
     limit: Option<usize>,
 }
 
@@ -158,8 +158,8 @@ fn valid_public_origin(value: &str) -> bool {
         && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n>0))
 }
 
-/// A credential is used only for its existing, operator-configured public route.
-/// No arbitrary URL arguments, redirects, insecure TLS, or secret logging.
+#[doc = " A credential is used only for its existing, operator-configured public route."]
+#[doc = " No arbitrary URL arguments, redirects, insecure TLS, or secret logging."]
 async fn configured_public_probe() -> Value {
     use tokio::io::AsyncWriteExt;
     use std::process::Stdio;
@@ -200,7 +200,6 @@ async fn configured_public_probe() -> Value {
 async fn health_check(port:u16,args:HealthCheckArgs)->Value{
     let cdp_port=args.cdp_port.unwrap_or(9222);
     if cdp_port==0{return error("invalid cdp_port");}
-    // Direct discovery obeys our short deadline even for installations with remote CDP.
     let public_requested=args.public_probe.unwrap_or(false);
     let public=async {if public_requested{configured_public_probe().await}else{json!({"status":"not_tested","reason":"Set public_probe=true for an authenticated HTTPS initialize check."})}};
     let (gateway,cdp,task_listing,mut public_route)=tokio::join!(local(port,"/health"),

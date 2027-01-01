@@ -252,7 +252,6 @@ pub struct TaskRecord {
     pub isolation_branch: Option<String>,
     #[serde(default)]
     pub managed: bool,
-    // Identify the submitting sandbox across lease restoration without storing its path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) workspace_key: Option<String>,
     pub review_feedback: Option<String>,
@@ -417,8 +416,6 @@ struct TaskStoreData {
     tasks: Vec<TaskRecord>,
 }
 
-// Active tasks and managed recovery references are never evicted by history retention.
-// Managed records are archived separately, with stable task-ID lookups.
 fn trim_history(data: &mut TaskStoreData) {
     let mut excess = data
         .tasks
@@ -478,7 +475,6 @@ impl TaskBus {
             Err(error) => return Err(error.into()),
         };
         trim_history(&mut data);
-        // A copied or hardlinked store cannot establish legacy workspace ownership.
         let initial_seq = data.tasks.iter().map(|task| task.seq).max().unwrap_or(0);
         let (notify_tx, _) = watch::channel(initial_seq);
         Ok(Self {
@@ -496,7 +492,7 @@ impl TaskBus {
         })
     }
 
-    /// Opens the gateway store, using pre-upgrade workspace history on first use.
+    #[doc = " Opens the gateway store, using pre-upgrade workspace history on first use."]
     pub fn with_global_storage(mut self, path: PathBuf) -> Result<Self, TaskBusError> {
         if let Some(data) = read_store(&path)? {
             let guard = self.state.get_mut().expect("task bus mutex poisoned");
@@ -508,8 +504,8 @@ impl TaskBus {
         Ok(self)
     }
 
-    /// Called at startup with the validated durable lease for the default workspace.
-    /// This binding is saved on the next normal store write.
+    #[doc = " Called at startup with the validated durable lease for the default workspace."]
+    #[doc = " This binding is saved on the next normal store write."]
     pub fn bind_legacy_workspace(&self, lease: &crate::runtime_state::Lease) {
         if crate::runtime_state::validate_lease(lease).is_err()
             || (lease.isolation.is_none() && lease.active_root != lease.original_root)
@@ -728,8 +724,6 @@ impl TaskBus {
         Ok(record)
     }
 
-    // Writers hold the writer lock from reading the previous version to publication.
-    // Readers and heartbeat completions can still use the old state during disk I/O.
     fn publish(
         &self,
         mut data: TaskStoreData,
@@ -754,8 +748,6 @@ impl TaskBus {
 
     fn persist(&self, data: &mut TaskStoreData) -> Result<(), TaskBusError> {
         let redactor = self.redactor();
-        // Write immutable history first. The original store remains authoritative until
-        // its atomic replacement, so an interrupted migration can simply retry.
         let mut keep_from = data.tasks.len();
         let mut hot_bytes = 0usize;
         for (index, task) in data.tasks.iter().enumerate().rev() {
@@ -1000,7 +992,6 @@ impl TaskBus {
             approval_tool: None,
             seq: next_seq,
         };
-        // Reserve room for up to ten rounds of escaped command tails and the final report.
         if serde_json::to_vec(&record)?.len() > 1024 * 1024
             || serde_json::to_vec(&record.acceptance_commands)?.len() > 128 * 1024
         {
@@ -1402,7 +1393,6 @@ impl TaskBus {
             return self.archived(task_id).map(|record| (record, false));
         };
         let current = next_data.tasks[index].status;
-        // A browser confirmation card can be observed concurrently with an MCP report.
         let approval_override = req.approval_card
             && req.status == TaskStatus::NeedsHuman
             && !matches!(
@@ -1468,8 +1458,8 @@ impl TaskBus {
         Ok((record, true))
     }
 
-    /// Backfill execution telemetry onto an active or already-terminal task record
-    /// without altering its terminal status or existing non-empty fields.
+    #[doc = " Backfill execution telemetry onto an active or already-terminal task record"]
+    #[doc = " without altering its terminal status or existing non-empty fields."]
     pub fn record_telemetry(
         &self,
         task_id: &str,
@@ -2127,8 +2117,6 @@ mod tests {
         .unwrap();
 
         let snap = waiter.await.unwrap().unwrap();
-        // The waiter must be woken by the report rather than by its 5s poll deadline. Keep the
-        // bound well below that deadline but leave room for loaded CI runners.
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(snap.task.status, TaskStatus::Completed);
         assert_eq!(snap.task.report.unwrap().summary, "All done");
@@ -2339,13 +2327,11 @@ mod tests {
             Err(TaskBusError::Conflict(_))
         ));
 
-        // Default single-task submission still conflicts while active tasks exist.
         assert!(matches!(
             bus.submit_task(sample_req("single", false)),
             Err(TaskBusError::Conflict(_))
         ));
 
-        // Force single-task submission cancels all active tasks.
         let forced = bus.submit_task(sample_req("forced", true)).unwrap();
         assert_eq!(bus.active_task_ids(), vec![forced.task_id]);
         for id in ids {
@@ -2383,7 +2369,6 @@ mod tests {
             .unwrap();
 
         assert!(bus.requires_explicit_task_id());
-        // Omitting task_id fails closed while multiple tasks are active.
         assert!(matches!(
             bus.claim_pending_task(None),
             Err(TaskBusError::InvalidInput(_))
@@ -2400,7 +2385,6 @@ mod tests {
         bus.finish_tool(None, "code_search", true, 1);
         assert_eq!(bus.in_flight_calls(), 0);
 
-        // Explicit task_id operations remain strictly isolated.
         assert_eq!(
             bus.claim_pending_task(Some(&task_a.task_id))
                 .unwrap()
@@ -2435,7 +2419,6 @@ mod tests {
                 .is_err()
         );
 
-        // Tool start/finish and acceptance guard are isolated per task_id.
         assert_eq!(
             bus.start_tool("safe_patch", Some(&task_a.task_id)),
             Some(task_a.task_id.clone())
@@ -2492,7 +2475,6 @@ mod tests {
             0
         );
 
-        // Non-last task finalization + approval_override works even when another task is last.
         let (done_a, changed_a) = bus
             .finalize_with_transition(
                 &task_a.task_id,
@@ -2510,7 +2492,6 @@ mod tests {
         assert!(changed_override);
         assert_eq!(override_a.status, TaskStatus::NeedsHuman);
 
-        // Cancel remaining task B.
         let (cancelled_b, changed_b) = bus.cancel_with_transition(&task_b.task_id).unwrap();
         assert!(changed_b);
         assert_eq!(cancelled_b.status, TaskStatus::Cancelled);

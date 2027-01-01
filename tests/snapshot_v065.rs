@@ -22,7 +22,6 @@ async fn interrupted_restore_blocks_mutation_but_allows_explicit_compensation() 
     let journal_path = root.join(".mcp-trash").join(&id).join("restore.json");
     let mut journal: serde_json::Value =
         serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
-    // Persisted state of an interruption after replacement, before commit.
     journal["status"] = "restoring".into();
     fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
     let tools = AgentTools::new(&root, allowlist)
@@ -93,7 +92,7 @@ async fn interrupted_restore_blocks_mutation_but_allows_explicit_compensation() 
 }
 
 #[tokio::test]
-async fn preflight_failure_preserves_files_and_invalidates_previous_validation() {
+async fn preflight_failure_preserves_files_and_previous_validation() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("workspace");
     fs::create_dir(&root).unwrap();
@@ -122,6 +121,6 @@ async fn preflight_failure_preserves_files_and_invalidates_previous_validation()
     assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"after-a");
     assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"after-b");
     let ledger = WorkspaceLedger::load(&root).unwrap();
-    assert!(ledger.data().last_check.as_ref().unwrap().stale);
+    assert!(!ledger.data().last_check.as_ref().unwrap().stale);
     assert!(ledger.data().last_rollback.is_none());
 }

@@ -48,7 +48,7 @@ fn sha256_hex(input: &str) -> String {
         .collect()
 }
 
-/// Durable origin of a tab; a merely adopted page is never considered managed.
+#[doc = " Durable origin of a tab; a merely adopted page is never considered managed."]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ManagedTabOrigin {
@@ -68,8 +68,6 @@ fn managed_tab_path(cdp_port: u16, target_id: &str) -> io::Result<PathBuf> {
 }
 
 fn decode_managed_tab_origin(bytes:&[u8])->io::Result<ManagedTabOrigin>{
-    // Never mistake an incomplete record for an explicitly unused landing.
-    // The writer serializes both fields, including explicit JSON nulls.
     let value:serde_json::Value=serde_json::from_slice(bytes)?;
     let obj=value.as_object().ok_or_else(||io::Error::other("invalid managed tab origin"))?;
     if !obj.contains_key("task_id")||!obj.contains_key("batch_id"){return Err(io::Error::other("incomplete managed tab origin"));}
@@ -121,8 +119,8 @@ pub(crate) fn managed_tab_origin(cdp_port: u16, target_id: &str) -> io::Result<O
     Ok(Some(origin))
 }
 
-/// Caller must hold the tab lease. Mark brand-new tabs or advance the origin of
-/// an already-managed tab; do not convert user-owned pages into managed pages.
+#[doc = " Caller must hold the tab lease. Mark brand-new tabs or advance the origin of"]
+#[doc = " an already-managed tab; do not convert user-owned pages into managed pages."]
 pub(crate) fn remember_managed_tab(
     cdp_port: u16,
     target_id: &str,
@@ -148,8 +146,8 @@ pub(crate) fn remember_managed_tab(
     write_json(&path, &origin)
 }
 
-/// Metadata presence is conservative for inspection only (not proof a lease is
-/// live). Closing additionally takes the actual exclusive cross-process lease.
+#[doc = " Metadata presence is conservative for inspection only (not proof a lease is"]
+#[doc = " live). Closing additionally takes the actual exclusive cross-process lease."]
 pub(crate) fn tab_lease_record_present(cdp_port: u16, target_id: &str) -> bool {
     let path = default_lease_dir(cdp_port).join(format!("{}.json", sha256_hex(target_id)));
     !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
@@ -348,8 +346,8 @@ pub struct CdpUiDispatchGuard {
 }
 
 impl CdpUiDispatchGuard {
-    /// Keep the cooldown across CLI exits. The next holder waits under the same
-    /// OS lock while the sender immediately starts monitoring its own tab.
+    #[doc = " Keep the cooldown across CLI exits. The next holder waits under the same"]
+    #[doc = " OS lock while the sender immediately starts monitoring its own tab."]
     pub async fn release_after_send(mut self, stagger_ms: u64) {
         if stagger_ms == 0 {
             return;
@@ -519,7 +517,6 @@ mod tests {
                 .unwrap();
         assert!(second.is_none(), "second acquire must fail closed");
 
-        // Different target in same directory succeeds independently.
         let other =
             CdpTargetLease::try_acquire_in_dir(dir.path(), 9222, "TARGET_XYZ", "t_2222", None, 60)
                 .unwrap();
@@ -533,7 +530,6 @@ mod tests {
                 .expect("reacquire after drop must succeed");
         assert_eq!(reacquired.record().task_id, "t_3333");
 
-        // Invalid inputs are rejected.
         assert!(
             CdpTargetLease::try_acquire_in_dir(dir.path(), 9222, "   ", "t_4444", None, 60)
                 .is_err()
@@ -551,7 +547,6 @@ mod tests {
         let target_id = "TARGET_RECOVERY";
         let meta_path = canonical.join(format!("{}.json", sha256_hex(target_id)));
 
-        // Live foreign PID + unexpired TTL => must fail closed (Ok(None)).
         let mut child = spawn_sleeping_child();
         let foreign_pid = child.0.id();
         let foreign_identity = process_identity(foreign_pid);
@@ -575,7 +570,6 @@ mod tests {
             "live foreign PID metadata must fail closed"
         );
 
-        // Live foreign PID + expired timestamp => safely reclaimed.
         let expired_record = CdpTargetLeaseRecord {
             expires_unix: unix_now().saturating_sub(10),
             ..live_record.clone()
@@ -589,7 +583,6 @@ mod tests {
         assert_eq!(reclaimed_expired.record().pid, std::process::id());
         drop(reclaimed_expired);
 
-        // Kill child so foreign_pid is now dead, write unexpired metadata => safely reclaimed.
         let _ = child.0.kill();
         let _ = child.0.wait();
         let dead_record = CdpTargetLeaseRecord {

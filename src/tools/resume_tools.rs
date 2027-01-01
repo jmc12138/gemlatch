@@ -14,15 +14,15 @@ use crate::runtime_state::validate_batch_id;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BatchResumeArgs {
-    /// Exact existing paused batch ID (local-host origin only).
+    #[doc = " Exact existing paused batch ID (local-host origin only)."]
     pub batch_id: String,
-    /// Defaults to true. Preview eligibility without launching a scheduler.
+    #[doc = " Defaults to true. Preview eligibility without launching a scheduler."]
     pub dry_run: Option<bool>,
-    /// Revision returned by the dry run; required for actual resume.
+    #[doc = " Revision returned by the dry run; required for actual resume."]
     pub expected_revision: Option<u64>,
-    /// State token returned by the dry run; required for actual resume.
+    #[doc = " State token returned by the dry run; required for actual resume."]
     pub expected_state_token: Option<String>,
-    /// Set only after reviewing and resolving the original human/approval blocker.
+    #[doc = " Set only after reviewing and resolving the original human/approval blocker."]
     pub blocker_resolved: Option<bool>,
 }
 

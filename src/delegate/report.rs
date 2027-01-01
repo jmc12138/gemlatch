@@ -175,7 +175,7 @@ impl DelegateReport {
                 super::EXIT_REVIEW_REJECTED | super::EXIT_NEEDS_HUMAN
             );
         let worker_failed =
-            task.status == TaskStatus::Failed && matches!(self.exit_code, 1 | 10..=13);
+            task.status == TaskStatus::Failed && matches!(self.exit_code, 1 | 10..=13 | super::EXIT_TAB_CAPACITY);
         if !review_rejected && !worker_failed {
             self.exit_code = exit_code_for_status(task.status);
         }
@@ -649,8 +649,8 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
     write_full_report(&mut full, path)
 }
 
-/// A compact receipt may omit fields or truncate the diff. Only copy the delivery
-/// outcome back into an already finalized full report.
+#[doc = " A compact receipt may omit fields or truncate the diff. Only copy the delivery"]
+#[doc = " outcome back into an already finalized full report."]
 pub fn save_report_copy_result(
     source: &Path,
     target: &Path,
@@ -849,8 +849,6 @@ pub fn serialize_bounded_json(report: &DelegateReport, max_bytes: usize) -> Stri
         }
     }
     trimmed.review = None;
-    // Paths are actionable recovery coordinates. Never truncate a path into a
-    // plausible but unusable value, or discard isolation state for ordinary prose.
     if let Some(text) = recovery_fallback(report, max_bytes) {
         return text;
     }
@@ -908,8 +906,6 @@ fn recovery_fallback(report: &DelegateReport, max_bytes: usize) -> Option<String
     if text.len() <= max_bytes {
         return Some(text);
     }
-    // Prefer the retained workspace for blocked recovery; otherwise prefer the
-    // verified raw artifact. The full report retains all omitted coordinates.
     if isolation.retained_worktree.is_some() {
         receipt["isolation"]
             .as_object_mut()?

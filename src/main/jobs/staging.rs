@@ -1,5 +1,5 @@
-//! Per-wave Git snapshots independent of the user's repository and working tree.
-//! Only explicitly declared inputs are cloned; only verified exact output files are published.
+#![doc = " Per-wave Git snapshots independent of the user's repository and working tree."]
+#![doc = " Only explicitly declared inputs are cloned; only verified exact output files are published."]
 use super::model::{self, Artifact, Res, Task};
 use gemlatch::runtime_state::BatchCheckpointItem;
 use serde::{Deserialize, Serialize};
@@ -56,8 +56,6 @@ fn expand_input_tree(root:&Path,relative:&str,out:&mut BTreeSet<String>)->Res<()
     Ok(())
 }
 pub(super) fn snapshot(root:&Path,stage:&Path,tasks:&[Task])->Res<Snapshot>{
-    // Preflight all explicitly authorized paths before creating a snapshot:
-    // existing output files are also copied and must not bypass exclusions.
     for path in tasks.iter().flat_map(|t|t.read_paths.iter().chain(t.write_paths.iter())){validate_protected_scope(path)?;}
     if stage.exists(){return Err("staging directory already exists without a confirmed snapshot; preserve it for recovery".into());}
     if !stage.starts_with(root){return Err("stage outside authorized root".into());}
@@ -157,8 +155,8 @@ pub(super) fn collect(s:&Snapshot,tasks:&[Task],items:&[BatchCheckpointItem],iso
 fn existing(path:&Path)->Res<Option<String>>{
     if path.exists(){if !path.is_file(){return Err("output conflicts with non-file".into());}Ok(Some(model::hash_file(path)?))}else{Ok(None)}
 }
-/// Replay-safe: a crash halfway through a publication can be resumed only if each
-/// destination is exactly its preimage or exactly the verified delivery bytes.
+#[doc = " Replay-safe: a crash halfway through a publication can be resumed only if each"]
+#[doc = " destination is exactly its preimage or exactly the verified delivery bytes."]
 pub(super) fn publish(root:&Path,files:&[Delivery])->Res<Vec<Artifact>>{
     let mut names=BTreeSet::new();
     for d in files{
@@ -219,7 +217,6 @@ mod tests{
     }
     assert_eq!(git(&snap.path, &["show", &format!("HEAD:{relative}")]).unwrap(), b"synthetic");
 
-    // Pin the checkout to the fixture instead of using the user's worktree cache.
     let runtime = RuntimeState::open(&root, 0).unwrap();
     let mut lease = worktree::prepare(&snap.path, "t_abc", &ManagedTaskRequest::default()).await.unwrap();
     lease.active_root = checkout.clone();

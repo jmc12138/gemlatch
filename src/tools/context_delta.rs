@@ -1,4 +1,4 @@
-//! Read-only, bounded context reuse using fingerprints of redacted file text.
+#![doc = " Read-only, bounded context reuse using fingerprints of redacted file text."]
 use super::{AgentTools, ToolOutput, MAX_FILE_BYTES};
 use rmcp::model::CallToolRequestParams;
 use schemars::JsonSchema;
@@ -13,20 +13,20 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct ContextDeltaFile {
-    /// Path relative to the workspace or configured read root.
+    #[doc = " Path relative to the workspace or configured read root."]
     path: String,
-    /// Full 64-character SHA-256 returned by an earlier context_delta call.
-    /// This hashes redacted UTF-8, NOT raw file bytes or a patch precondition.
+    #[doc = " Full 64-character SHA-256 returned by an earlier context_delta call."]
+    #[doc = " This hashes redacted UTF-8, NOT raw file bytes or a patch precondition."]
     known_sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct ContextDeltaArgs {
-    /// One to eight files. Pass the previous redacted SHA-256 for each known file.
+    #[doc = " One to eight files. Pass the previous redacted SHA-256 for each known file."]
     files: Vec<ContextDeltaFile>,
-    /// Include complete redacted text for changed files when it fits; default true.
+    #[doc = " Include complete redacted text for changed files when it fits; default true."]
     include_text: Option<bool>,
-    /// Maximum serialized JSON response bytes, capped by server policy; default 24 KiB.
+    #[doc = " Maximum serialized JSON response bytes, capped by server policy; default 24 KiB."]
     max_bytes: Option<usize>,
 }
 
@@ -85,7 +85,6 @@ async fn delta(
         if cancel.is_cancelled() {
             return Err("context_delta cancelled".into());
         }
-        // Do not echo untrusted paths or resolver errors, which can contain secrets.
         let unavailable = |reason: &str| json!({
             "index": index, "status": "unavailable", "reason": reason
         });
@@ -148,7 +147,6 @@ async fn delta(
             } else {
                 "not_requested"
             });
-            // No partial text: a client may only cache a full matching snapshot.
             let candidate = if include_text && safe_text.len() <= budget {
                 Some(safe_text)
             } else {
