@@ -1035,6 +1035,7 @@ pub(super) async fn execute_prepared(
         session.as_ref(),
         opts.continue_chat,
         opts.tab_url.as_deref(),
+        opts.continuation_prior_task_id.is_some(),
         &selectors,
         &task_id,
         opts.batch_id.as_deref(),
@@ -1068,6 +1069,19 @@ pub(super) async fn execute_prepared(
             return Err(DelegateError::new(kind, err).with_send_phase("not_sent"));
         }
     };
+    if opts.tab_url.as_deref().is_some_and(|expected|!gemini_tab_urls_match(&target.url,expected)) {
+        // Selector may return a verified idle existing pool landing only for
+        // the exact operator continuation preference. The work specification
+        // and task nonce remain unchanged; only the browser context is fresh.
+        if opts.continuation_prior_task_id.is_some()&&dedicated_browser_pool()&&!opened_new_tab&&!skip_mention&&is_fresh_gemini_app_url(&target.url) {
+            opts.tab_url=None;
+            opts.continue_chat=false;
+            opts.continuation_prior_task_id=None;
+        }else{
+            handle_dispatch_error(&opts,&task_id,true).await;
+            return Err(DelegateError::new(DelegateErrorKind::CdpUnavailable,"selected conversation does not match continuation preference").with_send_phase("not_sent"));
+        }
+    }
     // Record origin while the target lease is held. Failure disables later host cleanup;
     // it does not interrupt dispatch or convert an adopted user tab into a managed tab.
     let _ = super::cdp_lease::remember_managed_tab(

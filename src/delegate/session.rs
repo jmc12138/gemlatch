@@ -636,6 +636,7 @@ pub(super) async fn select_or_open_leased_tab(
     session: Option<&DelegateSession>,
     continue_chat: bool,
     tab_url: Option<&str>,
+    prefer_existing_pool_if_missing: bool,
     selectors: &DomSelectors,
     task_id: &str,
     batch_id: Option<&str>,
@@ -647,6 +648,7 @@ pub(super) async fn select_or_open_leased_tab(
         .iter()
         .filter(|t| t.target_type == "page" && t.web_socket_debugger_url.is_some())
         .collect();
+    let mut existing_only_fallback=false;
     if let Some(requested_url) = tab_url {
         let mut matched_any = false;
         for found in pages
@@ -665,11 +667,18 @@ pub(super) async fn select_or_open_leased_tab(
                 "target tab matching --tab-url is currently leased by another active worker".into(),
             );
         }
-        return Err(format!(
-            "no open Gemini tab matched --tab-url '{requested_url}'; open that tab in the debug browser and retry"
-        ));
+        // An explicit operator continuation is a preference in the dedicated
+        // browser pool, not a requirement to resurrect a closed conversation.
+        // No change for an arbitrary explicit CLI --tab-url request.
+        if prefer_existing_pool_if_missing && dedicated_browser_pool() {
+            existing_only_fallback=true;
+        } else {
+            return Err(format!(
+                "no open Gemini tab matched --tab-url '{requested_url}'; open that tab in the debug browser and retry"
+            ));
+        }
     }
-    if continue_chat {
+    if continue_chat && !existing_only_fallback {
         let mut matched_any = false;
         if let Some(sess) = session.filter(|sess| is_specific_gemini_chat_url(&sess.chat_url)) {
             let mut matches: Vec<_> = pages
@@ -742,6 +751,24 @@ pub(super) async fn select_or_open_leased_tab(
         let live = list_targets(cdp_port, Duration::from_secs(5)).await
             .map_err(|e| format!("cannot refresh Gemini tabs: {e}"))?;
         let strict = cleanup_selectors(selectors);
+        if existing_only_fallback {
+            // A missing old chat is different from a human gate. Never route
+            // this recovery around an authentication, approval or rate-limit
+            // block elsewhere in the dedicated pool, and do not open a tab.
+            if live.iter().any(|t|t.target_type=="page"
+                && managed_tab_origin(cdp_port,&t.id).ok().flatten().is_some()
+                && (t.url.contains("accounts.google.com/")||t.url.contains("/sorry/"))) {
+                return Err("Gemini pool human action required: managed slot requires sign-in or verification".into());
+            }
+            for tab in live.iter().filter(|t|t.target_type=="page"&&pool_landing_url(&t.url).is_some()){
+                let ws=tab.web_socket_debugger_url.as_deref().ok_or("existing Gemini page has no verified inspection socket")?;
+                let cdp=CdpClient::connect(ws,Duration::from_secs(5)).await.map_err(|_|"cannot inspect existing Gemini page before continuation fallback")?;
+                let page=tokio::time::timeout(Duration::from_secs(5),probe_page(&cdp,&strict)).await
+                    .map_err(|_|"existing Gemini page inspection timed out")?.map_err(|_|"cannot verify existing Gemini page before continuation fallback")?;
+                if let Some(block)=pool_human_pause(&page){return Err(format!("Gemini pool human action required: {block}"));}
+                if page.rate_limited{return Err("Gemini pool human action required: existing page rate limited; wait normally".into());}
+            }
+        }
         let mut candidates: Vec<_> = live.iter().filter(|t| t.target_type == "page"
             && (is_fresh_gemini_app_url(&t.url) || (dedicated && is_specific_gemini_chat_url(&t.url)))
             && pool_landing_url(&t.url).is_some()).collect();
@@ -815,6 +842,9 @@ pub(super) async fn select_or_open_leased_tab(
             drop(guard);
             tokio::time::sleep(Duration::from_millis(500)).await;
             continue;
+        }
+        if existing_only_fallback {
+            return Err("no verified idle existing Gemini page for continuation fallback; wait for the pool".into());
         }
         let budget = if dedicated {
             let mut counted = live.clone();
