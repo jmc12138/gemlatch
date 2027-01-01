@@ -907,7 +907,7 @@ impl WorkspaceManager {
             let legacy = Self::is_legacy_lease(runtime, &lease.task_id)?;
             Self::save_worker_health(runtime, &health, legacy)?;
         }
-        let stale_heartbeat = now.saturating_sub(health.heartbeat_unix) > 30;
+        let stale_heartbeat = health.heartbeat_stale_at(now);
         let stalled = now.saturating_sub(health.progress_unix) > 900;
         let expired = if accepting {
             let allowance = snapshot
@@ -2872,10 +2872,20 @@ mod recovery_tests {
         };
         runtime.set_worker_health(&health).unwrap();
         assert!(!manager.recovery_needed(&lease).unwrap());
-        health.heartbeat_unix = now - 31;
+        let grace = gemlatch::runtime_state::WORKER_HEARTBEAT_GRACE_SEC;
+        assert!(!health.heartbeat_stale_at(now + grace));
+        assert!(health.heartbeat_stale_at(now + grace + 1));
+        health.heartbeat_unix = now - (grace - 5);
+        runtime.set_worker_health(&health).unwrap();
+        assert!(!manager.recovery_needed(&lease).unwrap());
+        health.heartbeat_unix = now - (grace + 1);
         runtime.set_worker_health(&health).unwrap();
         assert!(manager.recovery_needed(&lease).unwrap());
         health.heartbeat_unix = now;
+        health.cancellation_unix = Some(now);
+        runtime.set_worker_health(&health).unwrap();
+        assert!(manager.recovery_needed(&lease).unwrap());
+        health.cancellation_unix = None;
         health.process_identity = Some("previous-process-start".into());
         runtime.set_worker_health(&health).unwrap();
         assert!(manager.recovery_needed(&lease).unwrap());

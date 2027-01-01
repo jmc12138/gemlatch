@@ -20,6 +20,8 @@ use super::{
 };
 
 const MAX_WORKER_PACKET: usize = 2 * 1024 * 1024;
+const HEARTBEAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+const HEARTBEAT_RETRY_DELAYS_MS: [u64; 6] = [250, 1000, 2000, 4000, 4000, 4000];
 
 pub(super) async fn run_managed_foreground(
     opts: DelegateOptions,
@@ -157,13 +159,13 @@ fn transient(error: &LocalHttpError) -> bool {
 async fn refresh_worker(port: u16, id: &str) -> Result<(), DelegateError> {
     let path = format!("/local/tasks/{id}/worker");
     let body = json!({"pid":std::process::id()});
-    let mut result = post_json::<Value>(port, &path, &body, Duration::from_secs(4)).await;
-    for delay in [250, 1000, 2000] {
+    let mut result = post_json::<Value>(port, &path, &body, HEARTBEAT_REQUEST_TIMEOUT).await;
+    for delay in HEARTBEAT_RETRY_DELAYS_MS {
         if !result.as_ref().err().is_some_and(transient) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(delay)).await;
-        result = post_json(port, &path, &body, Duration::from_secs(4)).await;
+        result = post_json(port, &path, &body, HEARTBEAT_REQUEST_TIMEOUT).await;
     }
     result
         .map(drop)
@@ -435,6 +437,29 @@ pub(super) fn rate_limit_error(seconds: u64) -> DelegateError {
 #[cfg(test)]
 mod failure_report_tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_retry_budget_fits_gateway_grace() {
+        let requests = HEARTBEAT_REQUEST_TIMEOUT * (HEARTBEAT_RETRY_DELAYS_MS.len() as u32 + 1);
+        let backoff = Duration::from_millis(HEARTBEAT_RETRY_DELAYS_MS.iter().sum());
+        assert_eq!(requests + backoff, Duration::from_millis(43250));
+        assert!(requests + backoff + Duration::from_secs(8)
+            < Duration::from_secs(crate::runtime_state::WORKER_HEARTBEAT_GRACE_SEC));
+    }
+
+    #[test]
+    fn heartbeat_retries_transport_only_not_task_or_lease_errors() {
+        assert!(transient(&LocalHttpError::Io(io::Error::other("fixture"))));
+        assert!(transient(&LocalHttpError::Timeout(4000)));
+        for status in 500..=599 {
+            assert!(transient(&LocalHttpError::HttpStatus { status, body: String::new() }));
+        }
+        for status in 400..=499 {
+            assert!(!transient(&LocalHttpError::HttpStatus { status, body: String::new() }));
+        }
+        assert!(!transient(&LocalHttpError::Protocol("fixture".into())));
+        assert!(!transient(&LocalHttpError::ResourceLimit { resource: "fixture", limit: 1 }));
+    }
 
     #[test]
     fn managed_pool_gate_failure_report_preserves_human_status() {

@@ -13,6 +13,7 @@ use crate::delegate::DelegateReport;
 const LEASE: &str = "isolation_lease.json";
 const COOLDOWNS: &str = "model_cooldowns.json";
 pub const DEFAULT_RETRY_AFTER_SEC: u64 = 600;
+pub const WORKER_HEARTBEAT_GRACE_SEC: u64 = 60;
 pub const BATCH_CHECKPOINT_SCHEMA_VERSION: u32 = 2;
 const IDEMPOTENCY_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 const BATCH_CHANGE_LOG_ENTRIES: usize = 128;
@@ -144,6 +145,11 @@ pub struct WorkerHealth {
     pub phase: String,
     pub phase_started_unix: u64,
     pub cancellation_unix: Option<u64>,
+}
+impl WorkerHealth {
+    pub fn heartbeat_stale_at(&self, now: u64) -> bool {
+        now.saturating_sub(self.heartbeat_unix) > WORKER_HEARTBEAT_GRACE_SEC
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
