@@ -1,7 +1,11 @@
+#[path = "support/gateway_child.rs"]
+mod gateway_child;
+use gateway_child::GatewayChild;
+
 use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -43,7 +47,7 @@ async fn mcp_post_resp(port: u16, key: &str, body: &str) -> String {
 
 struct GatewayGuard {
     _dir: TempDir,
-    child: Child,
+    child: GatewayChild,
     port: u16,
     key: String,
 }
@@ -93,11 +97,8 @@ impl GatewayGuard {
         }
         cmd.args(extra_args);
         cmd.env("GEMLATCH_WORKTREE_CACHE", &worktree_cache);
-        let mut child = cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = GatewayChild::spawn(&mut cmd).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -138,8 +139,7 @@ impl GatewayGuard {
 
 impl Drop for GatewayGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.child.stop();
     }
 }
 

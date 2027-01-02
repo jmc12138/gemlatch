@@ -1,3 +1,7 @@
+#[path = "support/gateway_child.rs"]
+mod gateway_child;
+use gateway_child::GatewayChild;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::TcpListener;
@@ -49,7 +53,7 @@ struct GatewayOptions {
 struct GatewayGuard {
     _dir: TempDir,
     root: PathBuf,
-    child: Child,
+    child: GatewayChild,
     port: u16,
     key: String,
     lead_key: Option<String>,
@@ -102,7 +106,7 @@ impl GatewayGuard {
         }
     }
 
-    async fn launch(dir: &Path, port: u16, opts: &GatewayOptions) -> Child {
+    async fn launch(dir: &Path, port: u16, opts: &GatewayOptions) -> GatewayChild {
         let root = dir.join("root");
         let allowlist = dir.join("allowlist.toml");
         let key_file = dir.join("secret.key");
@@ -142,11 +146,8 @@ impl GatewayGuard {
         cmd.env("GEMLATCH_DEDICATED_BROWSER_POOL", "1")
             .env("GEMLATCH_MAX_GEMINI_CHAT_TABS", "8")
             .env_remove("GEMLATCH_FIXED_CHAT_LANES_FILE");
-        let mut child = cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = GatewayChild::spawn(&mut cmd).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -165,8 +166,7 @@ impl GatewayGuard {
     }
 
     async fn restart(&mut self) {
-        self.child.kill().unwrap();
-        let _ = self.child.wait().unwrap();
+        self.child.stop().unwrap();
         self.child = Self::launch(self._dir.path(), self.port, &self.options).await;
     }
 
@@ -198,8 +198,7 @@ impl GatewayGuard {
 
 impl Drop for GatewayGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.child.stop();
     }
 }
 
