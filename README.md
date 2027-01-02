@@ -53,3 +53,15 @@ All advanced features — **Swarm Mode** (up to 8 concurrent workers & DAG batch
 ## License
 
 GNU GPLv3 (`GPL-3.0-only`) — see [LICENSE](LICENSE).
+
+### Managed report storage
+
+Managed task admission retains recovery artifacts and rejects new tasks before creating a task ID when report storage crosses its budget or the report volume lacks the configured reserve. No referenced reports are automatically deleted. The gateway process accepts the following bounded environment variables (restart the gateway to change them):
+
+| Variable | Default | Allowed range |
+| --- | ---: | ---: |
+| `GEMLATCH_REPORT_STORAGE_GIB` | 1 | 1?256 GiB |
+| `GEMLATCH_REPORT_STORAGE_ENTRIES` | 4096 | 4096?262144 |
+| `GEMLATCH_REPORT_FREE_RESERVE_GIB` | 1 | 1?256 GiB |
+
+For a dedicated large-document gateway with adequate free storage, e.g. use 64 GiB, 131072 entries and a 16 GiB free-space reserve. A capacity rejection is HTTP 507 with `report_capacity_pre_admission`; the client records it as definitely unsent rather than retrying implicitly. After storage is fixed, use the normal revision-checked resume. Historical generic HTTP 500/unknown-send states remain ambiguous and are not reclassified.

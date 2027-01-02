@@ -562,7 +562,10 @@ fn admission_retryable(err:&LocalHttpError)->bool{
 }
 
 fn admission_send_phase(err:&LocalHttpError)->&'static str{
-    if matches!(err,LocalHttpError::HttpStatus{status:400|403|409|413,..}){"not_sent"}else{"send_state_unknown"}
+    if matches!(err,LocalHttpError::HttpStatus{status:400|403|409|413,..})
+        || matches!(err, LocalHttpError::HttpStatus {status:507,body}
+            if serde_json::from_str::<Value>(body).ok().is_some_and(|v| v["error"]=="report_capacity_pre_admission"))
+    {"not_sent"}else{"send_state_unknown"}
 }
 
 pub(super) async fn prepare_delegate(
@@ -3041,6 +3044,13 @@ mod tests {
         assert!(!admission_retryable(&LocalHttpError::Timeout(70_000)));
         assert_eq!(admission_send_phase(&LocalHttpError::Timeout(70_000)),"send_state_unknown");
         assert_eq!(admission_send_phase(&LocalHttpError::HttpStatus{status:409,body:"batch paused".into()}),"not_sent");
+        let rejected=LocalHttpError::HttpStatus{status:507,body:json!({"error":"report_capacity_pre_admission","message":"report storage limit reached"}).to_string()};
+        assert_eq!(admission_send_phase(&rejected),"not_sent");
+        assert!(!admission_retryable(&rejected));
+        for status in [500,507] {
+            let ambiguous=LocalHttpError::HttpStatus{status,body:json!({"error":"runtime_error","message":"report_capacity_pre_admission"}).to_string()};
+            assert_eq!(admission_send_phase(&ambiguous),"send_state_unknown");
+        }
     }
 
     #[test]

@@ -347,6 +347,106 @@ impl Drop for TaskFinalizationGuard {
     }
 }
 
+const GIB: u64 = 1024 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct ReportStorageLimits {
+    bytes: u64,
+    entries: u64,
+    reserve: u64,
+}
+
+fn bounded_report_limit(name: &str, value: Option<&str>, default: u64, min: u64, max: u64) -> io::Result<u64> {
+    match value {
+        None => Ok(default),
+        Some(raw) => raw.parse::<u64>().ok().filter(|v| (min..=max).contains(v))
+            .ok_or_else(|| io::Error::other(format!("invalid {name}: expected integer {min}..={max}"))),
+    }
+}
+
+impl ReportStorageLimits {
+    fn from_env() -> io::Result<Self> {
+        let bytes = std::env::var("GEMLATCH_REPORT_STORAGE_GIB").ok();
+        let entries = std::env::var("GEMLATCH_REPORT_STORAGE_ENTRIES").ok();
+        let reserve = std::env::var("GEMLATCH_REPORT_FREE_RESERVE_GIB").ok();
+        Ok(Self {
+            bytes: bounded_report_limit("GEMLATCH_REPORT_STORAGE_GIB", bytes.as_deref(), 1, 1, 256)? * GIB,
+            entries: bounded_report_limit("GEMLATCH_REPORT_STORAGE_ENTRIES", entries.as_deref(), 4096, 4096, 262144)?,
+            reserve: bounded_report_limit("GEMLATCH_REPORT_FREE_RESERVE_GIB", reserve.as_deref(), 1, 1, 256)? * GIB,
+        })
+    }
+
+    fn check(self, root: &Path, free: u64) -> io::Result<()> {
+        if free < self.reserve {
+            return Err(io::Error::other(format!("report volume free bytes {free} below reserve {}", self.reserve)));
+        }
+        let mut count = 0u64;
+        let mut bytes = 0u64;
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                count = count.saturating_add(1);
+                let metadata = fs::symlink_metadata(entry.path())?;
+                if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                    directories.push(entry.path());
+                } else if metadata.is_file() {
+                    bytes = bytes.saturating_add(metadata.len());
+                }
+                if count >= self.entries || bytes >= self.bytes {
+                    return Err(io::Error::other(format!("report storage limit reached: {count}/{} entries, {bytes}/{} bytes; archive unreferenced completed reports or configure a larger bounded report budget", self.entries, self.bytes)));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn report_volume_free_bytes(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0;
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(available) }
+}
+
+#[cfg(unix)]
+fn report_volume_free_bytes(path: &Path) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(path.as_ptr(), info.as_mut_ptr()) } != 0 { return Err(io::Error::last_os_error()); }
+    let info = unsafe { info.assume_init() };
+    Ok((info.f_bavail as u64).saturating_mul(info.f_frsize as u64))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn report_volume_free_bytes(_: &Path) -> io::Result<u64> {
+    Err(io::Error::other("cannot measure free report volume on this platform"))
+}
+
+#[cfg(test)]
+mod report_storage_tests {
+    use super::*;
+    #[test]
+    fn admission_report_limits_are_bounded_and_preserve_artifacts() {
+        assert_eq!(bounded_report_limit("fixture", None, 1, 1, 256).unwrap(), 1);
+        assert_eq!(bounded_report_limit("fixture", Some("64"), 1, 1, 256).unwrap(), 64);
+        for bad in ["0", "257", "junk", "-1"] { assert!(bounded_report_limit("fixture", Some(bad), 1, 1, 256).is_err()); }
+        let dir=tempfile::tempdir().unwrap();
+        let artifact=dir.path().join("delivery.patch");
+        fs::write(&artifact, b"durable artifact").unwrap();
+        let limits=ReportStorageLimits{bytes:100,entries:10,reserve:20};
+        assert!(limits.check(dir.path(), 100).is_ok());
+        assert!(limits.check(dir.path(), 19).is_err());
+        assert!(ReportStorageLimits{bytes:5,..limits}.check(dir.path(),100).is_err());
+        assert!(ReportStorageLimits{entries:1,..limits}.check(dir.path(),100).is_err());
+        assert_eq!(fs::read(&artifact).unwrap(),b"durable artifact");
+        assert!(report_volume_free_bytes(dir.path()).unwrap()>0);
+    }
+}
+
 impl RuntimeState {
     pub fn open(parent: &Path, port: u16) -> io::Result<Self> {
         let root = make_directory(&parent.join(".runtime"))?;
@@ -398,30 +498,10 @@ impl RuntimeState {
         self.worker_state_lock.lock().unwrap_or_else(|e|e.into_inner())
     }
 
-    #[doc = " Retain all recovery artifacts until explicit operator cleanup. Refuse new"]
-    #[doc = " managed tasks at the budget instead of evicting possibly referenced data."]
     pub fn ensure_report_capacity(&self) -> io::Result<()> {
-        let mut count = 0usize;
-        let mut bytes = 0u64;
-        let mut directories = vec![self.reports.clone()];
-        while let Some(directory) = directories.pop() {
-            for entry in fs::read_dir(directory)? {
-                let entry = entry?;
-                count += 1;
-                let metadata = entry.metadata()?;
-                if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                    directories.push(entry.path());
-                } else if metadata.is_file() {
-                    bytes = bytes.saturating_add(metadata.len());
-                }
-                if count >= 4096 || bytes >= 1024 * 1024 * 1024 {
-                    return Err(io::Error::other(
-                        "resource_limit: report storage reached 4096 entries or 1 GiB; archive unreferenced completed reports before submitting another managed task",
-                    ));
-                }
-            }
-        }
-        Ok(())
+        let limits = ReportStorageLimits::from_env()?;
+        let free = report_volume_free_bytes(&self.reports)?;
+        limits.check(&self.reports, free)
     }
 
     pub fn worker_health(&self) -> io::Result<Option<WorkerHealth>> {

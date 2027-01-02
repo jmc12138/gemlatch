@@ -674,7 +674,7 @@ impl WorkspaceManager {
         tokio::task::spawn_blocking(move || reports.ensure_report_capacity())
             .await
             .map_err(internal)?
-            .map_err(internal)?;
+            .map_err(|e| error(StatusCode::INSUFFICIENT_STORAGE, "report_capacity_pre_admission", e))?;
         let id = new_managed_id();
         let worktree_started = std::time::Instant::now();
         let mut lease = worktree::prepare(&effective_root, &id, &request)
@@ -3387,6 +3387,26 @@ mod recovery_tests {
         assert_eq!(status,StatusCode::CONFLICT,"{body:?}");
         assert_eq!(bus.active_task_count(),0);assert!(runtime.all_leases().unwrap().is_empty());assert!(!checkout.exists());
         let current=runtime.batch_progress(batch_id).unwrap().unwrap();assert_eq!(current.status,"paused");assert!(current.items[0].task_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn report_capacity_rejection_is_pre_admission_and_side_effect_free() {
+        let (_temp,manager,_)=fixture();
+        let runtime=manager.runtime().unwrap();
+        let bus=manager.current_tools().task_bus().unwrap();
+        let reports=runtime.reports().to_path_buf();
+        // Make only the temporary fixture's report storage inaccessible.
+        let saved=reports.with_file_name("reports-fixture-backup");
+        std::fs::rename(&reports,&saved).unwrap();
+        let req:SubmitTaskRequest=serde_json::from_value(json!({"prompt":"capacity fixture","managed":{}})).unwrap();
+        let (status,body)=manager.submit_task(req.clone()).await.unwrap_err();
+        assert_eq!(status,StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(body.0["error"],"report_capacity_pre_admission");
+        assert_eq!(bus.active_task_count(),0);
+        assert!(runtime.all_leases().unwrap().is_empty());
+        std::fs::rename(&saved,&reports).unwrap();
+        let response=manager.submit_task(req).await.unwrap();
+        assert!(response["task_id"].is_string());
     }
 
     #[tokio::test]
