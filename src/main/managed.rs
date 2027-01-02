@@ -1160,23 +1160,39 @@ impl WorkspaceManager {
             .ok_or_else(||error(StatusCode::CONFLICT,"managed_finalization_in_progress","same task is already finalizing; inspect its durable report"))?;
         tokio::spawn(async move{
             let _finalizer=finalizer;
-            let _switch=self.switch_lock.lock().await;
-            if let Some(saved)=runtime.completed_report(&id).map_err(internal)?{
-                if let Some(lease)=runtime.lease_for(&id).map_err(internal)?&&
-                    !saved.isolation.as_ref().is_some_and(|i|i.retained_worktree.is_some()){
-                    self.release(&lease,&runtime).await?;
+            let lease={
+                let _switch=self.switch_lock.lock().await;
+                if let Some(saved)=runtime.completed_report(&id).map_err(internal)?{
+                    if let Some(lease)=runtime.lease_for(&id).map_err(internal)?&&
+                        !saved.isolation.as_ref().is_some_and(|i|i.retained_worktree.is_some()){
+                        self.release(&lease,&runtime).await?;
+                    }
+                    return Ok(saved);
                 }
-                return Ok(saved);
-            }
-            let lease=runtime.lease_for(&id).map_err(internal)?.ok_or_else(||workspace_conflict("task lease is no longer active"))?;
-            self.finish(&lease,report).await
+                let lease=runtime.lease_for(&id).map_err(internal)?.ok_or_else(||workspace_conflict("task lease is no longer active"))?;
+                let isolated_per_task=lease.isolation.is_some()&&!Self::is_legacy_lease(&runtime,&id).unwrap_or(true);
+                if !isolated_per_task{
+                    return self.finish(&lease,report).await;
+                }
+                lease
+            };
+            self.finish_inner(&lease,report,true).await
         }).await.map_err(internal)?
     }
 
     async fn finish(
         &self,
         lease: &Lease,
+        report: DelegateReport,
+    ) -> HttpResult<DelegateReport> {
+        self.finish_inner(lease, report, false).await
+    }
+
+    async fn finish_inner(
+        &self,
+        lease: &Lease,
         mut report: DelegateReport,
+        lock_switch_on_release: bool,
     ) -> HttpResult<DelegateReport> {
         let runtime = self.runtime()?;
         let current = self.current_tools();
@@ -1263,6 +1279,7 @@ impl WorkspaceManager {
         report.isolation = worktree::collect(lease, runtime, success, current.redactor())
             .await
             .map_err(internal)?;
+        runtime.invalidate_report_usage_cache();
         if let Some(isolation) = &report.isolation {
             report.metrics.worktree_prepare_ms = isolation.worktree_prepare_ms;
         }
@@ -1328,14 +1345,28 @@ impl WorkspaceManager {
             {
                 removed.retire();
             }
-            self.restore_current_if_leased(lease)?;
+            if lock_switch_on_release {
+                let _switch = self.switch_lock.lock().await;
+                self.restore_current_if_leased(lease)?;
+            } else {
+                self.restore_current_if_leased(lease)?;
+            }
         } else {
-            self.release(lease, runtime).await?;
+            self.release_inner(lease, runtime, lock_switch_on_release).await?;
         }
         Ok(report)
     }
 
     async fn release(&self, lease: &Lease, runtime: &RuntimeState) -> HttpResult<()> {
+        self.release_inner(lease, runtime, false).await
+    }
+
+    async fn release_inner(
+        &self,
+        lease: &Lease,
+        runtime: &RuntimeState,
+        lock_switch: bool,
+    ) -> HttpResult<()> {
         if let Some(removed) = self
             .task_tools
             .write()
@@ -1344,7 +1375,6 @@ impl WorkspaceManager {
         {
             removed.retire();
         }
-        self.restore_current_if_leased(lease)?;
         if runtime
             .completed_report(&lease.task_id)
             .map_err(internal)?
@@ -1360,11 +1390,22 @@ impl WorkspaceManager {
             ));
         }
         worktree::remove(lease, runtime).await.map_err(internal)?;
-        {
-            let _state=runtime.lock_worker_state();
-            runtime.clear_lease_for(&lease.task_id).map_err(internal)?;
+        if lock_switch {
+            let _switch = self.switch_lock.lock().await;
+            self.restore_current_if_leased(lease)?;
+            {
+                let _state=runtime.lock_worker_state();
+                runtime.clear_lease_for(&lease.task_id).map_err(internal)?;
+            }
+            self.sync_workspace_locks().map_err(internal)?;
+        } else {
+            self.restore_current_if_leased(lease)?;
+            {
+                let _state=runtime.lock_worker_state();
+                runtime.clear_lease_for(&lease.task_id).map_err(internal)?;
+            }
+            self.sync_workspace_locks().map_err(internal)?;
         }
-        self.sync_workspace_locks().map_err(internal)?;
         Ok(())
     }
 }

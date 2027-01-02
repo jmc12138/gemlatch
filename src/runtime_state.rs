@@ -335,7 +335,17 @@ pub struct RuntimeState {
     cooldown_lock: Mutex<()>,
     worker_state_lock:Mutex<()>,
     task_finalizers:Mutex<BTreeSet<String>>,
+    report_usage_cache:Mutex<Option<CachedReportUsage>>,
 }
+
+#[derive(Clone, Copy)]
+struct CachedReportUsage {
+    checked_at: std::time::Instant,
+    entries: u64,
+    bytes: u64,
+}
+
+const REPORT_USAGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 
 pub struct TaskFinalizationGuard {
     runtime: Arc<RuntimeState>,
@@ -376,7 +386,7 @@ impl ReportStorageLimits {
         })
     }
 
-    fn check(self, root: &Path, free: u64) -> io::Result<()> {
+    fn measure_and_check(self, root: &Path, free: u64) -> io::Result<(u64, u64)> {
         if free < self.reserve {
             return Err(io::Error::other(format!("report volume free bytes {free} below reserve {}", self.reserve)));
         }
@@ -398,7 +408,12 @@ impl ReportStorageLimits {
                 }
             }
         }
-        Ok(())
+        Ok((count, bytes))
+    }
+
+    #[cfg(test)]
+    fn check(self, root: &Path, free: u64) -> io::Result<()> {
+        self.measure_and_check(root, free).map(|_| ())
     }
 }
 
@@ -445,6 +460,30 @@ mod report_storage_tests {
         assert_eq!(fs::read(&artifact).unwrap(),b"durable artifact");
         assert!(report_volume_free_bytes(dir.path()).unwrap()>0);
     }
+
+    #[test]
+    fn report_usage_cache_invalidates_on_completed_report_and_dir_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = RuntimeState::open(dir.path(), 0).unwrap();
+        runtime.ensure_report_capacity().unwrap();
+        assert!(runtime.report_usage_cache.lock().unwrap().is_some());
+        let report = DelegateReport {
+            task_id: "t_0123456789abcdef".into(),
+            status: crate::task_bus::TaskStatus::Completed,
+            exit_code: 0,
+            exit_reason: "completed".into(),
+            ..Default::default()
+        };
+        runtime.set_completed_report(&report).unwrap();
+        assert!(runtime.report_usage_cache.lock().unwrap().is_none());
+        runtime.ensure_report_capacity().unwrap();
+        assert!(runtime.report_usage_cache.lock().unwrap().is_some());
+        let backup = runtime.reports().with_file_name("reports-moved");
+        fs::rename(runtime.reports(), &backup).unwrap();
+        assert!(runtime.ensure_report_capacity().is_err());
+        fs::rename(&backup, runtime.reports()).unwrap();
+        runtime.ensure_report_capacity().unwrap();
+    }
 }
 
 impl RuntimeState {
@@ -476,6 +515,7 @@ impl RuntimeState {
             cooldown_lock: Mutex::new(()),
             worker_state_lock:Mutex::new(()),
             task_finalizers:Mutex::new(BTreeSet::new()),
+            report_usage_cache:Mutex::new(None),
         })
     }
 
@@ -498,10 +538,44 @@ impl RuntimeState {
         self.worker_state_lock.lock().unwrap_or_else(|e|e.into_inner())
     }
 
+    pub fn invalidate_report_usage_cache(&self) {
+        if let Ok(mut slot) = self.report_usage_cache.lock() {
+            *slot = None;
+        }
+    }
+
     pub fn ensure_report_capacity(&self) -> io::Result<()> {
         let limits = ReportStorageLimits::from_env()?;
+        let meta = fs::metadata(&self.reports)?;
+        if !meta.is_dir() {
+            return Err(io::Error::other("report storage path is not a directory"));
+        }
         let free = report_volume_free_bytes(&self.reports)?;
-        limits.check(&self.reports, free)
+        if free < limits.reserve {
+            return Err(io::Error::other(format!(
+                "report volume free bytes {free} below reserve {}",
+                limits.reserve
+            )));
+        }
+        let safe_entries = limits.entries.saturating_sub(limits.entries / 10);
+        let safe_bytes = limits.bytes.saturating_sub(limits.bytes / 10);
+        if let Ok(slot) = self.report_usage_cache.lock()
+            && let Some(cached) = *slot
+            && cached.checked_at.elapsed() < REPORT_USAGE_CACHE_TTL
+            && cached.entries < safe_entries
+            && cached.bytes < safe_bytes
+        {
+            return Ok(());
+        }
+        let (entries, bytes) = limits.measure_and_check(&self.reports, free)?;
+        if let Ok(mut slot) = self.report_usage_cache.lock() {
+            *slot = Some(CachedReportUsage {
+                checked_at: std::time::Instant::now(),
+                entries,
+                bytes,
+            });
+        }
+        Ok(())
     }
 
     pub fn worker_health(&self) -> io::Result<Option<WorkerHealth>> {
@@ -1143,6 +1217,7 @@ impl RuntimeState {
                 .join(format!("{}.compact.json", report.task_id)),
             &bytes,
         )?;
+        self.invalidate_report_usage_cache();
         Ok(compact)
     }
 

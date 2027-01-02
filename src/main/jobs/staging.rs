@@ -92,7 +92,13 @@ pub(super) fn snapshot(root:&Path,stage:&Path,tasks:&[Task])->Res<Snapshot>{
     git(&stage,&["config","user.name","GemLatch Managed Stage"])?;
     git(&stage,&["config","user.email","gemlatch-stage@local.invalid"])?;
     fs::write(stage.join(".git/info/exclude"),b".mcp-trash/\n.runtime/\n").map_err(|e|e.to_string())?;
-    for path in copied{git(&stage,&["add","-f","--",&path])?;}
+    fs::write(stage.join(".git/info/attributes"),b"*.pdf binary\n*.PDF binary\n*.png binary\n*.jpg binary\n*.jpeg binary\n*.webp binary\n*.zip binary\n").map_err(|e|e.to_string())?;
+    for chunk in copied.chunks(64){
+        let mut args=Vec::with_capacity(chunk.len()+3);
+        args.extend(["add","-f","--"]);
+        args.extend(chunk.iter().map(String::as_str));
+        git(&stage,&args)?;
+    }
     git(&stage,&["commit","-q","--allow-empty","-m","Managed Lead wave snapshot"])?;
     let base=text(&stage,&["rev-parse","HEAD"])?;
     Ok(Snapshot{path:stage,base,before})
@@ -293,6 +299,8 @@ mod tests{
   fs::write(r.join("source/sub/input.txt"),"context").unwrap();fs::write(r.join("source/.git/config"),"secret").unwrap();fs::write(r.join("source/.env"),"secret").unwrap();fs::write(r.join("source/target/cache"),"generated").unwrap();
   let mut t=task();t.read_paths=vec!["source".into()];let snap=snapshot(&r,&r.join(".mcp-trash/tree"),&[t]).unwrap();
   assert!(snap.path.join("source/sub/input.txt").exists());assert!(!snap.path.join("source/.env").exists());assert!(!snap.path.join("source/.git").exists());assert!(!snap.path.join("source/target").exists());
+  let attrs=fs::read_to_string(snap.path.join(".git/info/attributes")).unwrap();
+  assert!(attrs.contains("*.pdf binary"));
  }
  #[test]
  fn snapshot_non_git_and_dirty_workspace_independent(){let d=tempfile::tempdir().unwrap();let r=fs::canonicalize(d.path()).unwrap();fs::write(r.join("input.txt"),"one").unwrap();fs::write(r.join("unrelated.txt"),"leave me").unwrap();let s=snapshot(&r,&r.join(".mcp-trash/w1"),&[task()]).unwrap();assert!(s.path.join(".git").exists());assert!(!s.path.join("unrelated.txt").exists());assert!(!r.join(".git").exists());fs::write(s.path.join("out.txt"),"done").unwrap();let i=BatchCheckpointItem{id:"x".into(),..Default::default()};let ds=collect(&s,&[task()],&[i],false).unwrap();assert_eq!(publish(&r,&ds).unwrap().len(),1);assert_eq!(fs::read_to_string(r.join("out.txt")).unwrap(),"done");assert!(snapshot(&r,&r.join(".mcp-trash/w2"),&[task()]).is_ok());assert_eq!(fs::read_to_string(r.join("unrelated.txt")).unwrap(),"leave me");}

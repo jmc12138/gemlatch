@@ -403,7 +403,7 @@ async fn collect_preserved(
         &private.join("manifest.json"),
         &serde_json::to_vec_pretty(&preservation)?,
     )?;
-    result.recovery_path = Some(recovery);
+    result.recovery_path = Some(recovery.clone());
     result.recovery_sha256 = Some(digest);
     result.artifact_status = Some(
         if base_tree == full_tree {
@@ -440,7 +440,8 @@ async fn collect_preserved(
         .active_root
         .strip_prefix(&isolation.worktree_path)
         .map_err(|_| io::Error::other("task scope escaped isolation worktree"))?;
-    let scope = if scope.as_os_str().is_empty() {
+    let full_workspace_scope = scope.as_os_str().is_empty();
+    let scope = if full_workspace_scope {
         std::ffi::OsString::from(".")
     } else {
         let mut literal = std::ffi::OsString::from(":(literal)");
@@ -460,15 +461,49 @@ async fn collect_preserved(
     ];
     let deliverable_tree = capture_tree(isolation, runtime, false).await?;
     let delivery_path = private.join("delivery.patch");
-    let delivery_fingerprint = export_patch(isolation, runtime, &deliverable_tree, &scopes, &delivery_path).await?;
-    let delivery_tree = if delivery_fingerprint == recovery_fingerprint {
-        verify_patch_fingerprint(&delivery_path, &delivery_fingerprint).await?;
-        rebuilt
+    let excluded_changes = if full_workspace_scope && deliverable_tree == full_tree {
+        checked(
+            isolation_git(&isolation.worktree_path, runtime).args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                &isolation.base,
+                &full_tree,
+                "--",
+                ":(glob)**/.mcp-trash/**",
+                ":(glob)**/.runtime/**",
+            ]),
+            "check excluded runtime paths in full worktree",
+            64 * 1024,
+        )
+        .await?
     } else {
-        replay_verified_patch(isolation, runtime, &delivery_path, &delivery_fingerprint).await?
+        String::from("scoped")
+    };
+    let (delivery_tree, delivery_artifact_path) = if full_workspace_scope
+        && deliverable_tree == full_tree
+        && excluded_changes.trim().is_empty()
+    {
+        let _ = fs::remove_file(&delivery_path);
+        verify_patch_fingerprint(&recovery, &recovery_fingerprint).await?;
+        (rebuilt, recovery.clone())
+    } else {
+        let delivery_fingerprint =
+            export_patch(isolation, runtime, &deliverable_tree, &scopes, &delivery_path).await?;
+        if delivery_fingerprint == recovery_fingerprint {
+            let _ = fs::remove_file(&delivery_path);
+            verify_patch_fingerprint(&recovery, &recovery_fingerprint).await?;
+            (rebuilt, recovery.clone())
+        } else {
+            let tree =
+                replay_verified_patch(isolation, runtime, &delivery_path, &delivery_fingerprint)
+                    .await?;
+            (tree, delivery_path)
+        }
     };
     result.delivery_tree = Some(delivery_tree.clone());
-    result.delivery_patch_path = Some(delivery_path);
+    result.delivery_patch_path = Some(delivery_artifact_path);
     let stat = bounded_diagnostic(
         isolation_git(&isolation.worktree_path, runtime).args([
             "diff",
@@ -1158,6 +1193,48 @@ mod tests {
         assert!(!checkout.exists());
         assert_eq!(patch_fingerprint(recovery).await.unwrap(), recovery_fingerprint);
         assert_eq!(object_id(isolation_git(&repo, &runtime).args(["rev-parse", &format!("{commit}:scope/large.bin")]), "retained delivery after cleanup").await.unwrap(), original_blob);
+    }
+
+    #[tokio::test]
+    async fn identical_full_workspace_delivery_reuses_recovery_patch_without_duplication() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let repo = fs::canonicalize(repo).unwrap();
+        let runtime = RuntimeState::open(&root, 0).unwrap();
+        checked(isolation_git(&repo, &runtime).args(["init", "-q"]), "init fixture", 4096).await.unwrap();
+        fs::write(repo.join("input.txt"), b"original").unwrap();
+        checked(isolation_git(&repo, &runtime).args(["add", "--", "."]), "stage fixture", 4096).await.unwrap();
+        checked(isolation_git(&repo, &runtime).args(["commit", "-qm", "base"]), "commit fixture", 4096).await.unwrap();
+        let base = object_id(isolation_git(&repo, &runtime).args(["rev-parse", "HEAD"]), "fixture base").await.unwrap();
+        let task_id = "t_deduppatch";
+        let checkout = root.join("checkout");
+        let lease = Lease {
+            task_id: task_id.into(),
+            original_root: repo.clone(),
+            active_root: checkout.clone(),
+            worker_pid: None,
+            expires_at: Utc::now() + TimeDelta::seconds(60),
+            isolation: Some(Isolation {
+                repo_root: repo.clone(), worktree_path: checkout.clone(), branch: format!("gemlatch/{task_id}"),
+                base: base.clone(), export_patch_only: false, cargo_target_dir: None,
+                private_cargo_target: false, pooled_cargo_target: false, cargo_target_lock: None,
+                worktree_prepare_ms: 0,
+            }),
+        };
+        create(&lease, &runtime).await.unwrap();
+        fs::write(checkout.join("output.pdf"), b"%PDF-1.4\nhello binary output\n").unwrap();
+        let redactor = Redactor::new(&crate::redact::RedactionConfig::default(), None).unwrap();
+        let result = collect(&lease, &runtime, true, &redactor).await.unwrap().unwrap();
+        assert_eq!(result.artifact_status.as_deref(), Some("verified"), "{:?}", result.preservation_error);
+        let recovery = result.recovery_path.as_ref().unwrap();
+        let delivery = result.delivery_patch_path.as_ref().unwrap();
+        assert_eq!(delivery, recovery);
+        assert!(!recovery.parent().unwrap().join("delivery.patch").exists());
+        assert!(result.commit_sha.is_some());
+        remove(&lease, &runtime).await.unwrap();
+        assert!(!checkout.exists());
     }
 
     #[test]
