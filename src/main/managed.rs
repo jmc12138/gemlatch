@@ -1664,12 +1664,13 @@ fn terminal_lane_evidence_for(manager: &WorkspaceManager, id: &str, unsent_gate:
         (if unsent_gate{
             unsent_gate_lane_tuple(r.status,r.exit_code,&r.exit_reason,&item.status,r.send_phase.as_deref())&&r.mcp_tool_calls==0&&r.changed_files.is_empty()
         }else{terminal_lane_tuple(r.status,r.exit_code,&r.exit_reason,&item.status)&&terminal_lane_report_phase(r.exit_code,r.send_phase.as_deref())&&
-            (r.exit_code!=12||(snapshot.task.error_code.as_deref()==Some("cdp_unavailable")&&snapshot.task.claimed_at.is_some()&&snapshot.mcp_heartbeat.completed_calls>0))}) &&
+            (r.exit_code!=12||(snapshot.task.error_code.as_deref()==Some("cdp_unavailable")&&snapshot.task.claimed_at.is_some()&&r.mcp_tool_calls>0))}) &&
         r.action_required.is_none() && r.report_copy_pending_since.is_none() && r.report_copy_error.is_none() &&
         r.isolation.as_ref().is_none_or(|v| v.retained_worktree.is_none()) &&
         canonical_same(r.report_path.as_deref());
     if !report_matches(&report) || !report_matches(&full) ||
-        full.chat_url != report.chat_url || full.target_id != report.target_id || full.send_phase != report.send_phase {
+        full.chat_url != report.chat_url || full.target_id != report.target_id || full.send_phase != report.send_phase ||
+        (full.exit_code==12&&full.mcp_tool_calls!=report.mcp_tool_calls) {
         return Err(conflict());
     }
     Ok(json!({"task_id":id,"batch_id":batch_id,"revision":cp.revision,"checkpoint_token":RuntimeState::batch_state_token(&cp),
@@ -2746,6 +2747,56 @@ mod recovery_tests {
         assert!(terminal_lane_evidence_for(&manager,id,true).is_err());
         cp.items[0].send_phase="not_sent".into();cp.items[0].worker_pid=Some(std::process::id());runtime.set_batch_checkpoint(&cp).unwrap();
         assert!(terminal_lane_evidence_for(&manager,id,true).is_err());
+    }
+
+    #[tokio::test]
+    async fn sent_cdp_lane_evidence_survives_heartbeat_reset_but_requires_matching_durable_calls() {
+        let (_temp,manager,_)=fixture();
+        let runtime=manager.runtime().unwrap();
+        let batch_id="j_0123456789abcdef0123-c0-w0";
+        let mut cp=BatchCheckpoint{schema_version:1,batch_id:batch_id.into(),status:"running".into(),max_parallel:1,..Default::default()};
+        runtime.set_batch_checkpoint(&cp).unwrap();
+        let req=serde_json::from_value(json!({"prompt":"test fixture","template":"recon","managed":{},"batch_id":batch_id,"batch_index":0})).unwrap();
+        let response=manager.submit_task(req).await.unwrap();
+        let id=response["task_id"].as_str().unwrap();
+        let lease=runtime.lease_for(id).unwrap().unwrap();
+        let bus=manager.current_tools().task_bus().unwrap();
+        bus.claim_pending_task(Some(id)).unwrap().unwrap();
+        for _ in 0..2 {
+            bus.on_tool_start("code_search");
+            bus.on_tool_finish("code_search",true,1);
+        }
+        assert!(bus.get_task(id).unwrap().mcp_heartbeat.completed_calls>0);
+        let finished=manager.finish(&lease,DelegateReport{task_id:id.into(),status:TaskStatus::Failed,exit_code:12,exit_reason:"cdp_unavailable".into(),send_phase:Some("sent".into()),summary:"sent CDP observation failed".into(),..Default::default()}).await.unwrap();
+        assert!(finished.mcp_tool_calls>0);
+        assert!(runtime.lease_for(id).unwrap().is_none());
+        cp=runtime.batch_progress(batch_id).unwrap().unwrap();
+        cp.status="paused".into();cp.scheduler_pid=Some(u32::MAX);
+        cp.items=vec![gemlatch::runtime_state::BatchCheckpointItem{
+            id:"unit".into(),index:0,task_id:Some(id.into()),status:"cdp_unavailable".into(),send_phase:"sent".into(),
+            exit_code:Some(12),exit_reason:Some("cdp_unavailable".into()),worker_pid:Some(u32::MAX),
+            report_path:Some(runtime.full_report_path(id).unwrap().display().to_string()),..Default::default()
+        }];
+        runtime.set_batch_checkpoint(&cp).unwrap();
+        let root=manager.current_tools().root().to_path_buf();
+        drop(bus);
+        let fresh=AgentTools::new_with_options(&root,&manager.allowlist_path,false,vec![manager.allowlist_path.clone()]).unwrap().with_delegate(true).unwrap();
+        manager.replace_tools(fresh);
+        let snapshot=manager.current_tools().task_bus().unwrap().get_task(id).unwrap();
+        assert!(snapshot.task.claimed_at.is_some());
+        assert_eq!(snapshot.mcp_heartbeat.completed_calls,0);
+        let proof=terminal_lane_evidence(&manager,id).unwrap();
+        assert_eq!(proof["exit_code"],12);
+        let path=runtime.full_report_path(id).unwrap();
+        let mut full:DelegateReport=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(full.mcp_tool_calls,finished.mcp_tool_calls);
+        full.mcp_tool_calls+=1;
+        std::fs::write(&path,serde_json::to_vec(&full).unwrap()).unwrap();
+        assert!(terminal_lane_evidence(&manager,id).is_err());
+        full.mcp_tool_calls=0;
+        std::fs::write(&path,serde_json::to_vec(&full).unwrap()).unwrap();
+        runtime.set_completed_report(&full).unwrap();
+        assert!(terminal_lane_evidence(&manager,id).is_err());
     }
 
     #[tokio::test]
