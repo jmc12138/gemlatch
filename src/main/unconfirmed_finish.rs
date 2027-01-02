@@ -1,7 +1,6 @@
 use std::{fs,path::{Path,PathBuf}};
 use serde::Deserialize;
-use sha2::{Digest,Sha256};
-use gemlatch::{delegate::DelegateReport,runtime_state::{BatchCheckpoint,BatchCheckpointItem,BatchOrigin,Lease,RuntimeState,worker_may_be_alive}, task_bus::{TaskSnapshot,TaskStatus}};
+use gemlatch::{delegate::DelegateReport,read_output::sha256_hex as hash,runtime_state::{BatchCheckpoint,BatchCheckpointItem,BatchOrigin,Lease,RuntimeState,worker_may_be_alive}, task_bus::{TaskSnapshot,TaskStatus}};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,7 +13,6 @@ pub(super) struct VerifiedFinish {
     pub archive_sha256:String,pub raw_sha256:String,pub report_sha256:String,
     pub report_path:PathBuf,pub report:DelegateReport
 }
-fn hash(bytes:&[u8])->String{Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect()}
 fn regular(path:&Path)->Result<Vec<u8>,String>{
     if !fs::symlink_metadata(path).map_err(|e|e.to_string())?.file_type().is_file(){return Err("unconfirmed finish evidence is not a regular file".into());}
     gemlatch::budgets::read_file(path,gemlatch::budgets::REPORT_BYTES).map_err(|e|e.to_string())

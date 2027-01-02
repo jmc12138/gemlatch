@@ -133,7 +133,7 @@ pub(super) async fn resume_batch(
         Err(_) => blockers.push("batch_scheduler_lock_is_unavailable".into()),
     }
     if !dry_run && blockers.is_empty() {
-        launch_batch_scheduler(&state, runtime.clone(), &batch_id, 9222).await?;
+        launch_batch_scheduler(&state, runtime.clone(), &batch_id, gemlatch::delegate::default_cdp_port()).await?;
     }
     Ok(Json(json!({
         "batch_id": batch_id, "status": cp.status, "revision": cp.revision, "state_token": token,

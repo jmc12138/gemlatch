@@ -1390,22 +1390,17 @@ impl WorkspaceManager {
             ));
         }
         worktree::remove(lease, runtime).await.map_err(internal)?;
-        if lock_switch {
-            let _switch = self.switch_lock.lock().await;
-            self.restore_current_if_leased(lease)?;
-            {
-                let _state=runtime.lock_worker_state();
-                runtime.clear_lease_for(&lease.task_id).map_err(internal)?;
-            }
-            self.sync_workspace_locks().map_err(internal)?;
+        let _switch = if lock_switch {
+            Some(self.switch_lock.lock().await)
         } else {
-            self.restore_current_if_leased(lease)?;
-            {
-                let _state=runtime.lock_worker_state();
-                runtime.clear_lease_for(&lease.task_id).map_err(internal)?;
-            }
-            self.sync_workspace_locks().map_err(internal)?;
+            None
+        };
+        self.restore_current_if_leased(lease)?;
+        {
+            let _state = runtime.lock_worker_state();
+            runtime.clear_lease_for(&lease.task_id).map_err(internal)?;
         }
+        self.sync_workspace_locks().map_err(internal)?;
         Ok(())
     }
 }

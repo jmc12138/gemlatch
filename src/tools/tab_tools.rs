@@ -19,9 +19,12 @@ use crate::gemini_dom::{DomSelectors, PageProbe, probe_page};
 use crate::local_http::get_json;
 use crate::runtime_state::BatchCheckpoint;
 
-const CDP_PORT: u16 = 9222;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const CLEANUP_TASK: &str = "t_c1ea0000";
+
+fn cdp_port() -> u16 {
+    crate::delegate::default_cdp_port()
+}
 
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
@@ -141,7 +144,7 @@ fn completed_page(probe: &PageProbe, url: &str, task_id: &str) -> bool {
 }
 
 async fn live_tabs() -> Result<Vec<CdpTarget>, String> {
-    list_targets(CDP_PORT, HTTP_TIMEOUT).await.map_err(|_| "cannot obtain live CDP targets".into())
+    list_targets(cdp_port(), HTTP_TIMEOUT).await.map_err(|_| "cannot obtain live CDP targets".into())
 }
 
 async fn probe(tab: &CdpTarget) -> Result<PageProbe, String> {
@@ -157,8 +160,8 @@ async fn list(port: u16, inspect_pages: bool, cancel: &CancellationToken) -> Res
     let mut items = Vec::new();
     for tab in tabs.iter().filter(|t| is_gemini_tab(t)) {
         if cancel.is_cancelled() { return Err("cancelled".into()); }
-        let origin = managed_tab_origin(CDP_PORT, &tab.id);
-        let lease = tab_lease_record_present(CDP_PORT, &tab.id);
+        let origin = managed_tab_origin(cdp_port(), &tab.id);
+        let lease = tab_lease_record_present(cdp_port(), &tab.id);
         let (managed, task_id, batch_id, origin_status) = match origin {
             Ok(Some(o)) => (true, o.task_id, o.batch_id, "managed"),
             Ok(None) => (false, None, None, "unverified"),
@@ -253,14 +256,14 @@ async fn verify_close(port: u16, tab: &CdpTarget, origin: &ManagedTabOrigin) -> 
 
 async fn close(port: u16, args: TabCloseArgs, cancel: &CancellationToken) -> Result<Value, String> {
     if args.target_id.is_empty() || args.target_id.len() > 256 { return Err("invalid target id".into()); }
-    let _ui = CdpUiDispatchGuard::acquire(CDP_PORT, HTTP_TIMEOUT).await
+    let _ui = CdpUiDispatchGuard::acquire(cdp_port(), HTTP_TIMEOUT).await
         .map_err(|_| "dispatch is busy; tab preserved")?;
     idle_gateway(port).await?;
-    let origin = managed_tab_origin(CDP_PORT, &args.target_id).map_err(|_| "invalid ownership record")?
+    let origin = managed_tab_origin(cdp_port(), &args.target_id).map_err(|_| "invalid ownership record")?
         .ok_or("unverified ownership; user and legacy tabs are protected")?;
-    let _lease = CdpTargetLease::try_acquire(CDP_PORT, &args.target_id, CLEANUP_TASK, None, 300)
+    let _lease = CdpTargetLease::try_acquire(cdp_port(), &args.target_id, CLEANUP_TASK, None, 300)
         .map_err(|_| "cannot acquire tab lease")?.ok_or("tab is leased; preserved")?;
-    if managed_tab_origin(CDP_PORT, &args.target_id).ok().flatten().as_ref() != Some(&origin) {
+    if managed_tab_origin(cdp_port(), &args.target_id).ok().flatten().as_ref() != Some(&origin) {
         return Err("ownership changed while acquiring lease".into());
     }
     let tabs = live_tabs().await?;
@@ -274,7 +277,7 @@ async fn close(port: u16, args: TabCloseArgs, cancel: &CancellationToken) -> Res
     let current = tabs.iter().find(|t| t.id == args.target_id).ok_or("tab no longer exists")?;
     verify_close(port, current, &origin).await?;
     if cancel.is_cancelled() { return Err("cancelled before tab close".into()); }
-    close_tab(CDP_PORT, &args.target_id, HTTP_TIMEOUT).await
+    close_tab(cdp_port(), &args.target_id, HTTP_TIMEOUT).await
         .map_err(|_| "close result uncertain; run tab_list before retrying")?;
     if live_tabs().await?.iter().any(|tab| tab.id == args.target_id) {
         return Err("close could not be verified; inspect tab_list before retrying".into());
@@ -299,14 +302,14 @@ fn validate_recycle(args: &RecycleArgs) -> Result<(), String> {
 
 async fn recycle(port: u16, args: RecycleArgs, cancel: &CancellationToken) -> Result<Value, String> {
     validate_recycle(&args)?;
-    let _ui = CdpUiDispatchGuard::acquire(CDP_PORT, HTTP_TIMEOUT).await
+    let _ui = CdpUiDispatchGuard::acquire(cdp_port(), HTTP_TIMEOUT).await
         .map_err(|_| "dispatch is busy; tab preserved")?;
     idle_gateway(port).await?;
-    let _lease = CdpTargetLease::try_acquire(CDP_PORT, &args.target_id, CLEANUP_TASK, None, 300)
+    let _lease = CdpTargetLease::try_acquire(cdp_port(), &args.target_id, CLEANUP_TASK, None, 300)
         .map_err(|_| "cannot acquire tab lease")?.ok_or("tab is leased; preserved")?;
-    let proof = ManagedTabOrigin { cdp_port: CDP_PORT, target_id: args.target_id.clone(),
+    let proof = ManagedTabOrigin { cdp_port: cdp_port(), target_id: args.target_id.clone(),
         task_id: Some(args.task_id.clone()), batch_id: Some(args.batch_id.clone()) };
-    if let Some(owned) = managed_tab_origin(CDP_PORT, &args.target_id).map_err(|_| "invalid ownership record")? {
+    if let Some(owned) = managed_tab_origin(cdp_port(), &args.target_id).map_err(|_| "invalid ownership record")? {
         if owned != proof { return Err("tab owner differs from completed task proof".into()); }
     }
     let tabs = live_tabs().await?;
@@ -337,7 +340,7 @@ async fn recycle(port: u16, args: RecycleArgs, cancel: &CancellationToken) -> Re
     Err("recycle navigation not yet verified; inspect tab_list before retrying".into())
 }
 async fn open(port: u16, cancel: &CancellationToken) -> Result<Value, String> {
-    let _ui = CdpUiDispatchGuard::acquire(CDP_PORT, HTTP_TIMEOUT).await
+    let _ui = CdpUiDispatchGuard::acquire(cdp_port(), HTTP_TIMEOUT).await
         .map_err(|_| "dispatch is busy; no tab opened")?;
     idle_gateway(port).await?;
     let tabs = live_tabs().await?;
@@ -348,10 +351,10 @@ async fn open(port: u16, cancel: &CancellationToken) -> Result<Value, String> {
     let count = tabs.iter().filter(|t| is_gemini_tab(t)).count();
     if count >= max_tabs() { return Err("Gemini tab limit reached; no tab opened".into()); }
     if cancel.is_cancelled() { return Err("cancelled before tab open".into()); }
-    let tab = open_tab(CDP_PORT, GEMINI_APP_URL, HTTP_TIMEOUT).await
+    let tab = open_tab(cdp_port(), GEMINI_APP_URL, HTTP_TIMEOUT).await
         .map_err(|_| "tab open result uncertain; run tab_list before retrying")?;
-    let managed = match CdpTargetLease::try_acquire(CDP_PORT, &tab.id, CLEANUP_TASK, None, 300) {
-        Ok(Some(_lease)) => remember_managed_tab(CDP_PORT, &tab.id, None, None, true).is_ok(),
+    let managed = match CdpTargetLease::try_acquire(cdp_port(), &tab.id, CLEANUP_TASK, None, 300) {
+        Ok(Some(_lease)) => remember_managed_tab(cdp_port(), &tab.id, None, None, true).is_ok(),
         _ => false,
     };
     Ok(json!({"target_id": tab.id, "opened": true, "managed": managed,

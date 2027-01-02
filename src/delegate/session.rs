@@ -643,7 +643,7 @@ struct FixedLanePool {lanes:Vec<FixedLane>,#[serde(default)]open_attempt:Option<
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FixedOpenIntent{idx:usize,url:String,prior_targets:Vec<String>}
-pub(super) fn fixed_chat_lanes_enabled()->bool {
+pub fn fixed_chat_lanes_enabled()->bool {
     std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some()
 }
 fn fixed_role(batch_id:Option<&str>)->Result<&'static str,String>{
@@ -731,8 +731,7 @@ fn receipt_bytes(path:&Path)->Result<Vec<u8>,String>{
     crate::budgets::read_file(path,crate::budgets::REPORT_BYTES).map_err(|_|"fixed lane receipt read failed".into())
 }
 fn bytes_hash(b:&[u8])->String{
-    use sha2::Digest;
-    sha2::Sha256::digest(b).iter().map(|x|format!("{x:02x}")).collect()
+    crate::read_output::sha256_hex(b)
 }
 fn read_receipt(r:&FixedReceipt)->Result<Value,String>{
     let b=receipt_bytes(&r.path)?;
@@ -860,7 +859,8 @@ async fn rebind_reopened_idle_retired_lane(cdp_port:u16,selectors:&DomSelectors,
         prior_task_id:anchor_id,prior_path:anchor_path,prior_sha256:anchor_sha,reopened_from
     })};
     if !fixed_receipt_verified(&updated,pid,chat,&t.id,false,true){return Ok(None);}
-    save_lane_history(lane_path,"rebound-retired-lanes",pid,&updated)?;
+    let history_key=retired_rebind_history_key(pid,&t.id);
+    save_lane_history(lane_path,"rebound-retired-lanes",&history_key,&updated)?;
     rebound.receipt=Some(updated);
     Ok(Some(rebound))
 }
@@ -915,6 +915,10 @@ fn fixed_receipt_verified(record:&FixedReceipt,pid:&str,chat:&str,target_id:&str
     read_receipt(record).is_ok_and(|r|if record.retired.is_some(){
         allow_retired&&!correction&&retired_receipt_matches(record,&r,pid,chat,target_id)
     }else{receipt_matches(&r,pid,chat)&&settled_receipt(&r,correction)})
+}
+fn retired_rebind_history_key(pid:&str,target_id:&str)->String{
+    let suffix=&bytes_hash(target_id.as_bytes())[..8];
+    format!("{pid}_{suffix}")
 }
 fn save_lane_history(lane_path:&Path,folder:&str,pid:&str,record:&impl Serialize)->Result<(),String>{
     validate_task_id(pid).map_err(|e|e.to_string())?;
@@ -1155,10 +1159,14 @@ fn fixed_pool_block(p: &PageProbe) -> Option<String> {
 }
 fn fixed_app_target(t:&CdpTarget)->bool{t.target_type=="page"&&pool_landing_url(&t.url).is_some()}
 fn fixed_gate_url(url:&str)->bool{url.contains("accounts.google.com/")||url.contains("/sorry/")}
+const FIXED_PROBE_TIMEOUT:Duration=Duration::from_secs(10);
+fn is_transient_fixed_probe_error(err:&str)->bool{
+    matches!(err,"fixed lane inspection timed out"|"fixed lane inspection connection unavailable")
+}
 async fn fixed_probe(t:&CdpTarget,selectors:&DomSelectors)->Result<PageProbe,String>{
     let ws=t.web_socket_debugger_url.as_deref().ok_or("fixed lane cannot be inspected")?;
     let cdp=CdpClient::connect(ws,Duration::from_secs(5)).await.map_err(|_|"fixed lane inspection connection unavailable")?;
-    tokio::time::timeout(Duration::from_secs(5),probe_page(&cdp,selectors)).await.map_err(|_|"fixed lane inspection timed out".to_string())?.map_err(|_|"fixed lane inspection failed".into())
+    tokio::time::timeout(FIXED_PROBE_TIMEOUT,probe_page(&cdp,selectors)).await.map_err(|_|"fixed lane inspection timed out".to_string())?.map_err(|_|"fixed lane inspection failed".into())
 }
 async fn bootstrap_prior(gateway_port:u16,cdp_port:u16,t:&CdpTarget,p:&PageProbe)->Option<FixedLane>{
     let chat=fixed_chat_identity(&t.url)?;
@@ -1357,12 +1365,23 @@ pub async fn prepare_fixed_chat_pool_for_job(gateway_port:u16,cdp_port:u16,requi
         if let Some((path,mut pool))=ensure_fixed_pool_step(gateway_port,cdp_port,&strict,&live,true).await?{
             let mut readiness=FixedPoolReadiness::default();
             let mut probes=Vec::new();
+            let mut transient_probe_err:Option<String>=None;
             for (idx,lane) in pool.lanes.iter().enumerate(){
                 let Some(t)=live.iter().find(|t|t.id==lane.target_id)else{continue;};
                 if !fixed_app_target(t){continue;}
-                let p=fixed_probe(t,&strict).await?;
+                let p=match fixed_probe(t,&strict).await{
+                    Ok(p)=>p,
+                    Err(err) if is_transient_fixed_probe_error(&err)=>{transient_probe_err.get_or_insert(err);continue;}
+                    Err(err)=>return Err(err),
+                };
                 if let Some(block)=fixed_pool_block(&p){return Err(format!("Gemini pool human action required: {block}"));}
                 probes.push((idx,t,p));
+            }
+            if let Some(err)=transient_probe_err{
+                drop(guard);
+                if tokio::time::Instant::now()>=deadline{return Err(err);}
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
             }
             for (idx,t,p) in probes{
                 let unique=terminal_pending_unique(&pool,idx);
@@ -1404,20 +1423,30 @@ async fn select_fixed_lane(gateway_port:u16,cdp_port:u16,batch_id:Option<&str>,p
             tokio::time::sleep(Duration::from_millis(350)).await;continue;
         };
         let mut candidates=vec![];let mut used=std::collections::BTreeSet::new();
+        let mut transient_probe_err:Option<String>=None;
         for (idx,lane) in pool.lanes.iter().enumerate(){
             let others=pool.lanes.iter().enumerate().filter(|(n,_)|*n!=idx).map(|(_,l)|l.target_id.clone()).collect();
             let Some(i)=fixed_target_index(lane,&live,&others)else{continue;};
             let t=&live[i];
             if !used.insert(t.id.clone()){return Err("fixed lane target collision".into());}
-            if t.url.contains("accounts.google.com/")||t.url.contains("/sorry/"){return Err("Gemini pool human action required: fixed lane requires sign-in or verification".into());}
+            if fixed_gate_url(&t.url){return Err("Gemini pool human action required: fixed lane requires sign-in or verification".into());}
             if pool_landing_url(&t.url).is_none(){continue;}
-            let ws=t.web_socket_debugger_url.as_deref().ok_or("fixed lane cannot be inspected")?;
-            let cdp=CdpClient::connect(ws,Duration::from_secs(5)).await.map_err(|_|"fixed lane inspection connection unavailable")?;
-            let probe=tokio::time::timeout(Duration::from_secs(5),probe_page(&cdp,&strict)).await.map_err(|_|"fixed lane inspection timed out")?.map_err(|_|"fixed lane inspection failed")?;
+            if super::cdp_lease::tab_lease_is_active(cdp_port,&t.id){continue;}
+            let probe=match fixed_probe(t,&strict).await{
+                Ok(probe)=>probe,
+                Err(err) if is_transient_fixed_probe_error(&err)=>{transient_probe_err.get_or_insert(err);continue;}
+                Err(err)=>return Err(err),
+            };
             if let Some(block)=fixed_pool_block(&probe){return Err(format!("Gemini pool human action required: {block}"));}
             if lane.role==role&&pool_idle(&probe)&&gemini_tab_urls_match(&probe.url,&t.url){
                 candidates.push((idx,t.clone(),probe));
             }
+        }
+        if let Some(err)=transient_probe_err{
+            drop(guard);
+            if tokio::time::Instant::now()>=deadline{return Err(err);}
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
         }
         candidates.sort_by_key(|(_,t,_)|(!preferred.is_some_and(|u|fixed_chat_identity(u).is_some()&&fixed_chat_identity(u)==fixed_chat_identity(&t.url)),!is_specific_gemini_chat_url(&t.url)));
         for (idx,t,probe) in candidates{
@@ -1721,6 +1750,27 @@ mod fixed_lane_tests{
         assert!(reopened_idle_retired_candidate(&bad_lane,&[t3.clone()],&others).is_none());
         let bad_pending=FixedLane{pending_task_id:Some(pid3.into()),..bad_lane};
         assert!(reopened_terminal_candidate(&bad_pending,&[t3],&others).is_none());
+    }
+    #[test]fn retired_rebind_history_key_is_valid_and_collision_free(){
+        let dir=tempfile::tempdir().unwrap();
+        let lane_path=dir.path().join("fixed-lanes.json");
+        let pid="t_0123456789abcdef0123456789abcdef";
+        let k1=super::retired_rebind_history_key(pid,"short");
+        let k2=super::retired_rebind_history_key(pid,"target-with-nonhex-Z!");
+        let k3=super::retired_rebind_history_key(pid,"target-\u{4e2d}\u{6587}");
+        assert_ne!(k1,k2);assert_ne!(k2,k3);assert_ne!(k1,k3);
+        for (k,val) in [(&k1,"first"),(&k2,"second"),(&k3,"third")]{
+            crate::runtime_state::validate_task_id(k).unwrap();
+            super::save_lane_history(&lane_path,"rebound-retired-lanes",k,&serde_json::json!({"v":val})).unwrap();
+        }
+    }
+    #[test]fn transient_fixed_probe_error_never_swallows_human_or_protocol_errors(){
+        assert!(super::is_transient_fixed_probe_error("fixed lane inspection timed out"));
+        assert!(super::is_transient_fixed_probe_error("fixed lane inspection connection unavailable"));
+        assert!(!super::is_transient_fixed_probe_error("fixed lane inspection failed"));
+        assert!(!super::is_transient_fixed_probe_error("fixed lane cannot be inspected"));
+        assert!(!super::is_transient_fixed_probe_error("Gemini pool human action required: sign-in requires human action"));
+        assert!(!super::is_transient_fixed_probe_error("Gemini pool human action required: rate limited; wait normally; retry_after_sec=60"));
     }
     #[test]fn scoped_readiness_counts_only_verified_idle_roles(){
         let mut pool=empty_fixed_pool();

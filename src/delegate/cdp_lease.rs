@@ -6,7 +6,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::runtime_state::{
     make_directory, process_identity, unix_now, validate_task_id, worker_may_be_alive, write_json,
@@ -42,10 +41,7 @@ pub fn default_lease_dir(cdp_port: u16) -> PathBuf {
 }
 
 fn sha256_hex(input: &str) -> String {
-    Sha256::digest(input.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::read_output::sha256_hex(input.as_bytes())
 }
 
 #[doc = " Durable origin of a tab; a merely adopted page is never considered managed."]
@@ -151,6 +147,36 @@ pub(crate) fn remember_managed_tab(
 pub(crate) fn tab_lease_record_present(cdp_port: u16, target_id: &str) -> bool {
     let path = default_lease_dir(cdp_port).join(format!("{}.json", sha256_hex(target_id)));
     !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+#[doc = " True when an in-process reservation or a live, unexpired cross-process lease"]
+#[doc = " currently owns this target. Stale or expired metadata files return false."]
+pub(crate) fn tab_lease_is_active(cdp_port: u16, target_id: &str) -> bool {
+    let dir = default_lease_dir(cdp_port);
+    tab_lease_is_active_in_dir(&dir, cdp_port, target_id)
+}
+
+pub(crate) fn tab_lease_is_active_in_dir(dir: &Path, cdp_port: u16, target_id: &str) -> bool {
+    if target_id.trim().is_empty() {
+        return false;
+    }
+    if let Ok(canonical_dir) = fs::canonicalize(dir) {
+        let held = IN_PROCESS_TARGETS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if held.contains(&(canonical_dir, target_id.to_owned())) {
+            return true;
+        }
+    }
+    let meta_path = dir.join(format!("{}.json", sha256_hex(target_id)));
+    let Some(existing) = read_existing_record(&meta_path) else {
+        return false;
+    };
+    existing.pid != std::process::id()
+        && existing.cdp_port == cdp_port
+        && existing.target_id == target_id
+        && existing.expires_unix > unix_now()
+        && worker_may_be_alive(existing.pid, existing.process_identity.as_deref())
 }
 
 struct InProcessTargetReservation {
@@ -647,5 +673,42 @@ mod tests {
         }
         assert_eq!(overlaps.load(Ordering::SeqCst), 0);
         assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn tab_lease_is_active_tracks_live_lease_and_ignores_stale_or_mismatched_records() {
+        let dir = tempdir().unwrap();
+        let target = "TARGET_ACTIVE_1";
+        assert!(!tab_lease_is_active_in_dir(dir.path(), 9222, target));
+        {
+            let _lease = CdpTargetLease::try_acquire_in_dir(
+                dir.path(),
+                9222,
+                target,
+                "t_0123456789abcdef",
+                None,
+                300,
+            )
+            .unwrap()
+            .expect("lease acquired");
+            assert!(tab_lease_is_active_in_dir(dir.path(), 9222, target));
+            assert!(!tab_lease_is_active_in_dir(dir.path(), 9222, "OTHER_TARGET"));
+        }
+        assert!(!tab_lease_is_active_in_dir(dir.path(), 9222, target));
+
+        // Expired cross-process record must not be treated as active
+        let stale_path = dir.path().join(format!("{}.json", sha256_hex(target)));
+        let stale = CdpTargetLeaseRecord {
+            cdp_port: 9222,
+            target_id: target.to_owned(),
+            task_id: "t_0123456789abcdef".to_owned(),
+            batch_id: None,
+            pid: std::process::id().wrapping_add(1),
+            process_identity: None,
+            acquired_unix: 1,
+            expires_unix: 1,
+        };
+        write_json(&stale_path, &stale).unwrap();
+        assert!(!tab_lease_is_active_in_dir(dir.path(), 9222, target));
     }
 }

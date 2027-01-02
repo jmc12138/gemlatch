@@ -17,8 +17,7 @@ pub(super) const CONFIG:&str="GEMLATCH_GLM_REPAIR_SETTINGS";
 pub(super) const MODEL:&str="glm-5.3-flash";
 const MAX_INPUT:usize=256*1024;
 const MAX_OUTPUT:usize=1024*1024;
-fn unique_field(raw:&str,pattern:&str)->Res<String>{
-    let regex=regex::Regex::new(pattern).map_err(|_|"internal format recovery pattern error")?;
+fn unique_field(raw:&str,regex:&regex::Regex)->Res<String>{
     let values:std::collections::BTreeSet<_>=regex.captures_iter(raw).filter_map(|c|c.get(1)).map(|m|m.as_str().to_owned()).collect();
     if values.len()!=1{return Err("GLM recovery cannot prove an unambiguous original decision".into());}
     Ok(values.into_iter().next().unwrap())
@@ -160,15 +159,23 @@ pub(super) fn verify(kind:Kind,raw:&str,normalized:&Value)->Res<()>{
     }
     match kind{
         Kind::Review=>{
-            let decision=unique_field(raw,r#"(?im)(?:^|[\s,{])["']?verdict["']?\s*:\s*["']?(pass|revise|blocked)\b"#)?;
+            static VERDICT_RE:std::sync::LazyLock<regex::Regex>=std::sync::LazyLock::new(||
+                regex::Regex::new(r#"(?im)(?:^|[\s,{])["']?verdict["']?\s*:\s*["']?(pass|revise|blocked)\b"#).expect("valid verdict regex")
+            );
+            let decision=unique_field(raw,&VERDICT_RE)?;
             if normalized["verdict"].as_str()!=Some(decision.as_str()){return Err("GLM recovery changed independent review verdict".into());}
         },
         Kind::Plan=>{
+            static COMPLETE_RE:std::sync::LazyLock<regex::Regex>=std::sync::LazyLock::new(||
+                regex::Regex::new(r#"(?im)(?:^|[\s,{])["']?campaign_complete["']?\s*:\s*(true|false)\b"#).expect("valid campaign_complete regex")
+            );
+            static TASK_ID_RE:std::sync::LazyLock<regex::Regex>=std::sync::LazyLock::new(||
+                regex::Regex::new(r#"(?m)(?:^|[\s,{])["']?id["']?\s*:\s*["']([^"'\r\n]+)["']"#).expect("valid task id regex")
+            );
             let p:model::Plan=serde_json::from_value(normalized.clone()).map_err(|_|"GLM plan recovery schema mismatch")?;
-            let decision=unique_field(raw,r#"(?im)(?:^|[\s,{])["']?campaign_complete["']?\s*:\s*(true|false)\b"#)?;
+            let decision=unique_field(raw,&COMPLETE_RE)?;
             if p.campaign_complete!=(decision=="true"){return Err("GLM recovery changed campaign completion decision".into());}
-            let rx=regex::Regex::new(r#"(?m)(?:^|[\s,{])["']?id["']?\s*:\s*["']([^"'\r\n]+)["']"#).map_err(|_|"internal task identity pattern error")?;
-            let ids:Vec<_>=rx.captures_iter(raw).filter_map(|c|c.get(1)).map(|m|m.as_str()).collect();
+            let ids:Vec<_>=TASK_ID_RE.captures_iter(raw).filter_map(|c|c.get(1)).map(|m|m.as_str()).collect();
             let recovered:Vec<_>=p.tasks.iter().map(|t|t.id.as_str()).collect();
             if ids!=recovered{return Err("GLM recovery changed or omitted original task identities/order".into());}
         }

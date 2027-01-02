@@ -12,7 +12,7 @@ pub(super) const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 pub(super) const MAX_PLAN_BYTES: usize = 256 * 1024;
 pub(super) const MAX_PROMPT_BYTES: usize = 24 * 1024;
 
-pub(super) fn hash(bytes: &[u8]) -> String { Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect() }
+pub(super) fn hash(bytes: &[u8]) -> String { gemlatch::read_output::sha256_hex(bytes) }
 pub(super) fn hash_file(path: &Path) -> Res<String> {
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
     if file.metadata().map_err(|e|e.to_string())?.len() > MAX_FILE_BYTES { return Err("artifact exceeds 512 MiB".into()); }

@@ -14,7 +14,7 @@ pub mod local_request;
 pub mod metrics;
 mod preflight;
 pub mod process;
-mod read_output;
+pub mod read_output;
 pub mod redact;
 pub mod runtime_state;
 pub mod sandbox;

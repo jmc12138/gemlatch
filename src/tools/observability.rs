@@ -198,7 +198,7 @@ async fn configured_public_probe() -> Value {
 }
 
 async fn health_check(port:u16,args:HealthCheckArgs)->Value{
-    let cdp_port=args.cdp_port.unwrap_or(9222);
+    let cdp_port=args.cdp_port.unwrap_or_else(crate::delegate::default_cdp_port);
     if cdp_port==0{return error("invalid cdp_port");}
     let public_requested=args.public_probe.unwrap_or(false);
     let public=async {if public_requested{configured_public_probe().await}else{json!({"status":"not_tested","reason":"Set public_probe=true for an authenticated HTTPS initialize check."})}};

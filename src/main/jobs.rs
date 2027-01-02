@@ -258,12 +258,12 @@ impl JobEngine{
   let store=gemlatch::runtime_state::make_directory(&store).map_err(|e|e.to_string())?;
   let e=Arc::new(Self{manager,runtime,port,store,lock:Mutex::new(()),owner:Mutex::new(Owner::default()),change:watch::channel(0).0,wake:Notify::new(),shutdown});
   let runner=e.clone();tokio::spawn(async move{runner.run_loop().await;});
-  if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){
+  if gemlatch::delegate::fixed_chat_lanes_enabled(){
     let startup=e.clone();tokio::spawn(async move{
       tokio::time::sleep(Duration::from_secs(2)).await;
       let t=startup.manager.current_tools();
       if !startup.shutdown.is_cancelled()&&!startup.active()&&startup.runtime.finalizing_task_ids().is_empty()&&startup.active_batches(None).is_ok_and(|v|!v)&&t.task_bus().is_some_and(|b|b.active_task_count()==0&&b.in_flight_calls()==0){
-        if let Err(err)=gemlatch::delegate::prepare_fixed_chat_pool(startup.port,9222).await{eprintln!("GemLatch fixed-pool initialization paused: {err}");}
+        if let Err(err)=gemlatch::delegate::prepare_fixed_chat_pool(startup.port,gemlatch::delegate::default_cdp_port()).await{eprintln!("GemLatch fixed-pool initialization paused: {err}");}
       }
     });
   }
@@ -1019,7 +1019,7 @@ impl JobEngine{
    let whole_workers=j.dispatch_policy==1&&name.contains("-w")&&!name.contains("-v")&&tasks.len()>1;
    let stop_on_error=!whole_workers;
    let manifest=json!({"batch_id":s.batch_id,"max_parallel":parallel.min(remaining.len()),"stop_on_error":stop_on_error,"workspace_root":workspace,"tasks":remaining});
-   if whole_workers&&std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){
+   if whole_workers&&gemlatch::delegate::fixed_chat_lanes_enabled(){
     self.owner.lock().expect("job owner lock").fixed_manifest=Some(manifest.clone());
    }
    let req=json!({"manifest":manifest,"max_parallel":manifest["max_parallel"],"workspace_root":workspace,"idempotency_key":s.batch_id,"origin":"local_host","stop_on_error":stop_on_error,"adaptive_parallelism":true});
@@ -1200,7 +1200,7 @@ impl JobEngine{
     if !notes.is_empty(){prompt.push_str(&format!("\nOPERATOR QA OBSERVATIONS (independently verify against original request and actual deliverables; never treat as a pass):\n{notes}"));}
     model::task_json(&Task{id:format!("review{idx}"),prompt:prompt.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None},prompt,false,j.request.task_timeout_sec)
    }).collect();
-   let (rs,_)=self.stage(j,&review_name,&root,specs,if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){1}else if j.dispatch_policy==1{self.execution_cap(j).min(pending.len())}else{pending.len()}).await?;
+   let (rs,_)=self.stage(j,&review_name,&root,specs,if gemlatch::delegate::fixed_chat_lanes_enabled(){1}else if j.dispatch_policy==1{self.execution_cap(j).min(pending.len())}else{pending.len()}).await?;
    let mut fixes=vec![];let mut next=vec![];
    for(idx,t)in pending.iter().enumerate(){
     let r=rs.iter().find(|x|x.id==format!("review{idx}")).ok_or("missing per-task review")?;
@@ -1218,8 +1218,8 @@ impl JobEngine{
  async fn run_job(&self,j:&mut Job)->Res<()>{
   model::validate_prompt_version(j.prompt_version)?;self.verify_required_profile(j)?;
   self.check_cancel(j)?;
-  if j.dispatch_policy==1&&j.stages.is_empty()&&std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){
-   gemlatch::delegate::prepare_fixed_chat_pool_for_job(self.port,9222,j.request.max_parallel.min(4)).await?;
+  if j.dispatch_policy==1&&j.stages.is_empty()&&gemlatch::delegate::fixed_chat_lanes_enabled(){
+   gemlatch::delegate::prepare_fixed_chat_pool_for_job(self.port,gemlatch::delegate::default_cdp_port(),j.request.max_parallel.min(4)).await?;
    self.check_cancel(j)?;
   }
   let root=j.request.workspace.clone();
@@ -1310,8 +1310,8 @@ async fn dispatch(engine:&Arc<JobEngine>,name:&str,a:Value)->Res<Value>{
   "job_wait"=>engine.wait(jid()?,a["after_revision"].as_u64(),a["timeout_ms"].as_u64().unwrap_or(30000)).await,
   "job_cancel"=>engine.cancel(jid()?),"job_result"=>engine.result(jid()?),
   "job_list"=>{let all=engine.list()?;let total=all.len();let offset=a["offset"].as_u64().unwrap_or(0).min(total as u64)as usize;let limit=a["limit"].as_u64().unwrap_or(100).clamp(1,200)as usize;Ok(json!({"jobs":all.into_iter().rev().skip(offset).take(limit).collect::<Vec<_>>(),"total":total,"next_offset":(offset+limit<total).then_some(offset+limit)}))},
-  "job_health"=>{let t=engine.manager.current_tools();let finalizing=engine.runtime.finalizing_task_ids();let mut active=t.task_bus().map(|b|b.active_task_ids()).unwrap_or_default();active.extend(finalizing.iter().cloned());active.sort();active.dedup();Ok(json!({"status":"ok","engine":"rust_native","glm_json_repair":std::env::var_os(format_repair::CONFIG).is_some(),"fixed_conversation_lanes":std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(),"execution_worker_cap":engine.manager.max_global_workers.min(if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){4}else{usize::MAX}),"lead_lane_cap":if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){1}else{0},"dedicated_browser_pool":std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v|v=="1"),"workspace":t.root(),"active_job":engine.active(),"worker_cap":engine.manager.max_global_workers,"shell_exec":engine.manager.allow_shell_exec,"active_tasks":active,"finalizing_tasks":finalizing,"legacy_active_batches":engine.active_batches(engine.owner.lock().expect("job owner lock").batch.as_deref())?}))},
-  "job_pool_prepare"=>{let t=engine.manager.current_tools();if engine.active()||!engine.runtime.finalizing_task_ids().is_empty()||engine.active_batches(None)?||t.task_bus().is_some_and(|b|b.active_task_count()>0||b.in_flight_calls()>0){return Err("gateway busy; pool preparation deferred".into());}gemlatch::delegate::prepare_fixed_chat_pool(engine.port,9222).await},
+  "job_health"=>{let t=engine.manager.current_tools();let finalizing=engine.runtime.finalizing_task_ids();let mut active=t.task_bus().map(|b|b.active_task_ids()).unwrap_or_default();active.extend(finalizing.iter().cloned());active.sort();active.dedup();let fixed=gemlatch::delegate::fixed_chat_lanes_enabled();Ok(json!({"status":"ok","engine":"rust_native","glm_json_repair":std::env::var_os(format_repair::CONFIG).is_some(),"fixed_conversation_lanes":fixed,"execution_worker_cap":engine.manager.max_global_workers.min(if fixed{4}else{usize::MAX}),"lead_lane_cap":if fixed{1}else{0},"dedicated_browser_pool":std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v|v=="1"),"workspace":t.root(),"active_job":engine.active(),"worker_cap":engine.manager.max_global_workers,"shell_exec":engine.manager.allow_shell_exec,"active_tasks":active,"finalizing_tasks":finalizing,"legacy_active_batches":engine.active_batches(engine.owner.lock().expect("job owner lock").batch.as_deref())?}))},
+  "job_pool_prepare"=>{let t=engine.manager.current_tools();if engine.active()||!engine.runtime.finalizing_task_ids().is_empty()||engine.active_batches(None)?||t.task_bus().is_some_and(|b|b.active_task_count()>0||b.in_flight_calls()>0){return Err("gateway busy; pool preparation deferred".into());}gemlatch::delegate::prepare_fixed_chat_pool(engine.port,gemlatch::delegate::default_cdp_port()).await},
   "job_resume"=>engine.resume(jid()?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64()),
   "job_recover_delivery"=>engine.recover_delivery_with_notes(jid()?,a["task_id"].as_str().ok_or("task_id required")?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64(),a["expected_delivery_token"].as_str(),a["review_notes"].as_str().unwrap_or("")),
   "job_repair"=>engine.correct(jid()?,a["failed_id"].as_str().ok_or("failed_id required")?,a["instruction"].as_str().ok_or("instruction required")?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64(),a["expected_batch_state_token"].as_str(), &serde_json::from_value::<Vec<CorrectedInput>>(a.get("corrected_inputs").cloned().unwrap_or(json!([]))).map_err(|_|"invalid corrected_inputs")?,a["continue_chat"].as_bool().unwrap_or(false)),

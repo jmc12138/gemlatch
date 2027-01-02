@@ -37,7 +37,7 @@ fn summarize_history(runtime: &RuntimeState) -> std::io::Result<HistorySample> {
         if !matches!(cp.status.as_str(), "completed" | "partial" | "failed" | "paused") {
             continue;
         }
-        let mut successful_neon = 0;
+        let mut successful_models = 0;
         let mut clean = true;
         for item in &cp.items {
             if item.send_phase != "sent" { continue; }
@@ -52,13 +52,13 @@ fn summarize_history(runtime: &RuntimeState) -> std::io::Result<HistorySample> {
             if item.status != "completed" { continue; }
             let Some(id) = item.task_id.as_deref() else { continue };
             let Ok(Some(report)) = runtime.completed_report(id) else { continue };
-            if report.web_model.as_deref().is_some_and(|v| v.to_ascii_lowercase().contains("neon")) {
+            if report.web_model.as_deref().is_some_and(|v| !v.trim().is_empty()) {
                 sample.completed += 1;
-                successful_neon += 1;
+                successful_models += 1;
             }
         }
-        if clean && cp.status == "completed" && successful_neon >= 2 {
-            sample.clean_parallel_width = sample.clean_parallel_width.max(cp.max_parallel.min(successful_neon));
+        if clean && cp.status == "completed" && successful_models >= 2 {
+            sample.clean_parallel_width = sample.clean_parallel_width.max(cp.max_parallel.min(successful_models));
         }
     }
     Ok(sample)
@@ -134,6 +134,47 @@ mod tests {
         assert_eq!(history_ceiling(HistorySample { completed: 10, cooldowns: 1, ..Default::default() }, 4), 1);
         assert_eq!(history_ceiling(HistorySample { completed: 2, failures: 2, ..Default::default() }, 4), 1);
         assert_eq!(history_ceiling(HistorySample { completed: 10, clean_parallel_width: 4, ..Default::default() }, 2), 2);
+    }
+
+    #[test]
+    fn summarize_history_counts_non_neon_completed_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = RuntimeState::open(dir.path(), 43130).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let mut items = Vec::new();
+        for idx in 0..4 {
+            let tid = format!("t_{idx:032x}");
+            runtime.set_completed_report(&gemlatch::delegate::DelegateReport {
+                task_id: tid.clone(),
+                status: gemlatch::task_bus::TaskStatus::Completed,
+                exit_code: 0,
+                exit_reason: "completed".into(),
+                web_model: Some("Carbon".into()),
+                ..Default::default()
+            }).unwrap();
+            items.push(gemlatch::runtime_state::BatchCheckpointItem {
+                id: format!("item{idx}"),
+                index: idx,
+                task_id: Some(tid),
+                status: "completed".into(),
+                send_phase: "sent".into(),
+                ..Default::default()
+            });
+        }
+        let cp = BatchCheckpoint {
+            schema_version: 2,
+            batch_id: "b_carbon_hist".into(),
+            status: "completed".into(),
+            max_parallel: 4,
+            updated_at: now,
+            items,
+            ..Default::default()
+        };
+        runtime.set_batch_checkpoint(&cp).unwrap();
+        let sample = summarize_history(&runtime).unwrap();
+        assert_eq!(sample.completed, 4);
+        assert_eq!(sample.clean_parallel_width, 4);
+        assert_eq!(history_ceiling(sample, 4), 3);
     }
     #[test]
     fn duplicate_receipt_finds_existing_durable_active_record() {
