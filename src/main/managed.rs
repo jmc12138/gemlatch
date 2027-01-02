@@ -1064,7 +1064,7 @@ impl WorkspaceManager {
         let identity=runtime.worker_health_for(&lease.task_id).map_err(internal)?.and_then(|h|h.process_identity);
         if gemlatch::runtime_state::validate_lease(lease).is_err()||task.task_id!=lease.task_id||!task.managed||task.claimed_at.is_none()||
             task.batch_index!=Some(item.index)||task.base_head.as_deref()!=Some(iso.base.as_str())||task.isolation_branch.as_deref()!=Some(iso.branch.as_str())||
-            snapshot.mcp_heartbeat.in_flight_calls!=0||snapshot.mcp_heartbeat.acceptance_in_flight!=0||snapshot.mcp_heartbeat.completed_calls==0||
+            snapshot.mcp_heartbeat.in_flight_calls!=0||snapshot.mcp_heartbeat.acceptance_in_flight!=0||
             cp.batch_id!=batch_id||cp.origin!=BatchOrigin::LocalHost||!matches!(cp.status.as_str(),"paused"|"partial"|"failed"|"aborted"|"cancelled")||
             cp.scheduler_pid.is_none_or(|pid|worker_may_be_alive(pid,cp.scheduler_identity.as_deref()))||
             hits.next().is_some()||item.worker_pid.is_none_or(|pid|worker_may_be_alive(pid,item.process_identity.as_deref()))||
@@ -1075,7 +1075,7 @@ impl WorkspaceManager {
             raw.task_id!=lease.task_id||raw.status!=TaskStatus::Completed||raw.exit_code!=0||raw.exit_reason!="completed"||
             raw.send_phase.as_deref()!=Some("sent")||raw.target_id.is_none()||raw.target_id!=item.target_id||
             raw.chat_url.as_deref().is_none_or(|url|!url.starts_with("https://gemini.google.com/")||!gemlatch::delegate::is_specific_gemini_chat_url(url))||
-            raw.mcp_tool_calls==0||raw.partial_output||raw.action_required.is_some()||raw.report_copy_pending_since.is_some()||raw.report_copy_error.is_some()||raw.isolation.is_some()||
+            raw.mcp_tool_calls==0||(snapshot.mcp_heartbeat.completed_calls!=0&&snapshot.mcp_heartbeat.completed_calls!=raw.mcp_tool_calls)||raw.partial_output||raw.action_required.is_some()||raw.report_copy_pending_since.is_some()||raw.report_copy_error.is_some()||raw.isolation.is_some()||
             raw.report_path.as_deref().and_then(|p|std::fs::canonicalize(p).ok()).as_ref()!=Some(&canonical)||
             item.report_path.as_deref().is_some_and(|p|std::fs::canonicalize(p).ok().as_ref()!=Some(&canonical)){
             return Err(conflict());
@@ -1090,7 +1090,7 @@ impl WorkspaceManager {
         let raw_sha=Sha256::digest(&bytes).iter().map(|b|format!("{b:02x}")).collect::<String>();
         let proof=serde_json::to_vec(&json!({"schema":1,"lease":lease,"batch_id":batch_id,"batch_revision":cp.revision,
             "batch_state_token":RuntimeState::batch_state_token(&cp),"item":item,"raw_sha256":raw_sha,
-            "task_id":task.task_id,"claimed_at":task.claimed_at,"completed_at":task.completed_at,"mcp_completed_calls":snapshot.mcp_heartbeat.completed_calls})).map_err(internal)?;
+            "task_id":task.task_id,"claimed_at":task.claimed_at,"completed_at":task.completed_at,"mcp_completed_calls":raw.mcp_tool_calls})).map_err(internal)?;
         worktree::archive_unconfirmed_finish(lease,runtime,&bytes,&proof).await.map_err(internal)?;
         Ok(Some(raw))
     }
@@ -3043,6 +3043,8 @@ mod recovery_tests {
     async fn exact_dead_worker_raw_finish_archives_before_native_collect_without_replay() {
         let (_temp,manager,root)=git_fixture();
         let runtime=manager.runtime().unwrap();
+        let initial=AgentTools::new_with_options(&root,&manager.allowlist_path,false,vec![manager.allowlist_path.clone()]).unwrap().with_delegate(true).unwrap().with_global_task_store(runtime.tasks_path()).unwrap();
+        manager.replace_tools(initial);
         let batch_id="j_0123456789abcdef0123-c0-w0";
         let mut cp=BatchCheckpoint{schema_version:gemlatch::runtime_state::BATCH_CHECKPOINT_SCHEMA_VERSION,batch_id:batch_id.into(),origin:BatchOrigin::LocalHost,status:"running".into(),max_parallel:1,workspace_root:Some(root.clone()),items:vec![gemlatch::runtime_state::BatchCheckpointItem{id:"whole".into(),index:0,status:"preparing".into(),send_phase:"not_sent".into(),workspace_root:Some(root.clone()),..Default::default()}],..Default::default()};
         runtime.set_batch_checkpoint(&cp).unwrap();
@@ -3070,6 +3072,23 @@ mod recovery_tests {
         cp.scheduler_pid=Some(std::process::id());runtime.set_batch_checkpoint(&cp).unwrap();
         assert!(manager.recover_exact_raw_finish(&lease,&snapshot).await.is_err());
         cp.scheduler_pid=Some(dead);runtime.set_batch_checkpoint(&cp).unwrap();
+        assert_eq!(snapshot.mcp_heartbeat.completed_calls,1);
+        report.mcp_tool_calls=2;
+        gemlatch::runtime_state::write_atomic(&path,&serde_json::to_vec(&report).unwrap()).unwrap();
+        assert!(manager.recover_exact_raw_finish(&lease,&snapshot).await.is_err(),"live mismatched count must fail closed");
+        drop(bus);
+        let fresh=AgentTools::new_with_options(&root,&manager.allowlist_path,false,vec![manager.allowlist_path.clone()]).unwrap().with_delegate(true).unwrap().with_global_task_store(runtime.tasks_path()).unwrap();
+        manager.replace_tools(fresh);
+        let restarted=manager.current_tools().task_bus().unwrap().get_task(id).unwrap();
+        assert_eq!(restarted.task.status,TaskStatus::Completed);
+        assert_eq!(restarted.task.claimed_at,snapshot.task.claimed_at);
+        assert_eq!(restarted.task.completed_at,snapshot.task.completed_at);
+        assert_eq!(restarted.mcp_heartbeat.completed_calls,0);
+        assert_eq!(restarted.mcp_heartbeat.total_calls_for_task,0);
+        report.mcp_tool_calls=0;
+        gemlatch::runtime_state::write_atomic(&path,&serde_json::to_vec(&report).unwrap()).unwrap();
+        assert!(manager.recover_exact_raw_finish(&lease,&restarted).await.is_err(),"zero durable calls must fail closed");
+        gemlatch::runtime_state::write_atomic(&path,&raw).unwrap();
         let token=RuntimeState::batch_state_token(&cp);
         manager.recover(&lease).await.unwrap();
         let compact=runtime.completed_report(id).unwrap().unwrap();
@@ -3079,7 +3098,7 @@ mod recovery_tests {
         let archive=runtime.reports().join("recovery").join(id);
         assert_eq!(std::fs::read(archive.join("unconfirmed-finish-raw.json")).unwrap(),raw);
         let proof:Value=serde_json::from_slice(&std::fs::read(archive.join("unconfirmed-finish-evidence.json")).unwrap()).unwrap();
-        assert_eq!(proof["batch_state_token"],token);assert_eq!(proof["item"]["status"],"gateway_unreachable");
+        assert_eq!(proof["batch_state_token"],token);assert_eq!(proof["item"]["status"],"gateway_unreachable");assert_eq!(proof["mcp_completed_calls"],1);
         assert_eq!(RuntimeState::batch_state_token(&runtime.batch_progress(batch_id).unwrap().unwrap()),token);
         assert!(terminal_lane_evidence(&manager,id).is_err(),"old exit10 checkpoint must not be silently adopted");
     }
