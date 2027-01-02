@@ -142,6 +142,8 @@ struct PresetConfig {
     #[doc = " Operator assertion, not an OS-level sandbox. E.g. cargo check runs build.rs."]
     #[serde(default)]
     read_only: bool,
+    #[serde(default)]
+    artifact_validator: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -410,42 +412,64 @@ impl AllowlistExecutor {
     }
 
 
-    fn required_preset(&self,name:&str)->Result<(PathBuf,Vec<String>,String),ExecError>{
-        use sha2::{Digest,Sha256};
-        use std::io::Read;
-        self.validate_readonly(name,&[])?;
-        let (preset,args)=self.prepare(name,&[])?;
+    fn required_preset(&self,name:&str)->Result<(PathBuf,Vec<String>,String,String),ExecError>{
+        let entry=self.presets.get(name).ok_or_else(||ExecError::UnknownPreset(name.into()))?;
+        let preset=&entry.config;
+        let args=artifact_template(preset)?;
+        validate_final_args(entry,&args)?;
         let raw=Path::new(&preset.program);
         if !raw.is_absolute(){return Err(ExecError::Rejected("required artifact preset must use an absolute trusted executable".into()));}
         let program=raw.canonicalize()?;
         if program.starts_with(self.sandbox.root())||!program.is_file(){return Err(ExecError::Rejected("required artifact preset executable must be outside the job workspace".into()));}
-        let mut file=fs::File::open(&program)?;let mut h=Sha256::new();let mut total=0u64;let mut buf=[0u8;128*1024];
-        loop{let n=file.read(&mut buf)?;if n==0{break;}total+=n as u64;if total>512*1024*1024{return Err(ExecError::Rejected("required validator executable exceeds fingerprint budget".into()));}h.update(&buf[..n]);}
-        let executable_sha256=h.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>();
-        let encoded=serde_json::to_vec(&serde_json::json!({"program":program,"executable_sha256":executable_sha256,"fixed_args":preset.fixed_args,
+        reject_validator_runner(&program.to_string_lossy())?;
+        let executable_sha256=validator_file_sha(&program)?;
+        let encoded=serde_json::to_vec(&serde_json::json!({"contract":"artifact-validator-v2","program":program,"executable_sha256":executable_sha256,"fixed_args":preset.fixed_args,
             "default_args":preset.default_args,"allow_extra_args":preset.allow_extra_args,"allowed_subcommands":preset.allowed_subcommands,
-            "allowed_arg_pattern":preset.allowed_arg_pattern,"read_only":preset.read_only,"args":args,"timeout_ms":self.max_timeout_ms}))
+            "allowed_arg_pattern":preset.allowed_arg_pattern,"read_only":preset.read_only,"artifact_validator":preset.artifact_validator,"args":args,"timeout_ms":self.max_timeout_ms}))
             .map_err(|e|ExecError::Rejected(e.to_string()))?;
-        Ok((program,args,crate::read_output::sha256_hex(&encoded)))
+        Ok((program,args,crate::read_output::sha256_hex(&encoded),executable_sha256))
     }
     pub fn required_preset_fingerprint(&self,name:&str)->Result<String,ExecError>{
-        self.required_preset(name).map(|(_,_,fingerprint)|fingerprint)
+        self.required_preset(name).map(|(_,_,fingerprint,_)|fingerprint)
     }
-    pub async fn execute_required_preset(&self,name:&str,fingerprint:&str,cancel:CancellationToken)->Result<String,ExecError>{
-        let (program,args,current)=self.required_preset(name)?;
+    pub async fn execute_required_preset(&self,name:&str,fingerprint:&str,artifact:&str,cancel:CancellationToken)->Result<String,ExecError>{
+        self.execute_required_preset_inner(name,fingerprint,artifact,self.max_timeout_ms,cancel).await
+    }
+    async fn execute_required_preset_inner(&self,name:&str,fingerprint:&str,artifact:&str,timeout_ms:u64,cancel:CancellationToken)->Result<String,ExecError>{
+        if cancel.is_cancelled(){return Err(ExecError::Rejected("required artifact validation cancelled".into()));}
+        let (program,mut args,current,program_sha)=self.required_preset(name)?;
         if current!=fingerprint{return Err(ExecError::Rejected("required acceptance preset changed since job admission".into()));}
+        let relative=artifact_data_path(artifact)?;
         let cwd=self.sandbox.resolve_existing(".")?;
-        let mut command=Command::new(strip_verbatim_prefix(program));
+        let target=self.sandbox.resolve_existing(&relative)?;
+        if !target.starts_with(&cwd)||!target.is_file(){return Err(ExecError::Rejected("required artifact is not a regular workspace file".into()));}
+        let target=strip_verbatim_prefix(target).into_os_string().into_string().map_err(|_|ExecError::Rejected("artifact path is not Unicode".into()))?;
+        for arg in &mut args{if arg=="{artifact}"{*arg=target.clone();}}
+        let bin_dir=tempfile::tempdir()?;
+        #[cfg(windows)] let executable=bin_dir.path().join("validator.exe");
+        #[cfg(not(windows))] let executable=bin_dir.path().join("validator");
+        {
+            use std::io::Read;
+            let input=fs::File::open(&program)?;
+            let permissions=input.metadata()?.permissions();
+            let mut output=fs::File::create(&executable)?;
+            if std::io::copy(&mut input.take(512*1024*1024+1),&mut output)?>512*1024*1024{return Err(ExecError::Rejected("required validator executable exceeds copy budget".into()));}
+            output.sync_all()?;
+            fs::set_permissions(&executable,permissions)?;
+        }
+        if validator_file_sha(&executable)?!=program_sha{return Err(ExecError::Rejected("required validator executable changed before launch".into()));}
+        if cancel.is_cancelled(){return Err(ExecError::Rejected("required artifact validation cancelled".into()));}
+        let mut command=Command::new(strip_verbatim_prefix(&executable));
         command.args(args).current_dir(strip_verbatim_prefix(&cwd)).env_clear().env("LC_ALL","C").env("LANG","C");
         #[cfg(windows)]
         for key in ["SystemRoot","WINDIR"]{if let Some(value)=std::env::var_os(key){command.env(key,value);}}
-        let mut result=run_with_capture(command,self.max_timeout_ms,64*1024,CaptureMode::HeadTail,cancel).await?;
+        let mut result=run_with_capture(command,timeout_ms.min(self.max_timeout_ms),64*1024,CaptureMode::HeadTail,cancel).await?;
         self.redactor.filter_process(crate::redact::TextKind::Output,&mut result);
         if result.exit_code!=Some(0)||result.timed_out||result.cancelled{
             let diagnostic=crate::guard::truncate_utf8(&format!("{} {}",result.stdout,result.stderr),1200,"...");
             return Err(ExecError::Rejected(format!("required artifact preset {name} failed (exit {:?}, timeout {}, cancelled {}): {diagnostic}",result.exit_code,result.timed_out,result.cancelled)));
         }
-        if self.required_preset_fingerprint(name)?!=fingerprint{return Err(ExecError::Rejected("required acceptance preset changed during validation".into()));}
+        if validator_file_sha(&executable)?!=program_sha||self.required_preset_fingerprint(name)?!=fingerprint{return Err(ExecError::Rejected("required acceptance preset changed during validation".into()));}
         Ok(crate::read_output::sha256_hex(format!("{}\n{}",result.stdout,result.stderr).as_bytes()))
     }
 
@@ -493,6 +517,14 @@ impl AllowlistExecutor {
         cancel_token: CancellationToken,
     ) -> Result<ExecResult, ExecError> {
         let (preset, final_args) = self.prepare(name, args)?;
+        if preset.artifact_validator{
+            if timeout_ms==0{return Err(ExecError::Rejected("timeout_ms must be positive".into()));}
+            let path=decode_artifact_acceptance_arg(&args[0])?;
+            let fingerprint=self.required_preset_fingerprint(name)?;
+            let started=std::time::Instant::now();
+            let digest=self.execute_required_preset_inner(name,&fingerprint,&path,timeout_ms,cancel_token).await?;
+            return Ok(ExecResult{status:ExecStatus::Pass,exit_code:Some(0),output:format!("artifact validator passed; output_sha256={digest}"),redacted:0,elapsed_ms:started.elapsed().as_millis()});
+        }
         if timeout_ms == 0 {
             return Err(ExecError::Rejected("timeout_ms must be positive".into()));
         }
@@ -566,6 +598,13 @@ impl AllowlistExecutor {
             .presets
             .get(name)
             .ok_or_else(|| ExecError::UnknownPreset(name.into()))?;
+        if preset.config.artifact_validator{
+            let template=artifact_template(&preset.config)?;
+            if args.len()!=1{return Err(ExecError::Rejected("artifact validator requires exactly one encoded relative artifact path".into()));}
+            decode_artifact_acceptance_arg(&args[0])?;
+            validate_final_args(preset,&template)?;
+            return Ok((&preset.config,template));
+        }
         let extra_allowed = preset
             .config
             .allow_extra_args
@@ -628,6 +667,72 @@ fn program_name(program: &str) -> String {
         .unwrap_or(program)
         .to_ascii_lowercase();
     name.strip_suffix(".exe").unwrap_or(&name).to_owned()
+}
+
+fn reject_validator_runner(program:&str)->Result<(),ExecError>{
+    let name=program_name(program);
+    if ["python","py","node","nodejs","deno","ruby","perl","php","lua","java","dotnet","mono","cargo","rustc","go","npm","npx","uv","pip","bun","git","make","cmake","msbuild","gcc","g++","clang","clang++","cc","c++","ld","link","ninja","ctest","gradle","mvn","pytest","xargs","wscript","cscript","rundll32","regsvr32","msiexec"].iter().any(|p|name==*p||name.strip_prefix(*p).is_some_and(|tail|!tail.is_empty()&&tail.bytes().all(|b|b.is_ascii_digit()||b==b'.'||b==b'w'))){
+        return Err(ExecError::Rejected("required artifact validator must be a dedicated executable, not an interpreter or runner".into()));
+    }
+    Ok(())
+}
+fn artifact_template(p:&PresetConfig)->Result<Vec<String>,ExecError>{
+    if !p.read_only||!p.artifact_validator||p.allow_extra_args==Some(true)||!p.allowed_subcommands.is_empty()||p.allowed_arg_pattern.is_some(){
+        return Err(ExecError::Rejected("required artifact preset must explicitly declare artifact_validator=true, read_only=true and fixed arguments only".into()));
+    }
+    reject_validator_runner(&p.program)?;
+    let mut args=p.fixed_args.clone();args.extend(p.default_args.clone());
+    if args.iter().filter(|a|a.as_str()=="{artifact}").count()!=1{return Err(ExecError::Rejected("artifact validator requires exactly one {artifact} argument".into()));}
+    for a in args.iter().filter(|a|a.as_str()!="{artifact}"){
+        let low=a.to_ascii_lowercase();
+        let suffix=low.rsplit('.').next().unwrap_or("");
+        let key=low.split('=').next().unwrap_or("");
+        let slash_flag=cfg!(windows)&&a.starts_with('/')&&(a[1..].len()==1&&a[1..].bytes().all(|b|b.is_ascii_alphabetic())||a.starts_with("/C:")&&!a[3..].contains('/'));
+        let path_like=a.contains('\\')||(a.contains('/')&&!slash_flag)||a.contains('{')||a.contains('}')||a.starts_with('@')||
+            (a.contains(':')&&!a.starts_with("/C:"))||a.starts_with("./")||a.starts_with("../")||
+            matches!(suffix,"py"|"pyw"|"pyc"|"pyd"|"js"|"mjs"|"cjs"|"ts"|"tsx"|"jsx"|"lua"|"rb"|"pl"|"sh"|"ps1"|"psm1"|"psd1"|"cmd"|"bat"|"vbs"|"vbe"|"wsf"|"wasm"|"jar"|"class"|"dll"|"so"|"dylib"|"exe"|"json"|"toml"|"ini"|"yaml"|"yml"|"cfg"|"conf"|"config"|"xml")||
+            ["--config","--script","--eval","--exec","--plugin","--load","--require"].iter().any(|k|key.starts_with(*k))||matches!(key,"-c"|"-e");
+        if path_like{return Err(ExecError::Rejected("artifact validator cannot accept code/config/dependency path arguments".into()));}
+    }
+    Ok(args)
+}
+fn validator_file_sha(path:&Path)->Result<String,ExecError>{
+    use sha2::{Digest,Sha256};use std::io::Read;
+    let mut file=fs::File::open(path)?;let mut h=Sha256::new();let mut total=0u64;let mut buf=[0u8;128*1024];
+    loop{let n=file.read(&mut buf)?;if n==0{break;}
+        if total==0{
+            let magic=&buf[..n];
+            #[cfg(windows)] let native=magic.starts_with(b"MZ");
+            #[cfg(not(windows))] let native=magic.starts_with(b"\x7fELF")||matches!(magic.get(..4),Some([0xfe,0xed,0xfa,0xce]|[0xce,0xfa,0xed,0xfe]|[0xfe,0xed,0xfa,0xcf]|[0xcf,0xfa,0xed,0xfe]|[0xca,0xfe,0xba,0xbe]|[0xbe,0xba,0xfe,0xca]));
+            if !native{return Err(ExecError::Rejected("required validator is not a native binary".into()));}
+        }
+        total+=n as u64;if total>512*1024*1024{return Err(ExecError::Rejected("required validator executable exceeds fingerprint budget".into()));}h.update(&buf[..n]);
+    }
+    if total==0{return Err(ExecError::Rejected("empty artifact validator".into()));}
+    Ok(h.finalize().iter().map(|b|format!("{b:02x}")).collect())
+}
+fn artifact_data_path(path:&str)->Result<PathBuf,ExecError>{
+    if path.is_empty()||path.len()>512||path.starts_with('/')||path.contains('\\')||path.contains(':')||
+        path.chars().any(|c|c.is_control()||matches!(c,'*'|'?'|'['|']'|'{'|'}'|'<'|'>'|'|'|'"'))||
+        path.split('/').any(|p|p.is_empty()||p=="."||p==".."||p.ends_with(['.',' '])||matches!(p.to_ascii_lowercase().as_str(),".git"|".runtime"|".mcp-trash")){
+        return Err(ExecError::Rejected("invalid exact relative artifact path".into()));
+    }
+    Ok(PathBuf::from(path))
+}
+pub fn artifact_acceptance_arg(path:&str)->Result<String,ExecError>{
+    use base64::{Engine,engine::general_purpose::URL_SAFE_NO_PAD};
+    artifact_data_path(path)?;
+    Ok(format!("artifact64:{}",URL_SAFE_NO_PAD.encode(path.as_bytes())))
+}
+fn decode_artifact_acceptance_arg(arg:&str)->Result<String,ExecError>{
+    use base64::{Engine,engine::general_purpose::URL_SAFE_NO_PAD};
+    let data=arg.strip_prefix("artifact64:").ok_or_else(||ExecError::Rejected("expected encoded artifact path".into()))?;
+    if data.len()>684{return Err(ExecError::Rejected("encoded artifact path too long".into()));}
+    let bytes=URL_SAFE_NO_PAD.decode(data).map_err(|_|ExecError::Rejected("invalid encoded artifact path".into()))?;
+    if URL_SAFE_NO_PAD.encode(&bytes)!=data{return Err(ExecError::Rejected("noncanonical encoded artifact path".into()));}
+    let path=String::from_utf8(bytes).map_err(|_|ExecError::Rejected("artifact path is not UTF-8".into()))?;
+    artifact_data_path(&path)?;
+    Ok(path)
 }
 
 fn validate_program(program: &str) -> Result<(), ExecError> {
