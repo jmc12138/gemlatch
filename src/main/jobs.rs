@@ -82,10 +82,65 @@ struct SubmitArgs{
  #[serde(default="round_default")]max_rounds:u32,
  #[serde(default)]task_timeout_sec:Option<u64>,
  #[serde(default)]expected_outputs:Vec<String>,
+ #[serde(default)]required_acceptance:Vec<RequiredAcceptanceArg>,
 }
 fn parallel_default()->usize{4}fn round_default()->u32{64}fn timeout_default()->u64{7200}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
-struct Request{prompt:String,workspace:PathBuf,max_parallel:usize,max_rounds:u32,task_timeout_sec:u64,expected_outputs:Vec<String>}
+struct Request{prompt:String,workspace:PathBuf,max_parallel:usize,max_rounds:u32,task_timeout_sec:u64,expected_outputs:Vec<String>,#[serde(default,skip_serializing_if="Vec::is_empty")]required_acceptance:Vec<RequiredAcceptanceRule>}
+
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq,PartialOrd,Ord)]
+#[serde(deny_unknown_fields)]
+struct RequiredAcceptanceArg{output_path:String,preset_id:String}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct RequiredAcceptanceRule{output_path:String,preset_id:String,fingerprint:String}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct ArtifactAcceptanceReceipt{task_id:String,artifact_sha256:String,preset_fingerprint:String,validator_output_sha256:String}
+fn required_commands(rules:&[RequiredAcceptanceRule],task:&Task)->Res<Vec<String>>{
+ let mut cmds=BTreeSet::new();
+ for rule in rules{
+  for path in &task.write_paths{
+   if path.to_lowercase()==rule.output_path.to_lowercase(){
+    if path!=&rule.output_path{return Err("required acceptance output path casing must match exactly".into());}
+    cmds.insert(format!("preset:{}",rule.preset_id));
+   }
+  }
+ }
+ let mut out=task.acceptance_presets.clone();
+ if !cmds.is_empty(){let mut seen=BTreeSet::new();out.retain(|c|seen.insert(c.clone()));}
+ for cmd in cmds{if !out.contains(&cmd){out.push(cmd);}}
+ if out.len()>16{return Err("required acceptance exceeds 16 commands per task; narrow the next deliverable queue".into());}
+ Ok(out)
+}
+
+
+
+async fn native_artifact_acceptance(root:&Path,allow:&Path,files:&[Delivery],rules:&[RequiredAcceptanceRule],tid:&str,cancel:CancellationToken)->Res<Vec<(String,String,ArtifactAcceptanceReceipt)>>{
+ let temp_base=std::env::temp_dir().canonicalize().map_err(|e|e.to_string())?;
+ if temp_base.starts_with(root){return Err("required validator scratch must be outside job workspace".into());}
+ let mut out=vec![];
+ let paths:BTreeSet<_>=rules.iter().map(|r|r.output_path.as_str()).collect();
+ for path in paths{
+  if cancel.is_cancelled(){return Err("required artifact validation cancelled".into());}
+  let d=files.iter().find(|d|d.path==path).ok_or("required output missing from validator copy")?;
+  let temp=tempfile::tempdir_in(&temp_base).map_err(|e|e.to_string())?;
+  let scratch=temp.path().canonicalize().map_err(|e|e.to_string())?;
+  let dest=model::target(&scratch,path)?;fs::create_dir_all(dest.parent().ok_or("missing validator parent")?).map_err(|e|e.to_string())?;
+  if model::hash_file(&d.source)?!=d.sha256{return Err("delivery changed before required validator copy".into());}
+  fs::copy(&d.source,&dest).map_err(|e|e.to_string())?;
+  if model::hash_file(&dest)?!=d.sha256{return Err("required validator copy hash mismatch".into());}
+  let ex=gemlatch::exec::AllowlistExecutor::load(&scratch,allow).map_err(|e|e.to_string())?;
+  for rule in rules.iter().filter(|r|r.output_path==path){
+   if cancel.is_cancelled(){return Err("required artifact validation cancelled".into());}
+   let output_hash=ex.execute_required_preset(&rule.preset_id,&rule.fingerprint,cancel.clone()).await.map_err(|e|e.to_string())?;
+   if model::hash_file(&model::target(&scratch,path)?)?!=d.sha256||model::hash_file(&d.source)?!=d.sha256{return Err("required validator changed or observed changed delivery bytes".into());}
+   let relative=model::rel(path)?;let mut parts=relative.components().peekable();let mut dir=scratch.clone();while let Some(part)=parts.next(){let entries=fs::read_dir(&dir).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;if entries.len()!=1||entries[0].file_name()!=part.as_os_str(){return Err("required read-only validator left unexpected scratch entries".into());}let kind=entries[0].file_type().map_err(|e|e.to_string())?;if (parts.peek().is_some()&&!kind.is_dir())||(parts.peek().is_none()&&!kind.is_file()){return Err("required read-only validator changed scratch file type".into());}dir=entries[0].path();}
+   out.push((d.path.clone(),rule.preset_id.clone(),ArtifactAcceptanceReceipt{task_id:tid.into(),artifact_sha256:d.sha256.clone(),preset_fingerprint:rule.fingerprint.clone(),validator_output_sha256:output_hash}));
+  }
+ }
+ Ok(out)
+}
 
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
@@ -144,6 +199,7 @@ struct Job{
  #[serde(default)]round_history:Vec<String>,#[serde(default)]reviews:BTreeMap<String,Review>,
  #[serde(default)]final_review:Option<Review>,
  #[serde(default)]corrections:BTreeMap<String,IsolatedCorrection>,
+ #[serde(default,skip_serializing_if="BTreeMap::is_empty")]required_acceptance_receipts:BTreeMap<String,BTreeMap<String,ArtifactAcceptanceReceipt>>,
 }
 impl Job{
  fn pending_review_paths(&self)->BTreeSet<&str>{
@@ -248,6 +304,144 @@ impl JobEngine{
   let Some(p)=policy else{return false};let Ok(v)=read_json::<Value>(&p)else{return false};
   v.get("allowed_workspace_roots").and_then(Value::as_array).is_some_and(|a|a.iter().filter_map(Value::as_str).filter_map(|p|fs::canonicalize(p).ok()).any(|p|root.starts_with(p)))
  }
+
+ fn required_rules(&self,workspace:&Path,expected:&[String],requested:&[RequiredAcceptanceArg],old:Option<&Request>)->Res<Vec<RequiredAcceptanceRule>>{
+  if requested.len()>64{return Err("required acceptance is limited to 64 exact output/preset pairs".into());}
+  let mut ordered=requested.to_vec();ordered.sort();
+  if ordered.windows(2).any(|p|p[0]==p[1]){return Err("duplicate required acceptance rule".into());}
+  if !ordered.is_empty(){
+   let mut names=BTreeSet::new();
+   if expected.iter().any(|p|!names.insert(p.to_lowercase())){return Err("profiled job expected outputs must be distinct exact paths".into());}
+   for rule in &ordered{
+    if !expected.contains(&rule.output_path)||!model::valid_id(&rule.preset_id){return Err("required acceptance must name an exact expected output and existing preset ID".into());}
+    model::target(workspace,&rule.output_path)?;
+   }
+  }
+  if let Some(old)=old{
+   let old_args:Vec<_>=old.required_acceptance.iter().map(|r|RequiredAcceptanceArg{output_path:r.output_path.clone(),preset_id:r.preset_id.clone()}).collect();
+   if old_args!=ordered{return Err("idempotency key reused with different required acceptance profile".into());}
+   return Ok(old.required_acceptance.clone());
+  }
+  if ordered.is_empty(){return Ok(vec![])}
+  let ex=self.required_executor(workspace)?;
+  ordered.into_iter().map(|r|Ok(RequiredAcceptanceRule{fingerprint:ex.required_preset_fingerprint(&r.preset_id).map_err(|e|e.to_string())?,output_path:r.output_path,preset_id:r.preset_id})).collect()
+ }
+ fn required_executor(&self,root:&Path)->Res<gemlatch::exec::AllowlistExecutor>{
+  gemlatch::exec::AllowlistExecutor::ensure_outside_root(root,&self.manager.allowlist_path).map_err(|e|e.to_string())?;
+  gemlatch::exec::AllowlistExecutor::load(root,&self.manager.allowlist_path).map_err(|e|e.to_string())
+ }
+ fn verify_required_profile(&self,j:&Job)->Res<()>{
+  if j.request.required_acceptance.is_empty(){return Ok(())}
+  let mut names=BTreeSet::new();
+  if j.request.required_acceptance.len()>64||j.request.required_acceptance.iter().any(|r|!j.request.expected_outputs.contains(&r.output_path)||!model::valid_id(&r.preset_id)||!names.insert((&r.output_path,&r.preset_id))){return Err("persisted required acceptance scope is invalid".into());}
+  let ex=self.required_executor(&j.request.workspace)?;
+  let mut checked:BTreeMap<String,String>=BTreeMap::new();
+  for rule in &j.request.required_acceptance{
+   let value=if let Some(v)=checked.get(&rule.preset_id){v.clone()}else{
+    let v=ex.required_preset_fingerprint(&rule.preset_id).map_err(|e|e.to_string())?;checked.insert(rule.preset_id.clone(),v.clone());v};
+   if value!=rule.fingerprint{return Err(format!("required acceptance preset '{}' changed since submission",rule.preset_id));}
+  }
+  Ok(())
+ }
+ fn validate_required_plan(&self,j:&Job,p:&Plan)->Res<()>{
+  if j.request.required_acceptance.is_empty(){return Ok(())}
+  for t in &p.tasks{required_commands(&j.request.required_acceptance,t)?;}
+  if p.campaign_complete&&j.request.required_acceptance.iter().any(|r|!j.artifacts.contains_key(&r.output_path)&&!p.tasks.iter().any(|t|t.write_paths.contains(&r.output_path))){
+   return Err("completed campaign plan omits a required acceptance output".into());
+  }
+  Ok(())
+ }
+ fn task_with_required_acceptance(&self,j:&Job,t:&Task,prompt:String,isolate:bool)->Res<Value>{
+  let mut v=model::task_json(t,prompt,isolate,j.request.task_timeout_sec);
+  if !j.request.required_acceptance.is_empty()&&!t.write_paths.is_empty(){let commands=required_commands(&j.request.required_acceptance,t)?;if !commands.is_empty(){v["acceptance"]=json!(commands);}}
+  Ok(v)
+ }
+ fn verify_worker_required(&self,j:&Job,tasks:&[Task],items:&[BatchCheckpointItem])->Res<()>{
+  if j.request.required_acceptance.is_empty(){return Ok(())}
+  self.verify_required_profile(j)?;
+  let bus=self.manager.current_tools().task_bus().ok_or("task bus missing for required receipt")?;
+  for t in tasks{
+   let wanted:Vec<_>=j.request.required_acceptance.iter().filter(|r|t.write_paths.contains(&r.output_path)).map(|r|format!("preset:{}",r.preset_id)).collect();
+   if wanted.is_empty(){continue}
+   let i=items.iter().find(|i|i.id==t.id).ok_or("missing required acceptance worker item")?;
+   let id=i.task_id.as_deref().ok_or("missing required acceptance task ID")?;
+   let snap=bus.get_task(id).map_err(|e|e.to_string())?;
+   let task=&snap.task;
+   let latest=task.acceptance_history.last().ok_or("required worker acceptance receipt absent")?;
+   if !confirmed_complete(i)||i.send_phase!="sent"||task.task_id!=id||!task.managed||task.batch_index!=Some(i.index)||task.status!=gemlatch::task_bus::TaskStatus::Completed||
+      task.acceptance_pending.is_some()||task.acceptance_attempts!=latest.attempt||!latest.passed||task.report.as_ref().and_then(|r|r.acceptance_passed)!=Some(true)||
+      wanted.iter().any(|c|!task.acceptance_commands.contains(c)||latest.results.iter().filter(|r|r.command==*c).count()!=1||!latest.results.iter().any(|r|r.command==*c&&r.passed&&r.exit_code==Some(0)&&!r.timed_out)){
+     return Err(format!("required acceptance receipt missing or failed for task {}",t.id));
+   }
+  }
+  Ok(())
+ }
+ async fn collect_required(&self,j:&mut Job,snap:&Snapshot,tasks:&[Task],items:&[BatchCheckpointItem],isolated:bool)->Res<Vec<Delivery>>{
+  self.verify_worker_required(j,tasks,items)?;
+  let snapshot=snap.clone();let ts=tasks.to_vec();let item_copy=items.to_vec();
+  let ds=tokio::task::spawn_blocking(move||staging::collect(&snapshot,&ts,&item_copy,isolated)).await.map_err(|e|e.to_string())??;
+  if j.request.required_acceptance.is_empty(){return Ok(ds)}
+  for t in tasks{
+   let rules:Vec<_>=j.request.required_acceptance.iter().filter(|r|t.write_paths.contains(&r.output_path)).cloned().collect();
+   if rules.is_empty(){continue}
+   self.check_cancel(j)?;
+   let tid=items.iter().find(|i|i.id==t.id).and_then(|i|i.task_id.clone()).ok_or("missing required acceptance task ID")?;
+   let files:Vec<_>=ds.iter().filter(|d|t.write_paths.contains(&d.path)).cloned().collect();
+   if files.len()!=t.write_paths.len(){return Err("required acceptance delivery set mismatch".into());}
+   let root=j.request.workspace.clone();let rule_copy=rules.clone();let tid_copy=tid.clone();let file_copy=files.clone();
+   let allow=self.manager.allowlist_path.clone();let cancel=self.shutdown.child_token();
+   let receipts=tokio::task::spawn_blocking(move||{
+    let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e|e.to_string())?;
+    runtime.block_on(native_artifact_acceptance(&root,&allow,&file_copy,&rule_copy,&tid_copy,cancel))
+   }).await.map_err(|e|e.to_string())??;
+   self.check_cancel(j)?;
+   for (path,preset,receipt) in receipts{j.required_acceptance_receipts.entry(path).or_default().insert(preset,receipt);}
+   self.save(j)?;
+  }
+  self.verify_delivery_receipts(j,&ds)?;
+  Ok(ds)
+ }
+ fn verify_delivery_receipts(&self,j:&Job,files:&[Delivery])->Res<()>{
+  if j.request.required_acceptance.is_empty(){return Ok(())}
+  self.verify_required_profile(j)?;
+  for d in files{
+   let rules:Vec<_>=j.request.required_acceptance.iter().filter(|r|r.output_path==d.path).collect();
+   if rules.is_empty(){continue}
+   if model::hash_file(&d.source)?!=d.sha256{return Err("required validated delivery changed before publishing".into());}
+   for rule in rules{
+    if j.required_acceptance_receipts.get(&d.path).and_then(|rs|rs.get(&rule.preset_id)).is_none_or(|r|r.artifact_sha256!=d.sha256||r.preset_fingerprint!=rule.fingerprint){
+     return Err(format!("required artifact acceptance receipt absent for {} ({})",d.path,rule.preset_id));
+    }
+   }
+  }
+  Ok(())
+ }
+
+ fn verify_published_required(&self,j:&Job,tasks:&[Task])->Res<()>{
+  if j.request.required_acceptance.is_empty(){return Ok(())}
+  self.verify_required_profile(j)?;
+  for rule in j.request.required_acceptance.iter().filter(|r|tasks.iter().any(|t|t.write_paths.contains(&r.output_path))){
+   let artifact=j.artifacts.get(&rule.output_path).ok_or("required published artifact absent")?;
+   let path=model::target(&j.request.workspace,&rule.output_path)?;
+   if model::hash_file(&path)?!=artifact.sha256||j.required_acceptance_receipts.get(&rule.output_path).and_then(|rs|rs.get(&rule.preset_id)).is_none_or(|r|r.artifact_sha256!=artifact.sha256||r.preset_fingerprint!=rule.fingerprint){
+    return Err("required published artifact validation receipt or actual bytes changed before review".into());
+   }
+  }
+  Ok(())
+ }
+
+ fn verify_final_acceptance(&self,j:&Job)->Res<()>{
+  if j.request.required_acceptance.is_empty(){return Ok(())}
+  self.verify_required_profile(j)?;
+  for rule in &j.request.required_acceptance{
+   let artifact=j.artifacts.get(&rule.output_path).ok_or("required validated artifact absent")?;
+   if j.required_acceptance_receipts.get(&rule.output_path).and_then(|rs|rs.get(&rule.preset_id)).is_none_or(|r|r.artifact_sha256!=artifact.sha256||r.preset_fingerprint!=rule.fingerprint){
+     return Err("required final artifact acceptance receipt does not match delivered bytes".into());
+   }
+  }
+  Ok(())
+ }
+
  fn submit(&self,args:SubmitArgs)->Res<Value>{
   if args.prompt.trim().is_empty()||args.prompt.len()>model::MAX_PROMPT_BYTES||!(1..=4).contains(&args.max_parallel)||!(1..=model::MAX_ROUNDS).contains(&args.max_rounds)||args.task_timeout_sec.is_some_and(|v|!(60..=model::MAX_TASK_TIMEOUT_SEC).contains(&v)){return Err("invalid prompt, concurrency, campaign round budget, or task timeout".into());}
   if args.idempotency_key.as_ref().is_some_and(|s|s.is_empty()||s.len()>180||s.chars().any(char::is_control)){return Err("invalid idempotency key".into());}
@@ -259,9 +453,10 @@ impl JobEngine{
   if !workspace.is_dir()||(!self.operator_allows(&workspace)&&old.is_none()){return Err("workspace not in operator-authorized job roots".into());}
   for p in &args.expected_outputs{model::target(&workspace,p)?;}
   let task_timeout_sec=args.task_timeout_sec.or_else(||old.as_ref().map(|o|o.request.task_timeout_sec)).unwrap_or_else(timeout_default);
-  let req=Request{prompt:args.prompt,workspace,max_parallel:args.max_parallel,max_rounds:args.max_rounds,task_timeout_sec,expected_outputs:args.expected_outputs};
+  let required_acceptance=self.required_rules(&workspace,&args.expected_outputs,&args.required_acceptance,old.as_ref().map(|o|&o.request))?;
+  let req=Request{prompt:args.prompt,workspace,max_parallel:args.max_parallel,max_rounds:args.max_rounds,task_timeout_sec,expected_outputs:args.expected_outputs,required_acceptance};
   if let Some(o)=old{if o.request!=req{return Err("idempotency key reused with different request".into());}if !terminal(&o.status){self.wake.notify_one();}return Ok(o.status())}
-  let j=Job{schema_version:2,job_id:id,request:req,status:"queued".into(),dispatch_policy:1,prompt_version:model::CURRENT_PROMPT_VERSION,revision:1,created_at:now(),updated_at:now(),cancel_requested:false,retry_unsent:false,prior_root:None,workspace_restore:None,active_stage:None,error:None,round:0,wave:0,plan:None,done_tasks:BTreeSet::new(),stages:BTreeMap::new(),works:BTreeMap::new(),artifacts:BTreeMap::new(),round_history:vec![],reviews:BTreeMap::new(),final_review:None,corrections:BTreeMap::new()};
+  let j=Job{schema_version:2,job_id:id,request:req,status:"queued".into(),dispatch_policy:1,prompt_version:model::CURRENT_PROMPT_VERSION,revision:1,created_at:now(),updated_at:now(),cancel_requested:false,retry_unsent:false,prior_root:None,workspace_restore:None,active_stage:None,error:None,round:0,wave:0,plan:None,done_tasks:BTreeSet::new(),stages:BTreeMap::new(),works:BTreeMap::new(),artifacts:BTreeMap::new(),round_history:vec![],reviews:BTreeMap::new(),final_review:None,corrections:BTreeMap::new(),required_acceptance_receipts:BTreeMap::new()};
   atomic(&path,&j)?;self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
  }
  fn cancel(&self,id:&str)->Res<Value>{
@@ -272,7 +467,7 @@ impl JobEngine{
   j.revision+=1;j.updated_at=now();atomic(&self.path(id)?,&j)?;self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
  }
  fn resume_preview(&self,j:&Job)->Res<(bool,String)>{
-  if let Err(reason)=model::validate_prompt_version(j.prompt_version){return Ok((false,reason));}
+  if let Err(reason)=model::validate_prompt_version(j.prompt_version).and_then(|_|self.verify_required_profile(j)){return Ok((false,reason));}
   if j.cancel_requested||!matches!(j.status.as_str(),"paused"|"failed"){return Ok((false,"only paused/failed, non-cancelled native jobs can resume".into()));}
   if let Some(s)=j.active_stage.as_ref().and_then(|name|j.stages.get(name)){
    if let Some(proof)=&s.recovery{return Ok(match self.recovered_stage(j,j.active_stage.as_deref().unwrap_or_default(),proof){Ok(_)=>(true,"native delivery recovery verified; reattach original stage without replay".into()),Err(e)=>(false,e)});}
@@ -354,7 +549,7 @@ impl JobEngine{
 
  fn delivery_recovery_candidate(&self,j:&Job,name:&str,tid:&str)->Res<(DeliveryRecovery,BatchCheckpoint)>{
   use gemlatch::{delegate::DelegateReport,task_bus::TaskStatus,runtime_state::worker_may_be_alive};
-  model::validate_prompt_version(j.prompt_version)?;
+  model::validate_prompt_version(j.prompt_version)?;self.verify_required_profile(j)?;
   if j.cancel_requested||j.corrections.contains_key(name){return Err("cancelled or corrected stage cannot adopt recovery".into());}
   let saved=j.stages.get(name).ok_or("missing original stage")?;
   let snap=j.works.get(name).and_then(|w|w.snapshot.as_ref()).ok_or("missing original snapshot")?;
@@ -429,6 +624,7 @@ impl JobEngine{
   item.status="completed".into();item.exit_code=Some(0);item.exit_reason=Some("completed".into());item.artifact_status=Some("verified".into());item.commit_sha=Some(sha.clone());
   item.retained_worktree=None;item.worktree_path=None;item.error=None;item.summary=Some("Native delivery recovered; quality review pending".into());
   composite.status="completed".into();
+  self.verify_worker_required(j,&tasks,&composite.items)?;
   self.report(&composite,&saved.workspace)?;
   Ok((proof,composite))
  }
@@ -463,7 +659,7 @@ impl JobEngine{
  }
 
  fn correction_preview(&self,j:&Job,failed_id:&str,instruction:&str,corrected_inputs:&[CorrectedInput],continue_chat:bool)->Res<(String,IsolatedCorrection,usize)>{
-  model::validate_prompt_version(j.prompt_version)?;
+  model::validate_prompt_version(j.prompt_version)?;self.verify_required_profile(j)?;
   if j.status!="paused"||j.cancel_requested||instruction.trim().is_empty()||instruction.len()>8000{return Err("correction requires a paused, noncancelled Job and explicit bounded instruction".into());}
   if self.active()||self.manager.current_tools().task_bus().is_some_and(|b|b.active_task_count()>0||b.in_flight_calls()>0)||self.active_batches(None)?{return Err("wait for all original workers to exit before correction".into());}
   let stage=j.active_stage.as_ref().ok_or("missing active stage")?;
@@ -514,6 +710,7 @@ impl JobEngine{
   if raw.get("schema_version").and_then(Value::as_u64)!=Some(2){return self.status_value(id);}
   let j=self.read(id)?;let mut s=self.live_status(&j);
   s["artifacts"]=json!(j.artifacts.values().collect::<Vec<_>>());
+  s["required_acceptance"]=json!(j.request.required_acceptance);s["required_acceptance_receipts"]=json!(j.required_acceptance_receipts);
   s["salvaged_pending_review"]=json!(j.pending_review_paths());
   s["round_history"]=json!(j.round_history);
   s["review"]=json!(j.final_review);
@@ -711,13 +908,13 @@ impl JobEngine{
   if state.deliveries.is_none(){
    let mut success_cp=cp.clone();success_cp.items=ok.clone();
    let reports=self.report(&success_cp,&snap.path)?;
-   let snap_copy=snap.clone();let successes=successful.clone();
-   let ds=tokio::task::spawn_blocking(move||staging::collect(&snap_copy,&successes,&ok,true)).await.map_err(|e|e.to_string())??;
+   let ds=self.collect_required(j,&snap,&successful,&ok,true).await?;
    state.deliveries=Some(ds);state.reports=reports.into_iter().map(|mut r|{r.summary=bounded(&r.summary,1800);r}).collect();
    j.works.insert(name.into(),state.clone());self.save(j)?;
   }
   self.ensure_workspace(j,&source).await?;self.check_cancel(j)?;
   let ds=state.deliveries.clone().ok_or("missing preserved deliveries")?;
+  self.verify_delivery_receipts(j,&ds)?;
   let source_copy=source.clone();let artifacts=tokio::task::spawn_blocking(move||staging::publish(&source_copy,&ds)).await.map_err(|e|e.to_string())??;
   for a in artifacts{j.artifacts.insert(a.path.clone(),a);}self.save(j)?;
   let mut repair=failed.clone();repair.id=format!("fix-{}",&model::hash(failed.id.as_bytes())[..16]);
@@ -753,8 +950,8 @@ impl JobEngine{
   }
   let ts:Vec<_>=tasks.iter().filter(|t|ok.iter().any(|i|i.id==t.id)).cloned().collect();
   if ts.len()!=ok.len(){return Err("partial sibling task identity mismatch".into());}
-  let snapshot=snap.clone();let root=j.request.workspace.clone();let items=combined.items;
-  let artifacts=tokio::task::spawn_blocking(move||{let ds=staging::collect(&snapshot,&ts,&items,true)?;staging::publish(&root,&ds)}).await.map_err(|e|e.to_string())??;
+  let ds=self.collect_required(j,snap,&ts,&combined.items,true).await?;self.check_cancel(j)?;self.verify_delivery_receipts(j,&ds)?;
+  let root=j.request.workspace.clone();let artifacts=tokio::task::spawn_blocking(move||staging::publish(&root,&ds)).await.map_err(|e|e.to_string())??;
   let paths:BTreeSet<_>=artifacts.iter().map(|a|a.path.clone()).collect();
   for a in artifacts{j.artifacts.insert(a.path.clone(),a);}
   let stage=j.stages.get_mut(name).ok_or("missing saved partial stage")?;
@@ -770,7 +967,7 @@ impl JobEngine{
    return Ok(self.stage(j,name,&source,specs,self.work_parallel(j,tasks.len())).await?.0)
   }
   let mut state=j.works.get(name).cloned().unwrap_or_default();
-  if state.published{return Ok(state.reports)}
+  if state.published{self.verify_published_required(j,tasks)?;return Ok(state.reports)}
   if let Some(intent)=j.corrections.get(name).cloned(){return self.correct_work(j,name,tasks,state,intent).await}
   if state.snapshot.is_none(){
    self.ensure_workspace(j,&source).await?;
@@ -783,7 +980,7 @@ impl JobEngine{
   let isolate=tasks.len()>1;
   if state.deliveries.is_none(){
    let continuation=name.strip_suffix("-correction1").and_then(|n|j.corrections.get(n)).and_then(|c|c.continuation_url.as_ref().map(|u|(u,&c.failed_task_id)));if continuation.is_some()&&tasks.len()!=1{return Err("conversation continuation requires one exact corrective task".into());}
-   let specs=tasks.iter().map(|t|{let mut v=model::task_json(t,if j.dispatch_policy==1{self.whole_worker_prompt(j,t)}else{format!("Use only the exact copied inputs and output paths in your isolated staging workspace. Original user request:\n{}\nAssigned work:\n{}\nInput paths: {}\nWrite paths: {}",j.request.prompt,t.prompt,t.read_paths.join(", "),t.write_paths.join(", "))},isolate,j.request.task_timeout_sec);if let Some((url,prior))=continuation{v["mode"]=json!("continue");v["continuation_chat_url"]=json!(url);v["continuation_prior_task_id"]=json!(prior);}v}).collect();
+   let specs=tasks.iter().map(|t|->Res<Value>{let mut v=self.task_with_required_acceptance(j,t,if j.dispatch_policy==1{self.whole_worker_prompt(j,t)}else{format!("Use only the exact copied inputs and output paths in your isolated staging workspace. Original user request:\n{}\nAssigned work:\n{}\nInput paths: {}\nWrite paths: {}",j.request.prompt,t.prompt,t.read_paths.join(", "),t.write_paths.join(", "))},isolate)?;if let Some((url,prior))=continuation{v["mode"]=json!("continue");v["continuation_chat_url"]=json!(url);v["continuation_prior_task_id"]=json!(prior);}Ok(v)}).collect::<Res<Vec<_>>>()?;
    let result=self.stage(j,name,&snap.path,specs,self.work_parallel(j,tasks.len())).await;
    let (reports,cp)=match result{
     Ok(v)=>v,
@@ -794,13 +991,13 @@ impl JobEngine{
      return Err(err)
     }
    };
-   let snapshot=snap.clone();let ts=tasks.to_vec();let items=cp.items;
-   let ds=tokio::task::spawn_blocking(move||staging::collect(&snapshot,&ts,&items,isolate)).await.map_err(|e|e.to_string())??;
+   let ds=self.collect_required(j,&snap,tasks,&cp.items,isolate).await?;
    state.reports=reports.into_iter().map(|mut r|{r.summary=bounded(&r.summary,1800);r}).collect();state.deliveries=Some(ds);j.works.insert(name.into(),state.clone());self.save(j)?;
   }
   self.ensure_workspace(j,&source).await?;self.check_cancel(j)?;
   j.status="publishing".into();self.save(j)?;
   let ds=state.deliveries.clone().ok_or("missing verified deliveries")?;
+  self.verify_delivery_receipts(j,&ds)?;
   let artifacts=tokio::task::spawn_blocking(move||staging::publish(&source,&ds)).await.map_err(|e|e.to_string())??;
   for a in artifacts{j.artifacts.insert(a.path.clone(),a);}
   state.published=true;j.works.insert(name.into(),state.clone());self.save(j)?;Ok(state.reports)
@@ -856,7 +1053,7 @@ impl JobEngine{
   Err("review retry exhausted".into())
  }
  async fn run_job(&self,j:&mut Job)->Res<()>{
-  model::validate_prompt_version(j.prompt_version)?;
+  model::validate_prompt_version(j.prompt_version)?;self.verify_required_profile(j)?;
   self.check_cancel(j)?;
   if j.dispatch_policy==1&&j.stages.is_empty()&&std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){
    gemlatch::delegate::prepare_fixed_chat_pool_for_job(self.port,9222,j.request.max_parallel.min(4)).await?;
@@ -869,7 +1066,8 @@ impl JobEngine{
     self.ensure_workspace(j,&root).await?;
     let evidence=bounded(&j.round_history.join("\n"),10000);
     let delivered=bounded(&j.artifacts.keys().cloned().collect::<Vec<_>>().join("\n"),10000);
-    let prompt=format!("{}\n{}\nVERIFIED PREVIOUS ROUNDS:\n{}\nDELIVERED FILES (do not repeat unless fixing):\n{}",model::structured_prompt(if j.dispatch_policy==1{model::WHOLE_TASK_PLANNER}else{model::PLANNER},j.prompt_version)?,j.request.prompt,evidence,delivered);
+    let mut prompt=format!("{}\n{}\nVERIFIED PREVIOUS ROUNDS:\n{}\nDELIVERED FILES (do not repeat unless fixing):\n{}",model::structured_prompt(if j.dispatch_policy==1{model::WHOLE_TASK_PLANNER}else{model::PLANNER},j.prompt_version)?,j.request.prompt,evidence,delivered);
+    if !j.request.required_acceptance.is_empty(){let required:Vec<_>=j.request.required_acceptance.iter().map(|r|(&r.output_path,&r.preset_id)).collect();prompt.push_str(&format!("\nOPERATOR-REQUIRED EXACT OUTPUT ACCEPTANCE (native enforcement; do not omit or substitute): {:?}",required));}
     let mut valid=None;let mut last_error=String::new();
     for attempt in 0..=2 {
       let corrected=if attempt==0{prompt.clone()}else{format!("{prompt}\nPrevious read-only planning report failed structural validation: {}. Reduce the number of complete independent deliverables in the queue or express input directories compactly if size was the problem. Never fragment a single deliverable or drop requirements; use campaign continuation for remaining whole units.",bounded(&last_error,600))};
@@ -882,7 +1080,7 @@ impl JobEngine{
       }else{self.stage(j,&name,&root,vec![model::task_json(&task,corrected,false,j.request.task_timeout_sec)],1).await?.0};
       let proposed=self.parse_structured::<Plan>(j,format_repair::Kind::Plan,&reports[0].summary).await?;
       match if j.dispatch_policy==1{model::validate_whole_plan(proposed,&root)}else{model::validate_plan(proposed,&root)}{
-       Ok(plan)=>{valid=Some(plan);break;},Err(err)=>{last_error=err;}
+       Ok(plan)=>match self.validate_required_plan(j,&plan){Ok(())=>{valid=Some(plan);break;},Err(e)=>{last_error=e;}},Err(err)=>{last_error=err;}
       }
     }
     let plan=valid.ok_or_else(||format!("planning validation failed after bounded replanning: {last_error}"))?;
@@ -902,6 +1100,7 @@ impl JobEngine{
    if !plan.campaign_complete{summary.push_str(&format!("; remaining: {}",plan.continuation));}
    for t in &plan.tasks{summary.push_str(&format!("; verified {}: {}",t.id,t.write_paths.join(", ")))}
    if plan.campaign_complete{
+    self.verify_final_acceptance(j)?;
     self.ensure_workspace(j,&root).await?;
     let prompt=format!("{}\nFINAL CAMPAIGN AUDIT: inspect the user's complete requirements, inventory and actual outputs, not just prior claims. Is EVERY required unit complete?\nREQUEST:\n{}\nPREVIOUS ROUNDS:\n{}\nTHIS ROUND:\n{}\nArtifacts:\n{}",model::structured_prompt(model::REVIEWER,j.prompt_version)?,j.request.prompt,bounded(&j.round_history.join("\n"),10000),bounded(&summary,5000),bounded(&j.artifacts.keys().cloned().collect::<Vec<_>>().join("\n"),12000));
     let task=Task{id:"finalreview".into(),prompt:prompt.clone(),read_paths:vec![],write_paths:vec![],depends_on:vec![],acceptance_note:String::new(),acceptance_presets:vec![],timeout_sec:None};
@@ -910,6 +1109,7 @@ impl JobEngine{
     if !matches!(final_review.verdict.as_str(),"pass"|"revise"|"blocked")||final_review.summary.trim().is_empty(){return Err("invalid final review".into());}
     j.final_review=Some(final_review.clone());self.save(j)?;
     if final_review.verdict=="pass"{
+     self.verify_final_acceptance(j)?;
      if !j.pending_review_paths().is_empty(){return Err("salvaged artifacts still require their independent wave review".into());}
      for expected in &j.request.expected_outputs{if !j.artifacts.contains_key(expected){return Err(format!("required artifact not delivered: {expected}"));}}
      let low=j.request.prompt.to_lowercase();if j.dispatch_policy==0&&low.contains("pdf")&&(low.contains("translate")||low.contains("generate")||low.contains("翻译")||low.contains("生成"))&&!j.artifacts.keys().any(|p|p.to_ascii_lowercase().ends_with(".pdf")){return Err("requested PDF output missing".into());}
@@ -925,7 +1125,7 @@ impl JobEngine{
 }
 fn tool_schema(name:&str,description:&str,properties:Value,required:&[&str])->Value{json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})}
 fn tools()->Vec<Value>{let id=json!({"job_id":{"type":"string"}});vec![
- tool_schema("job_submit","Default: one end-to-end Task per complete deliverable. Gemini Lead identifies independent whole units; native queue refills up to four worker lanes immediately when a unit ends. Workers call MCP directly and own all internal steps. Returns a durable Job ID; independent Lead review and no sent-task replay.",json!({"prompt":{"type":"string"},"workspace":{"type":"string"},"idempotency_key":{"type":"string"},"max_parallel":{"type":"integer","minimum":1,"maximum":4},"max_rounds":{"type":"integer","minimum":1,"maximum":128},"task_timeout_sec":{"type":"integer","minimum":60,"maximum":43200,"default":7200},"expected_outputs":{"type":"array","items":{"type":"string"}}}),&["prompt"]),
+ tool_schema("job_submit","Default: one end-to-end Task per complete deliverable. Gemini Lead identifies independent whole units; native queue refills up to four worker lanes immediately when a unit ends. Workers call MCP directly and own all internal steps. Returns a durable Job ID; independent Lead review and no sent-task replay.",json!({"prompt":{"type":"string"},"workspace":{"type":"string"},"idempotency_key":{"type":"string"},"max_parallel":{"type":"integer","minimum":1,"maximum":4},"max_rounds":{"type":"integer","minimum":1,"maximum":128},"task_timeout_sec":{"type":"integer","minimum":60,"maximum":43200,"default":7200},"expected_outputs":{"type":"array","items":{"type":"string"}},"required_acceptance":{"type":"array","description":"Optional operator-requested exact-output checks only. Existing trusted read_only preset ID, absolute executable, fixed/default arguments. Independently run per output in a private scratch copy; omit unless operator requests a configured preset.","items":{"type":"object","properties":{"output_path":{"type":"string"},"preset_id":{"type":"string"}},"required":["output_path","preset_id"],"additionalProperties":false},"maxItems":64}}),&["prompt"]),
  tool_schema("job_status","Read durable Job progress, revision and child status.",id.clone(),&["job_id"]),
  tool_schema("job_wait","Native event-driven wait; pass last revision, up to 90s.",json!({"job_id":{"type":"string"},"after_revision":{"type":"integer"},"timeout_ms":{"type":"integer","maximum":90000}}),&["job_id"]),
  tool_schema("job_cancel","Cancel exact queued, running or paused Job safely; retain output.",id.clone(),&["job_id"]),
@@ -1074,7 +1274,7 @@ mod tests {
   let tools=AgentTools::new(&root,&allow).unwrap().with_delegate(true).unwrap();
   Arc::new(WorkspaceManager{workspace_lock:Mutex::new(HashMap::new()),current:Arc::new(RwLock::new(Arc::new(tools))),task_tools:Arc::new(RwLock::new(HashMap::new())),switch_lock:tokio::sync::Mutex::new(()),allowlist_path:allow.clone(),key_file_path:temp.join("secret.key"),lead_key_file_path:temp.join("lead.key"),allow_shell_exec:false,enable_delegate:true,ignore_approval_cards:false,enable_web_lead:false,max_global_workers:4,allow_read_image:false,unrestricted_fs:false,protected_paths:vec![allow],cli_read_roots:vec![],allow_broad_read_root:false,no_redact:false,runtime:Some(Arc::new(RuntimeState::open(temp,port).unwrap())),redaction_keys:vec![]})
  }
- fn args(key:&str)->SubmitArgs{SubmitArgs{prompt:"analyze sample".into(),workspace:None,idempotency_key:Some(key.into()),max_parallel:4,max_rounds:4,task_timeout_sec:Some(60),expected_outputs:vec![]}}
+ fn args(key:&str)->SubmitArgs{SubmitArgs{prompt:"analyze sample".into(),workspace:None,idempotency_key:Some(key.into()),max_parallel:4,max_rounds:4,task_timeout_sec:Some(60),expected_outputs:vec![],required_acceptance:vec![]}}
  fn isolated_job_fixture(temp:&Path,port:u16)->(Arc<JobEngine>,Job){
   let manager=manager(temp,port);let runtime=manager.runtime.clone().unwrap();
   let store=gemlatch::runtime_state::make_directory(&runtime.reports().parent().unwrap().join("jobs")).unwrap();
@@ -1083,6 +1283,65 @@ mod tests {
   let j=serde_json::from_value(json!({"schema_version":2,"job_id":"j_00000000000000000009","request":{"prompt":"fixture","workspace":root,"max_parallel":4,"max_rounds":1,"task_timeout_sec":600,"expected_outputs":[]},"status":"executing","dispatch_policy":1,"revision":1,"created_at":1,"updated_at":1})).unwrap();
   (e,j)
  }
+
+ fn acceptance_test_config()->String{
+  #[cfg(windows)] let (program,args)=(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/findstr.exe"),vec!["/L","/C:approved","out.txt"]);
+  #[cfg(not(windows))] let (program,args)=(PathBuf::from("/usr/bin/grep"),vec!["-F","approved","out.txt"]);
+  assert!(program.is_file());
+  format!("max_timeout_ms = 10000\n[presets.artifact_check]\nread_only = true\nprogram = {}\nfixed_args = {}\nallow_extra_args = false\n",
+    serde_json::to_string(&program.to_string_lossy().replace('\\',"/")).unwrap(),serde_json::to_string(&args).unwrap())
+ }
+ #[tokio::test]
+ async fn required_acceptance_pins_operator_receipts_and_actual_artifact_bytes(){
+  use gemlatch::task_bus::{SubmitTaskRequest,AcceptanceRecordInput,AcceptanceCommandResult};
+  let temp=tempfile::tempdir().unwrap();let (e,mut j)=isolated_job_fixture(temp.path(),41989);
+  let root=j.request.workspace.clone();let allow=e.manager.allowlist_path.clone();fs::write(&allow,acceptance_test_config()).unwrap();
+  let declared=vec!["out.txt".into()];
+  let requested=vec![RequiredAcceptanceArg{output_path:"out.txt".into(),preset_id:"artifact_check".into()}];
+  assert!(e.required_rules(&root,&[],&requested,None).is_err());
+  let mut wrong=requested.clone();wrong[0].preset_id="unknown".into();assert!(e.required_rules(&root,&declared,&wrong,None).is_err());
+  fs::write(&allow,acceptance_test_config().replace("read_only = true","read_only = false")).unwrap();assert!(e.required_rules(&root,&declared,&requested,None).is_err());fs::write(&allow,acceptance_test_config()).unwrap();
+  let rules=e.required_rules(&root,&declared,&requested,None).unwrap();assert_eq!(rules.len(),1);
+  let mut submit=args("profile-idempotency");submit.expected_outputs=declared.clone();submit.required_acceptance=requested.clone();let first=e.submit(submit.clone()).unwrap();assert_eq!(e.submit(submit.clone()).unwrap()["job_id"],first["job_id"]);submit.required_acceptance.clear();assert!(e.submit(submit).is_err());
+  j.request.expected_outputs=declared.clone();j.request.required_acceptance=rules.clone();
+  let t:Task=serde_json::from_value(json!({"id":"writer","prompt":"produce","write_paths":["out.txt"]})).unwrap();
+  let spec=e.task_with_required_acceptance(&j,&t,"produce".into(),true).unwrap();assert_eq!(spec["acceptance"],json!(["preset:artifact_check"]));
+  let mut alias=t.clone();alias.write_paths=vec!["OUT.txt".into()];assert!(required_commands(&rules,&alias).is_err());
+  let mut readonly=t.clone();readonly.write_paths.clear();let spec=e.task_with_required_acceptance(&j,&readonly,"inspect".into(),false).unwrap();assert!(spec["acceptance"].is_null());
+  let bus=e.manager.current_tools().task_bus().unwrap();
+  let req:SubmitTaskRequest=serde_json::from_value(json!({"prompt":"test fixture","template":"build","managed":{},"batch_id":"fixture-batch","batch_index":0,"acceptance_commands":["preset:artifact_check"]})).unwrap();
+  let task=bus.submit_task(req).unwrap();
+  let item=BatchCheckpointItem{id:t.id.clone(),task_id:Some(task.task_id.clone()),status:"completed".into(),exit_code:Some(0),send_phase:"sent".into(),..Default::default()};
+  assert!(e.verify_worker_required(&j,std::slice::from_ref(&t),std::slice::from_ref(&item)).is_err());
+  bus.record_acceptance_pass_and_complete(&task.task_id,AcceptanceRecordInput{total_duration_ms:1,results:vec![AcceptanceCommandResult{command:"preset:artifact_check".into(),passed:true,exit_code:Some(0),timed_out:false,duration_ms:1,output_tail:String::new(),verification:None}],summary:"fixture only".into(),changed_files:vec![],verification:None,blockers:vec![],questions:vec![],risk_points:vec![],symbol_summary:None}).unwrap();
+  e.verify_worker_required(&j,std::slice::from_ref(&t),std::slice::from_ref(&item)).unwrap();
+  let source=temp.path().join("delivery");fs::write(&source,b"approved\n").unwrap();
+  let delivery=Delivery{path:"out.txt".into(),source:source.clone(),prior:None,sha256:model::hash(b"approved\n"),bytes:9};
+  assert!(e.verify_delivery_receipts(&j,std::slice::from_ref(&delivery)).is_err());
+  let receipts=native_artifact_acceptance(&root,&allow,std::slice::from_ref(&delivery),&rules,&task.task_id,CancellationToken::new()).await.unwrap();
+  assert_eq!(receipts.len(),1);for(path,preset,receipt)in receipts{j.required_acceptance_receipts.entry(path).or_default().insert(preset,receipt);}
+  e.verify_delivery_receipts(&j,std::slice::from_ref(&delivery)).unwrap();assert!(!root.join("out.txt").exists());
+  j.artifacts.insert("out.txt".into(),Artifact{path:"out.txt".into(),sha256:delivery.sha256.clone(),bytes:delivery.bytes});
+  e.verify_final_acceptance(&j).unwrap();
+  fs::write(&source,b"rejected\n").unwrap();
+  assert!(e.verify_delivery_receipts(&j,std::slice::from_ref(&delivery)).is_err());
+  let bad=Delivery{sha256:model::hash(b"rejected\n"),..delivery};
+  assert!(native_artifact_acceptance(&root,&allow,&[bad],&rules,&task.task_id,CancellationToken::new()).await.is_err());
+  let first=temp.path().join("first");let second=temp.path().join("second");fs::write(&first,b"approved\n").unwrap();fs::write(&second,b"rejected\n").unwrap();
+  let both=vec![Delivery{path:"out.txt".into(),source:first,prior:None,sha256:model::hash(b"approved\n"),bytes:9},Delivery{path:"other.txt".into(),source:second,prior:None,sha256:model::hash(b"rejected\n"),bytes:9}];
+  let mut same=rules.clone();same.push(RequiredAcceptanceRule{output_path:"other.txt".into(),..rules[0].clone()});
+  assert!(native_artifact_acceptance(&root,&allow,&both,&same,&task.task_id,CancellationToken::new()).await.is_err());
+  let stage=staging::snapshot(&root,&root.join(".mcp-trash/required-fixture"),std::slice::from_ref(&t)).unwrap();
+  atomic(&e.path(&j.job_id).unwrap(),&j).unwrap();fs::write(stage.path.join("out.txt"),b"rejected\n").unwrap();
+  assert!(e.collect_required(&mut j,&stage,std::slice::from_ref(&t),std::slice::from_ref(&item),false).await.is_err());assert!(!root.join("out.txt").exists());
+  fs::write(stage.path.join("out.txt"),b"approved\n").unwrap();let verified=e.collect_required(&mut j,&stage,std::slice::from_ref(&t),std::slice::from_ref(&item),false).await.unwrap();assert_eq!(verified.len(),1);e.verify_delivery_receipts(&j,&verified).unwrap();assert!(!root.join("out.txt").exists());
+  fs::write(&allow,acceptance_test_config().replace("approved","different")).unwrap();
+  assert!(e.verify_required_profile(&j).is_err());assert!(e.verify_final_acceptance(&j).is_err());
+  assert_eq!(e.required_rules(&root,&declared,&requested,Some(&j.request)).unwrap(),rules);
+  assert!(e.required_rules(&root,&declared,&[],Some(&j.request)).is_err());
+  assert!(!root.join("out.txt").exists());
+ }
+
  #[tokio::test]
  async fn paused_batch_drains_original_scheduler_before_job_pause_and_refreshes_progress(){
   let temp=tempfile::tempdir().unwrap();let (e,mut j)=isolated_job_fixture(temp.path(),41986);

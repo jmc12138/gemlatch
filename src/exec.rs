@@ -409,6 +409,46 @@ impl AllowlistExecutor {
         })
     }
 
+
+    fn required_preset(&self,name:&str)->Result<(PathBuf,Vec<String>,String),ExecError>{
+        use sha2::{Digest,Sha256};
+        use std::io::Read;
+        self.validate_readonly(name,&[])?;
+        let (preset,args)=self.prepare(name,&[])?;
+        let raw=Path::new(&preset.program);
+        if !raw.is_absolute(){return Err(ExecError::Rejected("required artifact preset must use an absolute trusted executable".into()));}
+        let program=raw.canonicalize()?;
+        if program.starts_with(self.sandbox.root())||!program.is_file(){return Err(ExecError::Rejected("required artifact preset executable must be outside the job workspace".into()));}
+        let mut file=fs::File::open(&program)?;let mut h=Sha256::new();let mut total=0u64;let mut buf=[0u8;128*1024];
+        loop{let n=file.read(&mut buf)?;if n==0{break;}total+=n as u64;if total>512*1024*1024{return Err(ExecError::Rejected("required validator executable exceeds fingerprint budget".into()));}h.update(&buf[..n]);}
+        let executable_sha256=h.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let encoded=serde_json::to_vec(&serde_json::json!({"program":program,"executable_sha256":executable_sha256,"fixed_args":preset.fixed_args,
+            "default_args":preset.default_args,"allow_extra_args":preset.allow_extra_args,"allowed_subcommands":preset.allowed_subcommands,
+            "allowed_arg_pattern":preset.allowed_arg_pattern,"read_only":preset.read_only,"args":args,"timeout_ms":self.max_timeout_ms}))
+            .map_err(|e|ExecError::Rejected(e.to_string()))?;
+        Ok((program,args,crate::read_output::sha256_hex(&encoded)))
+    }
+    pub fn required_preset_fingerprint(&self,name:&str)->Result<String,ExecError>{
+        self.required_preset(name).map(|(_,_,fingerprint)|fingerprint)
+    }
+    pub async fn execute_required_preset(&self,name:&str,fingerprint:&str,cancel:CancellationToken)->Result<String,ExecError>{
+        let (program,args,current)=self.required_preset(name)?;
+        if current!=fingerprint{return Err(ExecError::Rejected("required acceptance preset changed since job admission".into()));}
+        let cwd=self.sandbox.resolve_existing(".")?;
+        let mut command=Command::new(strip_verbatim_prefix(program));
+        command.args(args).current_dir(strip_verbatim_prefix(&cwd)).env_clear().env("LC_ALL","C").env("LANG","C");
+        #[cfg(windows)]
+        for key in ["SystemRoot","WINDIR"]{if let Some(value)=std::env::var_os(key){command.env(key,value);}}
+        let mut result=run_with_capture(command,self.max_timeout_ms,64*1024,CaptureMode::HeadTail,cancel).await?;
+        self.redactor.filter_process(crate::redact::TextKind::Output,&mut result);
+        if result.exit_code!=Some(0)||result.timed_out||result.cancelled{
+            let diagnostic=crate::guard::truncate_utf8(&format!("{} {}",result.stdout,result.stderr),1200,"...");
+            return Err(ExecError::Rejected(format!("required artifact preset {name} failed (exit {:?}, timeout {}, cancelled {}): {diagnostic}",result.exit_code,result.timed_out,result.cancelled)));
+        }
+        if self.required_preset_fingerprint(name)?!=fingerprint{return Err(ExecError::Rejected("required acceptance preset changed during validation".into()));}
+        Ok(crate::read_output::sha256_hex(format!("{}\n{}",result.stdout,result.stderr).as_bytes()))
+    }
+
     pub async fn execute(
         &self,
         name: &str,
