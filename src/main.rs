@@ -25,6 +25,8 @@ mod cli;
 mod managed;
 #[path = "main/jobs.rs"]
 mod jobs;
+#[path = "main/unconfirmed_finish.rs"]
+mod unconfirmed_finish;
 #[path = "main/server.rs"]
 mod server;
 #[cfg(test)]

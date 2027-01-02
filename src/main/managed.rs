@@ -1830,6 +1830,21 @@ fn terminal_lane_evidence_for(manager: &WorkspaceManager, id: &str, unsent_gate:
         "lease_absent":true}))
 }
 
+fn recovered_finish_lane_evidence(manager:&WorkspaceManager,id:&str)->HttpResult<Value>{
+    let runtime=manager.runtime()?;
+    let tools=manager.current_tools();
+    let conflict=||workspace_conflict("recovered finish lane proof incomplete");
+    let bus=tools.task_bus().ok_or_else(conflict)?;
+    let snapshot=bus.get_task(id).map_err(|_|conflict())?;
+    let batch=snapshot.task.batch_id.as_deref().ok_or_else(conflict)?;
+    let cp=runtime.batch_progress(batch).map_err(internal)?.ok_or_else(conflict)?;
+    let item=cp.items.iter().find(|i|i.task_id.as_deref()==Some(id)).ok_or_else(conflict)?;
+    let v=super::unconfirmed_finish::verify(runtime,&cp,item,&snapshot).map_err(workspace_conflict)?;
+    Ok(json!({"task_id":id,"batch_id":batch,"batch_index":item.index,"checkpoint_token":RuntimeState::batch_state_token(&cp),
+        "revision":cp.revision,"target_id":item.target_id,"report_path":v.report_path,"report_sha256":v.report_sha256,
+        "archive_sha256":v.archive_sha256,"raw_sha256":v.raw_sha256,"chat_url":v.report.chat_url}))
+}
+
 pub(super) fn routes() -> Router<LocalAppState> {
     Router::new()
         .route(
@@ -1863,6 +1878,13 @@ pub(super) fn routes() -> Router<LocalAppState> {
             get(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>| async move {
                 let _switch = state.manager.switch_lock.lock().await;
                 terminal_lane_evidence_for(&state.manager,&id,true).map(Json)
+            }),
+        )
+        .route(
+            "/local/tasks/{id}/recovered-finish-lane-evidence",
+            get(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>| async move {
+                let _switch=state.manager.switch_lock.lock().await;
+                recovered_finish_lane_evidence(&state.manager,&id).map(Json)
             }),
         )
         .route(

@@ -910,6 +910,70 @@ async fn restore_retired_unsent_origin(gateway_port:u16,cdp_port:u16,selectors:&
     if !retired_receipt_origin_verified(record,cdp_port,&t.id){return Err("fixed unsent origin restoration not verified".into());}
     Ok(())
 }
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveredFinishLaneEvidence{
+    task_id:String,batch_id:String,batch_index:usize,checkpoint_token:String,revision:u64,target_id:String,
+    report_path:PathBuf,report_sha256:String,archive_sha256:String,raw_sha256:String,chat_url:String
+}
+fn recovered_finish_matches(e:&RecoveredFinishLaneEvidence,r:&Value,pid:&str,chat:&str,target_id:&str)->bool{
+    let valid_hash=|h:&str|h.len()==64&&h.bytes().all(|b|b.is_ascii_hexdigit());
+    e.task_id==pid&&e.target_id==target_id&&fixed_chat_identity(&e.chat_url).as_deref()==Some(chat)&&
+        [e.checkpoint_token.as_str(),e.report_sha256.as_str(),e.archive_sha256.as_str(),e.raw_sha256.as_str()].iter().all(|h|valid_hash(h))&&
+        receipt_matches(r,pid,chat)&&r["target_id"].as_str()==Some(target_id)&&r["status"]=="completed"&&r["exit_code"].as_i64()==Some(0)&&
+        r["exit_reason"]=="completed"&&r["partial_output"]!=true&&r["report_copy_pending_since"].is_null()&&r["report_copy_error"].is_null()&&
+        r["artifact_status"]=="verified"&&r["retained_worktree"].is_null()&&r["preservation_error"].is_null()&&r["action_required"].is_null()&&
+        [r["commit_sha"].as_str(),r["delivery_tree"].as_str()].iter().all(|h|h.is_some_and(|v|v.len()==40&&v.bytes().all(|b|b.is_ascii_hexdigit())))
+}
+fn normal_pending_checkpoint_matches(task:&Value,cp:&Value,report:&Value,pid:&str,target_id:&str)->bool{
+    if task["task_id"].as_str()!=Some(pid)||task["batch_id"].as_str().is_none()||task["batch_id"]!=cp["batch_id"]||
+        task["batch_index"].as_u64().is_none()||report["exit_code"].as_i64().is_none()||report["exit_reason"].as_str().is_none(){return false;}
+    let Some(items)=cp["items"].as_array()else{return false;};
+    let mut hit=items.iter().filter(|i|i["task_id"].as_str()==Some(pid));
+    let Some(i)=hit.next()else{return false;};
+    hit.next().is_none()&&i["index"]==task["batch_index"]&&i["send_phase"]=="sent"&&i["exit_code"]==report["exit_code"]&&
+        i["exit_reason"]==report["exit_reason"]&&(report["status"]!="completed"||i["status"]=="completed")&&(i["target_id"].is_null()||i["target_id"].as_str()==Some(target_id))
+}
+async fn normal_pending_report_authority(gateway_port:u16,v:&Value,pid:&str,target_id:&str)->bool{
+    let Some(batch)=v["task"]["batch_id"].as_str()else{return false;};
+    if crate::runtime_state::validate_batch_id(batch).is_err(){return false;}
+    get_json::<Value>(gateway_port,&format!("/local/batches/{batch}?progress=true"),Duration::from_secs(5)).await
+        .is_ok_and(|cp|normal_pending_checkpoint_matches(&v["task"],&cp,&v["delegate_report"],pid,target_id))
+}
+#[allow(clippy::too_many_arguments)]
+async fn settle_recovered_finish_pending(gateway_port:u16,cdp_port:u16,selectors:&DomSelectors,lane_path:&Path,lane:&mut FixedLane,unique:bool,t:&CdpTarget,p:&PageProbe)->Result<Option<CdpTargetLease>,String>{
+    let (Some(pid),Some(prior_id),Some(chat),Some(prior))=(lane.pending_task_id.as_deref(),lane.last_task_id.as_deref(),lane.chat.as_deref(),lane.receipt.as_ref())else{return Ok(None);};
+    if !unique||!pending_browser_matches(lane,t,p,pid,chat)||!fixed_receipt_verified(prior,prior_id,chat,&t.id,false,true){return Ok(None);}
+    let route=format!("/local/tasks/{pid}/recovered-finish-lane-evidence");
+    let Ok(value)=get_json::<Value>(gateway_port,&route,Duration::from_secs(5)).await else{return Ok(None);};
+    let Ok(e)=serde_json::from_value::<RecoveredFinishLaneEvidence>(value.clone())else{return Ok(None);};
+    if fixed_role(Some(&e.batch_id)).ok()!=Some(lane.role.as_str()){return Ok(None);}
+    let record=FixedReceipt{path:e.report_path.clone(),sha256:e.report_sha256.clone(),retired:None};
+    if !read_receipt(&record).is_ok_and(|r|recovered_finish_matches(&e,&r,pid,chat,&t.id)){return Ok(None);}
+    let origin=managed_tab_origin(cdp_port,&t.id).map_err(|_|"fixed recovery origin unavailable")?;
+    if origin.as_ref().is_some_and(|o|o.cdp_port!=cdp_port||o.target_id!=t.id||o.task_id.as_deref()!=Some(pid)||o.batch_id.as_deref()!=Some(e.batch_id.as_str())){return Ok(None);}
+    let Some(lease)=CdpTargetLease::try_acquire(cdp_port,&t.id,pid,Some(&e.batch_id),300).map_err(|_|"fixed recovery lease unavailable")?else{return Ok(None);};
+    if managed_tab_origin(cdp_port,&t.id).map_err(|_|"fixed recovery origin unavailable")?!=origin{return Ok(None);}
+    let current=list_targets(cdp_port,Duration::from_secs(5)).await.map_err(|_|"fixed recovery target refresh failed")?;
+    let Some(current)=current.iter().find(|c|c.id==t.id&&c.target_type=="page"&&fixed_chat_identity(&c.url).as_deref()==Some(chat))else{return Ok(None);};
+    let latest=fixed_probe(current,selectors).await?;
+    if let Some(block)=fixed_pool_block(&latest){return Err(format!("Gemini pool human action required: {block}"));}
+    if !pending_browser_matches(lane,current,&latest,pid,chat){return Ok(None);}
+    if get_json::<Value>(gateway_port,&route,Duration::from_secs(5)).await.ok().as_ref()!=Some(&value)||
+        managed_tab_origin(cdp_port,&t.id).map_err(|_|"fixed recovery origin unavailable")?!=origin||
+        !read_receipt(&record).is_ok_and(|r|recovered_finish_matches(&e,&r,pid,chat,&t.id))||
+        !fixed_receipt_verified(prior,prior_id,chat,&t.id,false,true){return Ok(None);}
+    save_lane_history(lane_path,"recovered-finishes",pid,&e)?;
+    settle_recovered_receipt(lane,record,&e)?;
+    Ok(Some(lease))
+}
+fn settle_recovered_receipt(lane:&mut FixedLane,record:FixedReceipt,e:&RecoveredFinishLaneEvidence)->Result<(),String>{
+    let (Some(pid),Some(chat),Some(prior),Some(prior_id))=(lane.pending_task_id.as_deref(),lane.chat.as_deref(),lane.receipt.as_ref(),lane.last_task_id.as_deref())else{return Err("fixed recovery binding absent".into());};
+    if record.retired.is_some()||!fixed_receipt_verified(prior,prior_id,chat,&lane.target_id,false,true)||
+        record.path!=e.report_path||record.sha256!=e.report_sha256||
+        !read_receipt(&record).is_ok_and(|r|recovered_finish_matches(e,&r,pid,chat,&lane.target_id)){return Err("fixed recovery receipt changed".into());}
+    lane.last_task_id=Some(pid.to_owned());lane.pending_task_id=None;lane.receipt=Some(record);Ok(())
+}
 fn make_receipt(path:&str,pid:&str,chat:&str)->Result<FixedReceipt,String>{
     let path=fs::canonicalize(path).map_err(|_|"fixed lane report path unavailable")?;
     let b=receipt_bytes(&path)?;
@@ -1167,7 +1231,9 @@ pub async fn prepare_fixed_chat_pool_for_job(gateway_port:u16,cdp_port:u16,requi
             }
             for (idx,t,p) in probes{
                 let unique=terminal_pending_unique(&pool,idx);
-                if let Some(_lease)=retire_terminal_pending(gateway_port,cdp_port,&strict,&path,&mut pool.lanes[idx],unique,t,&p).await?{
+                if let Some(_lease)=settle_recovered_finish_pending(gateway_port,cdp_port,&strict,&path,&mut pool.lanes[idx],unique,t,&p).await?{
+                    save_fixed_lanes(&path,&pool)?;
+                }else if let Some(_lease)=retire_terminal_pending(gateway_port,cdp_port,&strict,&path,&mut pool.lanes[idx],unique,t,&p).await?{
                     save_fixed_lanes(&path,&pool)?;
                 }
                 restore_retired_unsent_origin(gateway_port,cdp_port,&strict,&path,&pool,idx,t,&p).await?;
@@ -1221,7 +1287,11 @@ async fn select_fixed_lane(gateway_port:u16,cdp_port:u16,batch_id:Option<&str>,p
         candidates.sort_by_key(|(_,t,_)|(!preferred.is_some_and(|u|fixed_chat_identity(u).is_some()&&fixed_chat_identity(u)==fixed_chat_identity(&t.url)),!is_specific_gemini_chat_url(&t.url)));
         for (idx,t,probe) in candidates{
             if let Some(pid)=pool.lanes[idx].pending_task_id.clone(){
-                if let Ok(v)=get_json::<Value>(gateway_port,&format!("/local/tasks/{pid}"),Duration::from_secs(5)).await{
+                let unique=terminal_pending_unique(&pool,idx);
+                if allow_retired&&let Some(_lease)=settle_recovered_finish_pending(gateway_port,cdp_port,&strict,&path,&mut pool.lanes[idx],unique,&t,&probe).await?{
+                    save_fixed_lanes(&path,&pool)?;
+                }else if let Ok(v)=get_json::<Value>(gateway_port,&format!("/local/tasks/{pid}"),Duration::from_secs(5)).await
+                    && normal_pending_report_authority(gateway_port,&v,&pid,&t.id).await{
                     let report=&v["delegate_report"];
                     if v["task"]["task_id"].as_str()==Some(pid.as_str())&&report["task_id"].as_str()==Some(pid.as_str())&&report["report_copy_pending_since"].is_null(){
                         if let Some(chat)=fixed_chat_identity(&t.url){
@@ -1313,6 +1383,22 @@ mod fixed_lane_tests{
             let mut record=FixedReceipt{path,sha256:hash,retired:Some(RetiredProof{evidence,chat:chat.into(),target_id:target.into(),origin_confirmed:true,adopted_compound:false,prior_task_id:prior_id.into(),prior_path:prior.path.clone(),prior_sha256:prior.sha256.clone()})};
             assert!(fixed_receipt_verified(&record,pid,chat,target,false,true));
             if code==12 {
+                let new_id="t_00000000000000000000000000000003";
+                let recovered_path=d.path().join("recovered.json");
+                let recovered_doc=json!({"task_id":new_id,"chat_url":chat,"target_id":target,"send_phase":"sent","status":"completed","exit_code":0,"exit_reason":"completed","artifact_status":"verified","commit_sha":"a".repeat(40),"delivery_tree":"b".repeat(40)});
+                fs::write(&recovered_path,serde_json::to_vec(&recovered_doc).unwrap()).unwrap();
+                let recovered_record=make_receipt(recovered_path.to_str().unwrap(),new_id,chat).unwrap();
+                let mut e=RecoveredFinishLaneEvidence{task_id:new_id.into(),target_id:target.into(),chat_url:chat.into(),report_path:recovered_record.path.clone(),report_sha256:recovered_record.sha256.clone(),archive_sha256:"a".repeat(64),raw_sha256:"b".repeat(64),checkpoint_token:"c".repeat(64),batch_id:"new-batch".into(),batch_index:0,revision:17};
+                let task=json!({"task_id":new_id,"batch_id":"new-batch","batch_index":0});
+                let mut cp=json!({"batch_id":"new-batch","items":[{"task_id":new_id,"index":0,"send_phase":"sent","exit_code":10,"exit_reason":"gateway_unreachable","target_id":target,"status":"gateway_unreachable"}]});
+                assert!(!normal_pending_checkpoint_matches(&task,&cp,&recovered_doc,new_id,target));
+                cp["items"][0]["exit_code"]=json!(0);cp["items"][0]["exit_reason"]=json!("completed");cp["items"][0]["status"]=json!("completed");
+                assert!(normal_pending_checkpoint_matches(&task,&cp,&recovered_doc,new_id,target));
+                let mut lane=FixedLane{role:"worker".into(),target_id:target.into(),chat:Some(chat.into()),last_task_id:Some(pid.into()),receipt:Some(record.clone()),pending_task_id:Some(new_id.into()),opening:false};
+                e.target_id="different".into();assert!(settle_recovered_receipt(&mut lane,recovered_record.clone(),&e).is_err());e.target_id=target.into();
+                e.archive_sha256="invalid".into();assert!(settle_recovered_receipt(&mut lane,recovered_record.clone(),&e).is_err());e.archive_sha256="a".repeat(64);
+                assert!(settle_recovered_receipt(&mut lane,recovered_record,&e).is_ok());
+                assert_eq!(lane.last_task_id.as_deref(),Some(new_id));assert!(lane.pending_task_id.is_none());assert!(lane.receipt.unwrap().retired.is_none());
                 for phase in [Value::Null,json!("not_sent"),json!("sending"),json!("send_state_unknown")] {
                     let mut bad=original.clone();bad["send_phase"]=phase;
                     assert!(!terminal_evidence_matches(&record.retired.as_ref().unwrap().evidence,&bad,chat,target));
