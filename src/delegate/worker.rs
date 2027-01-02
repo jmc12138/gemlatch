@@ -156,7 +156,7 @@ fn transient(error: &LocalHttpError) -> bool {
     )
 }
 
-async fn refresh_worker(port: u16, id: &str) -> Result<(), DelegateError> {
+async fn refresh_worker_raw(port: u16, id: &str) -> Result<(), LocalHttpError> {
     let path = format!("/local/tasks/{id}/worker");
     let body = json!({"pid":std::process::id()});
     let mut result = post_json::<Value>(port, &path, &body, HEARTBEAT_REQUEST_TIMEOUT).await;
@@ -167,29 +167,38 @@ async fn refresh_worker(port: u16, id: &str) -> Result<(), DelegateError> {
         tokio::time::sleep(Duration::from_millis(delay)).await;
         result = post_json(port, &path, &body, HEARTBEAT_REQUEST_TIMEOUT).await;
     }
-    result
-        .map(drop)
-        .map_err(|e| classify_http_error(&e, "managed worker heartbeat"))
+    result.map(drop)
 }
-
+async fn refresh_worker(port:u16,id:&str)->Result<(),DelegateError>{
+    refresh_worker_raw(port,id).await.map_err(|e|classify_http_error(&e,"managed worker heartbeat"))
+}
+fn active_progress_grace(env:&TaskEnvelope,id:&str,previous_calls:u64,used:bool,now:u64)->bool{
+    !used&&env.task.task_id==id&&!env.task.status.is_terminal()&&env.mcp_heartbeat.completed_calls>previous_calls&&
+        crate::runtime_state::recent_worker_business_progress(&env.mcp_heartbeat,now)
+}
 async fn monitor_worker(port: u16, id: &str) -> DelegateError {
+    let path=format!("/local/tasks/{id}");
+    let mut previous_calls=0;
+    let mut grace_used=false;
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        if let Err(error) = refresh_worker(port, id).await {
-            return error;
+        if let Err(error)=refresh_worker_raw(port,id).await{
+            if transient(&error)
+                && let Ok(env)=get_json::<TaskEnvelope>(port,&path,Duration::from_secs(3)).await
+                && active_progress_grace(&env,id,previous_calls,grace_used,crate::runtime_state::unix_now()){
+                previous_calls=env.mcp_heartbeat.completed_calls;
+                grace_used=true;
+                continue;
+            }
+            return classify_http_error(&error,"managed worker heartbeat");
         }
-        if let Ok(env) =
-            get_json::<TaskEnvelope>(port, &format!("/local/tasks/{id}"), Duration::from_secs(3))
-                .await
-            && matches!(
-                env.task.status,
-                TaskStatus::Cancelled | TaskStatus::TimedOut
-            )
-        {
-            return DelegateError::new(
-                DelegateErrorKind::LocalError,
-                "managed worker cancelled by gateway",
-            );
+        grace_used=false;
+        if let Ok(env)=get_json::<TaskEnvelope>(port,&path,Duration::from_secs(3)).await
+            && env.task.task_id==id{
+            previous_calls=env.mcp_heartbeat.completed_calls;
+            if matches!(env.task.status,TaskStatus::Cancelled|TaskStatus::TimedOut){
+                return DelegateError::new(DelegateErrorKind::LocalError,"managed worker cancelled by gateway");
+            }
         }
     }
 }
@@ -445,6 +454,30 @@ mod failure_report_tests {
         assert_eq!(requests + backoff, Duration::from_millis(43250));
         assert!(requests + backoff + Duration::from_secs(8)
             < Duration::from_secs(crate::runtime_state::WORKER_HEARTBEAT_GRACE_SEC));
+    }
+
+    #[test]
+    fn heartbeat_progress_grace_is_bounded_and_rejects_cancelled_or_unproven_progress() {
+        let d=tempfile::tempdir().unwrap();let bus=crate::task_bus::TaskBus::load(d.path()).unwrap();
+        let req=serde_json::from_value(json!({"prompt":"heartbeat fixture"})).unwrap();
+        let task=bus.submit_task(req).unwrap();let id=&task.task_id;
+        bus.claim_pending_task(Some(id)).unwrap();
+        assert_eq!(bus.on_tool_start("inspect_pdf").as_ref(),Some(id));
+        bus.on_tool_finish("inspect_pdf",true,1);
+        let snapshot=bus.get_task(id).unwrap();
+        let mut env=TaskEnvelope{task:snapshot.task,mcp_heartbeat:snapshot.mcp_heartbeat,seq:snapshot.seq,delegate_report:None,ledger_summary:None};
+        let now=crate::runtime_state::unix_now();
+        assert!(active_progress_grace(&env,id,0,false,now));
+        assert!(!active_progress_grace(&env,id,env.mcp_heartbeat.completed_calls,false,now));
+        assert!(!active_progress_grace(&env,id,0,true,now));
+        assert!(!active_progress_grace(&env,"wrong",0,false,now));
+        assert!(!active_progress_grace(&env,id,0,false,now+crate::runtime_state::WORKER_RECENT_BUSINESS_PROGRESS_SEC+1));
+        env.task.status=TaskStatus::Cancelled;assert!(!active_progress_grace(&env,id,0,false,now));
+        env.task.status=TaskStatus::Running;
+        env.mcp_heartbeat.recent_tools.iter_mut().for_each(|trace|trace.ok=false);
+        assert!(!active_progress_grace(&env,id,0,false,now));
+        env.mcp_heartbeat.recent_tools.iter_mut().for_each(|trace|{trace.ok=true;trace.tool="get_pending_task".into();});
+        assert!(!active_progress_grace(&env,id,0,false,now));
     }
 
     #[test]

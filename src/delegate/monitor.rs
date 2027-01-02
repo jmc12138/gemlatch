@@ -180,6 +180,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bridge_runtime_evaluate_timeout_retries_only_same_target_observation() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request,Response};
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("ws://{}/devtools/page/original",listener.local_addr().unwrap());
+        let server=tokio::spawn(async move{
+            for first in [true,false]{
+                let (stream,_)=listener.accept().await.unwrap();
+                let mut ws=tokio_tungstenite::accept_hdr_async(stream,|request:&Request,response:Response|{
+                    assert_eq!(request.uri().path(),"/devtools/page/original");
+                    Ok(response)
+                }).await.unwrap();
+                let Message::Text(frame)=ws.next().await.unwrap().unwrap()else{panic!("expected CDP observation");};
+                let request:Value=serde_json::from_str(&frame).unwrap();
+                assert_eq!(request["method"],"Runtime.evaluate");
+                let response=if first{
+                    json!({"id":request["id"],"error":{"code":-32000,"message":"Upstream CDP timeout: Runtime.evaluate"}})
+                }else{
+                    json!({"id":request["id"],"result":{"result":{"value":PageProbe{url:"https://gemini.google.com/app/original".into(),approval_card_visible:true,..Default::default()}}}})
+                };
+                ws.send(Message::Text(response.to_string().into())).await.unwrap();
+            }
+        });
+        let mut client=CdpClient::connect(&url,INITIAL_TIMEOUT).await.unwrap();
+        let observed=observe_page(&mut client,&DomSelectors::default()).await.unwrap();
+        assert!(observed.recovered);
+        assert_eq!(observed.value.url,"https://gemini.google.com/app/original");
+        assert!(observed.value.approval_card_visible);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn bridge_timeout_classifier_does_not_retry_other_protocol_failures() {
+        let error=|code,message:&str| CdpError::Protocol(json!({"code":code,"message":message}).to_string());
+        assert!(error(-32000,"Upstream CDP timeout: Runtime.evaluate").is_connection_fault());
+        for (code,message) in [(-32000,"generic protocol error"),(-32000,"Upstream CDP timeout: Input.dispatchMouseEvent"),
+            (-32000,"Upstream CDP timeout: Runtime.evaluate execution rejected"),(-32001,"Upstream CDP timeout: Runtime.evaluate")]{
+            assert!(!error(code,message).is_connection_fault());
+        }
+        assert!(!CdpError::Protocol("Upstream CDP timeout: Runtime.evaluate".into()).is_connection_fault());
+    }
+
+    #[tokio::test]
     async fn stalled_cdp_observation_stops_after_three_reconnects() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(

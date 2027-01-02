@@ -35,6 +35,7 @@ mod inspect_pdf;
 mod tests;
 
 pub use args::*;
+pub use inspect_pdf::validate_pdf_artifact;
 pub(crate) use helpers::{reject_reserved, reject_reserved_with_mode};
 pub const TOOL_RESPONSE_BYTES: usize = 96 * 1024;
 const MUTATION_RESPONSE_BYTES: usize = 32 * 1024;

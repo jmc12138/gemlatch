@@ -86,37 +86,58 @@ fn checked_pages(info: &str) -> ToolResult<u32> {
     Ok(n)
 }
 
+
+fn capture_pdf(root:&Path,path:&Path,cancel:&CancellationToken)->ToolResult<(tempfile::TempDir,PathBuf,u64,String)>{
+    use sha2::{Digest,Sha256};
+    let mut file=File::open(path)?;
+    let meta=file.metadata()?;
+    if !meta.is_file()||meta.len()>MAX_PDF{return Err(problem("PDF must be a regular file no larger than 512 MiB"));}
+    let mut head=[0u8;5];file.read_exact(&mut head)?;
+    if &head!=b"%PDF-"{return Err(problem("not a valid PDF header"));}
+    let temp_base=std::env::temp_dir().canonicalize()?;
+    if temp_base.starts_with(root){return Err(problem("PDF parser scratch directory is within the workspace"));}
+    let temp=tempfile::tempdir_in(&temp_base)?;
+    let cwd=crate::sandbox::strip_verbatim_prefix(temp.path().canonicalize()?);
+    let mut copy=File::create(temp.path().join("input.pdf"))?;
+    copy.write_all(&head)?;
+    let mut hash=Sha256::new();hash.update(head);
+    let mut total=5u64;let mut buf=vec![0u8;128*1024];
+    loop{
+        if cancel.is_cancelled(){return Err(problem("execution was cancelled"));}
+        let n=file.read(&mut buf)?;if n==0{break;}total+=n as u64;
+        if total>MAX_PDF{return Err(problem("PDF input exceeded size limit while reading"));}
+        copy.write_all(&buf[..n])?;hash.update(&buf[..n]);
+    }
+    drop(copy);
+    if total!=meta.len()||file.metadata()?.len()!=total{return Err(problem("PDF changed while reading"));}
+    Ok((temp,cwd,total,hash.finalize().iter().map(|b|format!("{b:02x}")).collect()))
+}
+
+pub fn validate_pdf_artifact(root:&Path,path:&Path)->Result<String,String>{
+    // This synchronous validator is called from both ordinary and async gateway code.
+    // Isolate the runtime so the shared supervised process runner is always used.
+    std::thread::scope(|scope|scope.spawn(||->ToolResult<String>{
+        let root=root.canonicalize()?;
+        if !std::fs::symlink_metadata(path)?.file_type().is_file(){return Err(problem("PDF artifact is not a regular file"));}
+        let path=path.canonicalize()?;
+        if !path.starts_with(&root){return Err(problem("PDF artifact is outside workspace"));}
+        let cancel=CancellationToken::new();
+        let (_temp,cwd,_,hash)=capture_pdf(&root,&path,&cancel)?;
+        let input=cwd.join("input.pdf");let input=input.to_str().ok_or_else(||problem("PDF scratch path is not Unicode"))?;
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let info=runtime.block_on(run_pdf(&root,&cwd,"pdfinfo",&[input],32*1024,cancel))?;
+        checked_pages(&info)?;
+        Ok(hash)
+    }).join()).map_err(|_|"PDF artifact validator worker failed".to_owned())?.map_err(|e|e.to_string())
+}
+
 impl AgentTools {
     pub(super) async fn inspect_pdf_inner(&self,args: InspectPdfArgs,cancel: CancellationToken) -> ToolResult<Vec<ContentBlock>> {
         let (first,last) = args.range()?;
         if args.mode == PdfMode::Page && !self.allow_read_image() { return Err(problem("PDF page preview requires read_image enabled")); }
         if cancel.is_cancelled() { return Err(problem("execution was cancelled")); }
         let resolved = self.resolve_read_path(&args.path)?;
-        let mut file = File::open(&resolved.path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() > MAX_PDF { return Err(problem("PDF must be a regular file no larger than 512 MiB")); }
-        let mut head = [0u8;5];
-        file.read_exact(&mut head)?;
-        if &head != b"%PDF-" { return Err(problem("not a valid PDF header")); }
-        let temp_base = std::env::temp_dir().canonicalize()?;
-        if temp_base.starts_with(self.root()) { return Err(problem("PDF parser scratch directory is within the workspace")); }
-        let temp = tempfile::tempdir_in(&temp_base)?;
-        let temp_path = temp.path().canonicalize()?;
-        let cwd = crate::sandbox::strip_verbatim_prefix(&temp_path);
-        let mut copy = File::create(temp.path().join("input.pdf"))?;
-        copy.write_all(&head)?;
-        let mut total = 5u64;
-        let mut buf = vec![0u8;128*1024];
-        loop {
-            if cancel.is_cancelled() { return Err(problem("execution was cancelled")); }
-            let n=file.read(&mut buf)?;
-            if n==0 { break; }
-            total += n as u64;
-            if total > MAX_PDF { return Err(problem("PDF input exceeded size limit while reading")); }
-            copy.write_all(&buf[..n])?;
-        }
-        drop(copy);
-        if total != meta.len() || file.metadata()?.len() != total { return Err(problem("PDF changed while reading")); }
+        let (temp,cwd,total,_)=capture_pdf(self.root(),&resolved.path,&cancel)?;
         let input = cwd.join("input.pdf");
         let input = input.to_str().ok_or_else(|| problem("PDF scratch path is not Unicode"))?;
         let info = run_pdf(self.root(),&cwd,"pdfinfo",&[input],32*1024,cancel.clone()).await?;
@@ -165,6 +186,21 @@ mod tests {
         assert!(checked_pages("Pages: 2\nPages: 2\n").is_err());
         assert!(checked_pages("Pages: 2\nEncrypted: yes\n").is_err());
         assert!(serde_json::from_value::<InspectPdfArgs>(serde_json::json!({"path":"a.pdf","mode":"page","command":"cmd"})).is_err());
+    }
+    #[test]
+    fn artifact_validation_uses_same_bounded_parser_and_exact_snapshot_hash(){
+        use sha2::{Digest,Sha256};
+        let d=tempfile::tempdir().unwrap();let root=d.path().join("root");std::fs::create_dir(&root).unwrap();
+        let pdf=test_pdf();let p=root.join("-actual.pdf");std::fs::write(&p,&pdf).unwrap();
+        let outside=d.path().join("outside.pdf");std::fs::write(&outside,&pdf).unwrap();
+        assert!(validate_pdf_artifact(&root,&outside).is_err());
+        let invalid=root.join("invalid.pdf");std::fs::write(&invalid,b"not a PDF").unwrap();
+        assert!(validate_pdf_artifact(&root,&invalid).is_err());
+        if pdf_program(&root,"pdfinfo").is_ok(){
+            let expected=Sha256::digest(&pdf).iter().map(|b|format!("{b:02x}")).collect::<String>();
+            assert_eq!(validate_pdf_artifact(&root,&p).unwrap(),expected);
+            assert_eq!(std::fs::read(&p).unwrap(),pdf);
+        }
     }
     fn test_pdf() -> Vec<u8> {
         let text="BT /F1 18 Tf 20 100 Td (Independent PDF evidence) Tj ET\n";

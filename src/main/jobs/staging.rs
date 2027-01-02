@@ -31,7 +31,7 @@ fn git(root:&Path,args:&[&str])->Res<Vec<u8>>{
 fn text(root:&Path,args:&[&str])->Res<String>{String::from_utf8(git(root,args)?).map(|v|v.trim().to_owned()).map_err(|e|e.to_string())}
 fn protected_tree_component(name:&str)->bool{
     let lower=name.to_ascii_lowercase();
-    matches!(lower.as_str(),".git"|".mcp-trash"|".runtime"|".ssh"|".aws"|".cache"|".venv"|"node_modules"|"target"|"__pycache__"|"secret.key"|"lead.key"|"allowlist.toml"|"current-mcp-url.txt"|"current-lead-mcp-url.txt")||lower==".env"||lower.starts_with(".env.")
+    matches!(lower.as_str(),".git"|".mcp-trash"|".runtime"|".ssh"|".aws"|".cache"|".venv"|"node_modules"|"target"|"__pycache__"|"secret.key"|"lead.key"|"allowlist.toml"|"current-mcp-url.txt"|"current-lead-mcp-url.txt")||gemlatch::sandbox::is_sensitive_filename(Path::new(name))
 }
 fn validate_protected_scope(relative:&str)->Res<()>{
     let rel=model::rel(relative)?;
@@ -223,6 +223,16 @@ pub(super) fn publish(root:&Path,files:&[Delivery])->Res<Vec<Artifact>>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn staging_uses_shared_sensitive_filename_policy(){
+    let d=tempfile::tempdir().unwrap();let root=fs::canonicalize(d.path()).unwrap();fs::create_dir(root.join("docs")).unwrap();
+    for name in ["id_rsa","identity.pem","private.key",".netrc",".git-credentials",".environment","id_ed25519.pub","bundle.p12"]{
+        fs::write(root.join("docs").join(name),b"synthetic").unwrap();
+        let p=format!("docs/{name}");let mut out=BTreeSet::new();assert!(expand_input_tree(&root,&p,&mut out).is_err(),"{p}");
+        let mut t=task();t.read_paths.clear();t.write_paths=vec![p];assert!(snapshot(&root,&root.join("rejected"),&[t]).is_err());assert!(!root.join("rejected").exists());
+    }
+    fs::write(root.join("docs/thesis.pdf"),b"ordinary synthetic file").unwrap();
+    let mut out=BTreeSet::new();expand_input_tree(&root,"docs",&mut out).unwrap();assert_eq!(out,BTreeSet::from(["docs/thesis.pdf".to_owned()]));
+ }
  #[test]fn explicitly_rooted_protected_inputs_rejected(){let dir=tempfile::tempdir().unwrap();let canonical=fs::canonicalize(dir.path()).unwrap();let root=canonical.as_path();fs::create_dir_all(root.join("project/.aws")).unwrap();fs::write(root.join("project/.aws/ordinary"),"synthetic").unwrap();fs::write(root.join("project/.env"),"synthetic").unwrap();let mut out=BTreeSet::new();assert!(expand_input_tree(root,"project/.aws",&mut out).is_err());assert!(expand_input_tree(root,"project/.aws/ordinary",&mut out).is_err());assert!(expand_input_tree(root,"project/.env",&mut out).is_err());assert!(expand_input_tree(root,"project",&mut out).is_ok());assert!(out.is_empty());}
  #[test]fn existing_protected_output_cannot_enter_snapshot(){
     let d=tempfile::tempdir().unwrap();let root=fs::canonicalize(d.path()).unwrap();

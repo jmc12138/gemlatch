@@ -45,6 +45,9 @@ impl CdpError {
                 Self::Protocol(detail)
                     if detail.contains("Cannot find default execution context")
                         || detail.contains("Execution context was destroyed")
+                        || serde_json::from_str::<Value>(detail).is_ok_and(|error|
+                            error["code"].as_i64()==Some(-32000)
+                            && error["message"].as_str()==Some("Upstream CDP timeout: Runtime.evaluate"))
             )
     }
 }

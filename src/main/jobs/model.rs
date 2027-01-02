@@ -250,6 +250,7 @@ pub(super) fn artifact(root:&Path,path:&str)->Res<Artifact>{
     let f=target(root,path)?;
     let m=fs::metadata(&f).map_err(|e|e.to_string())?;
     if !m.is_file(){return Err(format!("missing output {path}"))}
+    if m.len()>MAX_FILE_BYTES{return Err("artifact exceeds 512 MiB".into());}
     if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")){
         let mut reader=fs::File::open(&f).map_err(|e|e.to_string())?;
         let mut head=[0u8;5];reader.read_exact(&mut head).map_err(|_|"invalid PDF header".to_string())?;
@@ -257,18 +258,10 @@ pub(super) fn artifact(root:&Path,path:&str)->Res<Artifact>{
         let tail_len=m.len().min(4096);reader.seek(SeekFrom::End(-(tail_len as i64))).map_err(|e|e.to_string())?;
         let mut tail=vec![];reader.read_to_end(&mut tail).map_err(|e|e.to_string())?;
         if !tail.windows(5).any(|w|w==b"%%EOF"){return Err(format!("PDF EOF missing: {path}"));}
-        let mut output=tempfile::tempfile().map_err(|e|e.to_string())?;
-        let mut cmd=std::process::Command::new("pdfinfo");
-        cmd.arg(gemlatch::sandbox::strip_verbatim_prefix(&f)).stdout(output.try_clone().map_err(|e|e.to_string())?).stderr(std::process::Stdio::null());
-        #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
-        let mut child=cmd.spawn().map_err(|_|"PDF parser pdfinfo not available; cannot certify PDF output".to_string())?;
-        let start=std::time::Instant::now();let status=loop{
-          if let Some(st)=child.try_wait().map_err(|e|e.to_string())?{break st;}
-          if start.elapsed()>std::time::Duration::from_secs(20){let _=child.kill();let _=child.wait();return Err("PDF parser timed out".into());}
-          std::thread::sleep(std::time::Duration::from_millis(50));
-        };
-        output.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;let mut bytes=vec![];output.take(65536).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
-        if !status.success()||!String::from_utf8_lossy(&bytes).lines().any(|l|l.starts_with("Pages:")&&l.split(':').nth(1).and_then(|v|v.trim().parse::<u64>().ok()).is_some_and(|n|n>0)) {return Err(format!("PDF parser rejected {path}"));}
+        let verified=gemlatch::tools::validate_pdf_artifact(root,&f)?;
+        let actual=hash_file(&f)?;
+        if actual!=verified||fs::metadata(&f).map_err(|e|e.to_string())?.len()!=m.len(){return Err(format!("PDF changed during validation: {path}"));}
+        return Ok(Artifact{path:path.into(),sha256:actual,bytes:m.len()});
     }
     Ok(Artifact{path:path.into(),sha256:hash_file(&f)?,bytes:m.len()})
 }

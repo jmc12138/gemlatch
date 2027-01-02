@@ -748,11 +748,11 @@ fn settled_receipt(r:&Value,exact_correction:bool)->bool{
 }
 fn terminal_evidence_matches(e:&TerminalEvidence,r:&Value,chat:&str,target_id:&str)->bool{
     e.lease_absent && e.checkpoint_token.len()==64&&e.checkpoint_token.bytes().all(|b|b.is_ascii_hexdigit()) && matches!((e.status.as_str(),e.exit_code,e.exit_reason.as_str()),
-        ("completed",0,"completed")|("timed_out",5,"timed_out")|("failed",10,"gateway_unreachable"))
+        ("completed",0,"completed")|("timed_out",5,"timed_out")|("failed",10,"gateway_unreachable")|("failed",12,"cdp_unavailable"))
         && r["task_id"]==e.task_id && r["status"]==e.status && r["exit_code"].as_i64()==Some(i64::from(e.exit_code))
         && r["exit_reason"]==e.exit_reason && r["action_required"].is_null() && r["report_copy_pending_since"].is_null()
         && r["report_copy_error"].is_null() && r["retained_worktree"].is_null()
-        && (r["send_phase"].is_null()||r["send_phase"]=="sent")
+        && (r["send_phase"]=="sent"||(e.exit_code!=12&&r["send_phase"].is_null()))
         && (r["chat_url"].is_null()||r["chat_url"].as_str().and_then(fixed_chat_identity).as_deref()==Some(chat))
         && (r["target_id"].is_null()||r["target_id"].as_str()==Some(target_id))
         && e.target_id.as_deref().is_none_or(|id|id==target_id)
@@ -1303,8 +1303,8 @@ mod fixed_lane_tests{
         fs::write(&prior_path,serde_json::to_vec(&prior_doc).unwrap()).unwrap();
         let prior=make_receipt(prior_path.to_str().unwrap(),prior_id,chat).unwrap();
         let report_path=d.path().join("failure.json");
-        for (status,code,reason) in [("completed",0,"completed"),("timed_out",5,"timed_out"),("failed",10,"gateway_unreachable")] {
-            let original=json!({"task_id":pid,"status":status,"exit_code":code,"exit_reason":reason});
+        for (status,code,reason) in [("completed",0,"completed"),("timed_out",5,"timed_out"),("failed",10,"gateway_unreachable"),("failed",12,"cdp_unavailable")] {
+            let original=json!({"task_id":pid,"status":status,"exit_code":code,"exit_reason":reason,"send_phase":(code==12).then_some("sent")});
             let bytes=serde_json::to_vec(&original).unwrap();
             fs::write(&report_path,&bytes).unwrap();
             let path=fs::canonicalize(&report_path).unwrap();
@@ -1312,6 +1312,12 @@ mod fixed_lane_tests{
             let evidence=TerminalEvidence{task_id:pid.into(),batch_id:"j_0123456789abcdef0123-c0-w0".into(),revision:13,checkpoint_token:"1".repeat(64),batch_index:0,status:status.into(),exit_code:code,exit_reason:reason.into(),target_id:None,report_path:path.clone(),report_sha256:hash.clone(),lease_absent:true};
             let mut record=FixedReceipt{path,sha256:hash,retired:Some(RetiredProof{evidence,chat:chat.into(),target_id:target.into(),origin_confirmed:true,adopted_compound:false,prior_task_id:prior_id.into(),prior_path:prior.path.clone(),prior_sha256:prior.sha256.clone()})};
             assert!(fixed_receipt_verified(&record,pid,chat,target,false,true));
+            if code==12 {
+                for phase in [Value::Null,json!("not_sent"),json!("sending"),json!("send_state_unknown")] {
+                    let mut bad=original.clone();bad["send_phase"]=phase;
+                    assert!(!terminal_evidence_matches(&record.retired.as_ref().unwrap().evidence,&bad,chat,target));
+                }
+            }
             assert_eq!(fixed_prior_session_fields(&record,&original,chat,target),(Some("task".into()),Some("Neon".into())));
             let present=json!({"ui_mode":"chat","web_model":"Carbon"});
             assert_eq!(fixed_prior_session_fields(&record,&present,chat,target),(Some("chat".into()),Some("Carbon".into())));

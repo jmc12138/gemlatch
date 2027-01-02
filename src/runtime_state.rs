@@ -14,6 +14,16 @@ const LEASE: &str = "isolation_lease.json";
 const COOLDOWNS: &str = "model_cooldowns.json";
 pub const DEFAULT_RETRY_AFTER_SEC: u64 = 600;
 pub const WORKER_HEARTBEAT_GRACE_SEC: u64 = 60;
+pub const WORKER_HEARTBEAT_PROGRESS_EXTENSION_SEC: u64 = 60;
+pub const WORKER_RECENT_BUSINESS_PROGRESS_SEC: u64 = 30;
+
+pub fn recent_worker_business_progress(heartbeat:&crate::task_bus::McpHeartbeat,now:u64)->bool{
+    let epoch=DateTime::parse_from_rfc3339("1970-01-01T00:00:00Z").expect("valid epoch");
+    heartbeat.completed_calls>0&&heartbeat.first_successful_business_tool_at.is_some()&&
+        heartbeat.recent_tools.iter().any(|trace|trace.ok&&!matches!(trace.tool.as_str(),"get_pending_task"|"report_task_done")&&
+            DateTime::parse_from_rfc3339(&trace.timestamp).ok().and_then(|ts|ts.signed_duration_since(epoch).to_std().ok()).map(|d|d.as_secs())
+                .is_some_and(|ts|ts<=now&&now-ts<=WORKER_RECENT_BUSINESS_PROGRESS_SEC))
+}
 pub const BATCH_CHECKPOINT_SCHEMA_VERSION: u32 = 2;
 const IDEMPOTENCY_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 const BATCH_CHANGE_LOG_ENTRIES: usize = 128;
@@ -323,6 +333,7 @@ pub struct RuntimeState {
     pub batch_update: tokio::sync::Mutex<()>,
     batch_changed: tokio::sync::watch::Sender<u64>,
     cooldown_lock: Mutex<()>,
+    worker_state_lock:Mutex<()>,
 }
 
 impl RuntimeState {
@@ -352,7 +363,12 @@ impl RuntimeState {
             batch_update: tokio::sync::Mutex::new(()),
             batch_changed: tokio::sync::watch::channel(0).0,
             cooldown_lock: Mutex::new(()),
+            worker_state_lock:Mutex::new(()),
         })
+    }
+
+    pub fn lock_worker_state(&self)->std::sync::MutexGuard<'_,()>{
+        self.worker_state_lock.lock().unwrap_or_else(|e|e.into_inner())
     }
 
     #[doc = " Retain all recovery artifacts until explicit operator cleanup. Refuse new"]
