@@ -320,6 +320,63 @@ impl WorkspaceManager {
         Ok(tools)
     }
 
+    async fn lock_batch_admission<'a>(&'a self,req:&SubmitTaskRequest,prior:Option<&BatchCheckpoint>,bus:&gemlatch::task_bus::TaskBus)
+        ->HttpResult<Option<(tokio::sync::MutexGuard<'a,()>,BatchCheckpoint)>>{
+        let Some(batch_id)=req.batch_id.as_deref()else{return Ok(None)};
+        let original=prior.ok_or_else(||workspace_conflict("missing original batch admission checkpoint"))?;
+        let runtime=self.runtime()?;
+        let update=tokio::time::timeout(Duration::from_secs(5),runtime.batch_update.lock()).await
+            .map_err(|_|workspace_conflict("batch admission checkpoint busy; no task admitted"))?;
+        let current=runtime.batch_progress(batch_id).map_err(internal)?.ok_or_else(||workspace_conflict("batch checkpoint disappeared"))?;
+        if current.status!="running"||current.paused_reason.is_some(){return Err(workspace_conflict(format!("batch '{batch_id}' is {}",current.status)));}
+        if current.batch_id!=original.batch_id||current.origin!=original.origin||current.scheduler_id!=original.scheduler_id||
+            current.manifest_hash!=original.manifest_hash||current.workspace_root!=original.workspace_root||current.items.len()!=original.items.len()||
+            (current.max_parallel>1&&!req.allow_concurrent){return Err(workspace_conflict("batch admission identity changed during preparation"));}
+        let Some(index)=req.batch_index else{
+            if !current.items.is_empty()&&current.schema_version>=2{return Err(workspace_conflict("batch admission requires exact item index"));}
+            return Ok(Some((update,current)));
+        };
+        let item=match current.items.get(index){
+            Some(item)=>item,
+            None if current.items.is_empty()&&current.schema_version<=1=>return Ok(Some((update,current))),
+            None=>return Err(workspace_conflict("batch admission item no longer exists")),
+        };
+        let old=original.items.get(index).ok_or_else(||workspace_conflict("original batch item missing"))?;
+        if item.index!=index||item.id!=old.id||item.workspace_root!=old.workspace_root{
+            return Err(workspace_conflict("batch item identity changed during preparation"));
+        }
+        if let Some(owner)=req.lease_owner.as_deref(){
+            if item.task_id.as_deref()!=Some(owner)||item.send_phase!="sent"{return Err(workspace_conflict("review no longer matches its original sent task"));}
+        }else{
+            if item.task_id.is_some()||item.exit_code.is_some()||item.send_phase!="not_sent"||!matches!(item.status.as_str(),"queued"|"preparing")||
+                item.base_head.as_ref().is_some_and(|base|req.base_head.as_ref()!=Some(base)){
+                return Err(workspace_conflict("batch item already admitted, finished, or changed base"));
+            }
+            let same_item=|id:&str|bus.get_task(id).is_ok_and(|s|s.task.batch_id.as_deref()==Some(batch_id)&&s.task.batch_index==Some(index));
+            if bus.active_task_ids().iter().any(|id|same_item(id))||
+                runtime.all_leases().map_err(internal)?.iter().any(|lease|same_item(&lease.task_id)){
+                return Err(workspace_conflict("previous task admission or retained lease exists for this batch item; reconcile it first"));
+            }
+        }
+        Ok(Some((update,current)))
+    }
+
+    fn persist_batch_admission(&self,admission:Option<(tokio::sync::MutexGuard<'_,()>,BatchCheckpoint)>,index:Option<usize>,record:&TaskRecord)->HttpResult<()>{
+        if let (Some((_update,mut cp)),Some(index))=(admission,index)&&let Some(item)=cp.items.get_mut(index){
+            if item.task_id.is_some(){return Err(workspace_conflict("batch item admission already bound"));}
+            item.task_id=Some(record.task_id.clone());
+            if item.base_head.is_none(){item.base_head=record.base_head.clone();}
+            item.isolation_branch=record.isolation_branch.clone();
+            let now=gemlatch::clock::Utc::now().to_rfc3339();item.updated_at=now.clone();cp.updated_at=now;
+            let runtime=self.runtime()?;
+            if let Err(error)=runtime.set_batch_checkpoint(&cp){
+                self.record_recovery_or_log(runtime,Some(&record.task_id),"blocked",&format!("durable task admission for batch {} item {index}; checkpoint receipt persistence unconfirmed: {error}; do not replay or remove worktree",cp.batch_id));
+                return Err(internal(error));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn submit_task(&self, mut req: SubmitTaskRequest) -> HttpResult<Value> {
         let is_concurrent_or_batch = req.allow_concurrent || req.batch_id.is_some();
         if req.batch_id.is_some() && req.depth == 0 {
@@ -331,7 +388,13 @@ impl WorkspaceManager {
             tokio::time::Instant::now()
         };
         let (_switch, current, bus, batch_checkpoint) = loop {
-            let switch = self.switch_lock.lock().await;
+            let switch = if is_concurrent_or_batch && req.wait_for_global_slot {
+                tokio::time::timeout_at(slot_deadline,self.switch_lock.lock()).await.map_err(|_|error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "workspace_admission_busy",
+                    "workspace admission is busy finishing another task; no submission attempted",
+                ))?
+            } else { self.switch_lock.lock().await };
             let current = self.current_tools();
             let bus = current.task_bus().ok_or_else(|| {
                 error(
@@ -521,7 +584,10 @@ impl WorkspaceManager {
                 if req.base_head.is_none() {
                     req.base_head = resolve_git_head(root).await;
                 }
+                let index=if req.lease_owner.is_none(){req.batch_index}else{None};
+                let admission=self.lock_batch_admission(&req,batch_checkpoint.as_ref(),&bus).await?;
                 let record = submit_unmanaged(req, Some(tools))?;
+                self.persist_batch_admission(admission,index,&record)?;
                 let mut response = submission_response(&record);
                 if review_lease.is_some() {
                     let path = self
@@ -577,7 +643,10 @@ impl WorkspaceManager {
                 } else {
                     None
                 };
+                let index=if req.lease_owner.is_none(){req.batch_index}else{None};
+                let admission=self.lock_batch_admission(&req,batch_checkpoint.as_ref(),&bus).await?;
                 let record = submit_unmanaged(req, tools)?;
+                self.persist_batch_admission(admission,index,&record)?;
                 let mut response = submission_response(&record);
                 if let Some(runtime) = runtime {
                     let path = runtime
@@ -613,6 +682,7 @@ impl WorkspaceManager {
             .map_err(|e| error(StatusCode::BAD_REQUEST, "invalid_isolation", e))?;
         Self::save_lease(runtime, &lease, !per_task).map_err(internal)?;
         let mut created = false;
+        let mut admitted = false;
         let prepared = async {
             worktree::create(&lease, runtime).await.map_err(internal)?;
             created = true;
@@ -638,11 +708,14 @@ impl WorkspaceManager {
             };
             let selected = tools.as_ref().unwrap_or(&current);
             let branch = lease.isolation.as_ref().map(|iso| iso.branch.clone());
+            let index=if req.lease_owner.is_none(){req.batch_index}else{None};
+            let admission=self.lock_batch_admission(&req,batch_checkpoint.as_ref(),&bus).await?;
             let record = bus
                 .submit_checked(req, selected.sandbox(), Some(id.clone()), branch, |record| {
                     selected.task_payload(record, false).map(drop)
                 })
                 .map_err(map_bus)?;
+            admitted=true;
             if let Some(tools) = tools {
                 if per_task {
                     self.register_task_tools(&id, tools);
@@ -650,6 +723,7 @@ impl WorkspaceManager {
                     self.replace_tools(tools);
                 }
             }
+            self.persist_batch_admission(admission,index,&record)?;
             let mut response = submission_response(&record);
             let path = runtime.full_report_path(&id).map_err(internal)?;
             response["report_path"] = json!(strip_verbatim_prefix(path));
@@ -658,7 +732,7 @@ impl WorkspaceManager {
             Ok(response)
         }
         .await;
-        if prepared.is_err() {
+        if prepared.is_err() && !admitted {
             if worktree::remove(&lease, runtime).await.is_ok() {
                 if created
                     && let Err(error) = worktree::discard_unsubmitted_branch(&lease, runtime).await
@@ -709,7 +783,8 @@ impl WorkspaceManager {
         };
         Ok(json!({
             "task": snapshot.task, "mcp_heartbeat": snapshot.mcp_heartbeat,
-            "seq": snapshot.seq, "ledger_summary": ledger_summary, "delegate_report": report
+            "seq": snapshot.seq, "ledger_summary": ledger_summary, "delegate_report": report,
+            "finalizing": self.runtime.as_ref().is_some_and(|r|r.task_finalization_in_progress(&snapshot.task.task_id))
         }))
     }
 
@@ -775,6 +850,7 @@ impl WorkspaceManager {
                             }
                         };
                         for lease in leases {
+                            if runtime.task_finalization_in_progress(&lease.task_id){continue;}
                             match runtime.recovery_diagnostic_for(&lease.task_id) {
                                 Ok(Some(record)) if record.next_retry_unix > unix_now() => continue,
                                 Err(error) => {
@@ -850,19 +926,13 @@ impl WorkspaceManager {
                                 );
                                 continue;
                             }
-                            match tokio::time::timeout(Duration::from_secs(120), manager.recover(&lease)).await {
-                                Ok(Ok(())) => {}
-                                Ok(Err((_, body))) => {
-                                    manager.record_recovery_or_log(runtime, Some(&lease.task_id), "blocked", &body.0.to_string());
-                                }
-                                Err(_) => {
-                                    manager.record_recovery_or_log(
-                                        runtime,
-                                        Some(&lease.task_id),
-                                        "blocked",
-                                        "recovery exceeded 120 seconds; preserved for retry",
-                                    );
-                                }
+                            let _finalizer=match runtime.try_begin_task_finalization(&lease.task_id){
+                                Ok(Some(guard))=>guard,
+                                Ok(None)=>continue,
+                                Err(error)=>{manager.record_recovery_or_log(runtime,Some(&lease.task_id),"blocked",&error.to_string());continue;}
+                            };
+                            if let Err((_,body))=manager.recover(&lease).await{
+                                manager.record_recovery_or_log(runtime,Some(&lease.task_id),"blocked",&body.0.to_string());
                             }
                         }
                     }
@@ -968,6 +1038,63 @@ impl WorkspaceManager {
         Ok(expired || stale_heartbeat || health.cancellation_unix.is_some())
     }
 
+    async fn recover_exact_raw_finish(&self,lease:&Lease,snapshot:&TaskSnapshot)->HttpResult<Option<DelegateReport>>{
+        let Some(iso)=lease.isolation.as_ref()else{return Ok(None)};
+        if snapshot.task.status!=TaskStatus::Completed{return Ok(None);}
+        let runtime=self.runtime()?;
+        let path=runtime.full_report_path(&lease.task_id).map_err(internal)?;
+        let meta=match std::fs::symlink_metadata(&path){
+            Ok(m)=>m,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+            Err(e)=>return Err(internal(e)),
+        };
+        let conflict=||workspace_conflict("raw completed report lacks exact original sent finish evidence; preserve without re-dispatch");
+        if !meta.file_type().is_file(){return Err(conflict());}
+        let bytes=gemlatch::budgets::read_file(&path,gemlatch::budgets::REPORT_BYTES).map_err(internal)?;
+        let _:gemlatch::delegate::FullDelegateReport=serde_json::from_slice(&bytes).map_err(internal)?;
+        let raw:DelegateReport=serde_json::from_slice(&bytes).map_err(internal)?;
+        let task=&snapshot.task;
+        let canonical=std::fs::canonicalize(&path).map_err(internal)?;
+        let batch_id=task.batch_id.as_deref().ok_or_else(conflict)?;
+        let cp=runtime.batch_progress(batch_id).map_err(internal)?.ok_or_else(conflict)?;
+        let mut hits=cp.items.iter().filter(|i|i.task_id.as_deref()==Some(lease.task_id.as_str()));
+        let item=hits.next().ok_or_else(conflict)?;
+        let root=item.workspace_root.as_ref().or(cp.workspace_root.as_ref()).and_then(|p|std::fs::canonicalize(p).ok());
+        let original=std::fs::canonicalize(&lease.original_root).map_err(internal)?;
+        let identity=runtime.worker_health_for(&lease.task_id).map_err(internal)?.and_then(|h|h.process_identity);
+        if gemlatch::runtime_state::validate_lease(lease).is_err()||task.task_id!=lease.task_id||!task.managed||task.claimed_at.is_none()||
+            task.batch_index!=Some(item.index)||task.base_head.as_deref()!=Some(iso.base.as_str())||task.isolation_branch.as_deref()!=Some(iso.branch.as_str())||
+            snapshot.mcp_heartbeat.in_flight_calls!=0||snapshot.mcp_heartbeat.acceptance_in_flight!=0||snapshot.mcp_heartbeat.completed_calls==0||
+            cp.batch_id!=batch_id||cp.origin!=BatchOrigin::LocalHost||!matches!(cp.status.as_str(),"paused"|"partial"|"failed"|"aborted"|"cancelled")||
+            cp.scheduler_pid.is_none_or(|pid|worker_may_be_alive(pid,cp.scheduler_identity.as_deref()))||
+            hits.next().is_some()||item.worker_pid.is_none_or(|pid|worker_may_be_alive(pid,item.process_identity.as_deref()))||
+            lease.worker_pid.is_none_or(|pid|Some(pid)!=item.worker_pid||worker_may_be_alive(pid,identity.as_deref()))||
+            root.as_ref()!=Some(&original)||item.base_head.as_deref()!=Some(iso.base.as_str())||item.isolation_branch.as_deref().is_some_and(|branch|branch!=iso.branch.as_str())||
+            item.status!="gateway_unreachable"||item.exit_code!=Some(10)||item.exit_reason.as_deref()!=Some("gateway_unreachable")||item.send_phase!="sent"||
+            item.commit_sha.is_some()||item.artifact_status.is_some()||item.retained_worktree.is_some()||
+            raw.task_id!=lease.task_id||raw.status!=TaskStatus::Completed||raw.exit_code!=0||raw.exit_reason!="completed"||
+            raw.send_phase.as_deref()!=Some("sent")||raw.target_id.is_none()||raw.target_id!=item.target_id||
+            raw.chat_url.as_deref().is_none_or(|url|!url.starts_with("https://gemini.google.com/")||!gemlatch::delegate::is_specific_gemini_chat_url(url))||
+            raw.mcp_tool_calls==0||raw.partial_output||raw.action_required.is_some()||raw.report_copy_pending_since.is_some()||raw.report_copy_error.is_some()||raw.isolation.is_some()||
+            raw.report_path.as_deref().and_then(|p|std::fs::canonicalize(p).ok()).as_ref()!=Some(&canonical)||
+            item.report_path.as_deref().is_some_and(|p|std::fs::canonicalize(p).ok().as_ref()!=Some(&canonical)){
+            return Err(conflict());
+        }
+        let reference=format!("refs/gemlatch/deliveries/{}",lease.task_id);
+        let mut cmd=tokio::process::Command::from(gemlatch::process::background_git());
+        cmd.arg("-C").arg(strip_verbatim_prefix(&iso.repo_root)).args(["show-ref","--verify","--quiet",&reference])
+            .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE");
+        let found=gemlatch::process::run(cmd,30_000,4096,CancellationToken::new()).await.map_err(internal)?;
+        if found.exit_code!=Some(1)||found.timed_out||found.cancelled||found.stdout_truncated{return Err(workspace_conflict("existing or uncertain delivery ref requires exact receipt reconciliation; no second collect"));}
+        use sha2::{Digest,Sha256};
+        let raw_sha=Sha256::digest(&bytes).iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let proof=serde_json::to_vec(&json!({"schema":1,"lease":lease,"batch_id":batch_id,"batch_revision":cp.revision,
+            "batch_state_token":RuntimeState::batch_state_token(&cp),"item":item,"raw_sha256":raw_sha,
+            "task_id":task.task_id,"claimed_at":task.claimed_at,"completed_at":task.completed_at,"mcp_completed_calls":snapshot.mcp_heartbeat.completed_calls})).map_err(internal)?;
+        worktree::archive_unconfirmed_finish(lease,runtime,&bytes,&proof).await.map_err(internal)?;
+        Ok(Some(raw))
+    }
+
     async fn recover(&self, lease: &Lease) -> HttpResult<()> {
         let runtime = self.runtime()?;
         let current = self.current_tools();
@@ -992,6 +1119,10 @@ impl WorkspaceManager {
             }
             Err(error) => return Err(internal(error)),
         };
+        if let Some(raw)=self.recover_exact_raw_finish(lease,&snapshot).await?{
+            self.finish(lease,raw).await?;
+            return Ok(());
+        }
         let mut report = DelegateReport::from_task(&snapshot.task);
         if !report.status.is_terminal() {
             report.status = TaskStatus::TimedOut;
@@ -1020,6 +1151,26 @@ impl WorkspaceManager {
             self.replace_tools(tools);
         }
         Ok(())
+    }
+
+    async fn finish_request(self:Arc<Self>,id:String,report:DelegateReport)->HttpResult<DelegateReport>{
+        if report.task_id!=id{return Err(error(StatusCode::BAD_REQUEST,"invalid_task_id","report task ID does not match the URL"));}
+        let runtime=Arc::clone(self.runtime()?);
+        let finalizer=runtime.try_begin_task_finalization(&id).map_err(internal)?
+            .ok_or_else(||error(StatusCode::CONFLICT,"managed_finalization_in_progress","same task is already finalizing; inspect its durable report"))?;
+        tokio::spawn(async move{
+            let _finalizer=finalizer;
+            let _switch=self.switch_lock.lock().await;
+            if let Some(saved)=runtime.completed_report(&id).map_err(internal)?{
+                if let Some(lease)=runtime.lease_for(&id).map_err(internal)?&&
+                    !saved.isolation.as_ref().is_some_and(|i|i.retained_worktree.is_some()){
+                    self.release(&lease,&runtime).await?;
+                }
+                return Ok(saved);
+            }
+            let lease=runtime.lease_for(&id).map_err(internal)?.ok_or_else(||workspace_conflict("task lease is no longer active"))?;
+            self.finish(&lease,report).await
+        }).await.map_err(internal)?
     }
 
     async fn finish(
@@ -1741,6 +1892,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                 |State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>| async move {
                     let _switch = state.manager.switch_lock.lock().await;
                     let runtime = state.manager.runtime()?;
+                    if runtime.task_finalization_in_progress(&id){return Err(workspace_conflict("task already finalizing; wait for its durable receipt"));}
                     let lease = runtime
                         .lease_for(&id)
                         .map_err(internal)?
@@ -1767,6 +1919,8 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             "wait for in-flight calls to exit before recovery",
                         ));
                     }
+                    let _finalizer=runtime.try_begin_task_finalization(&id).map_err(internal)?
+                        .ok_or_else(||workspace_conflict("task already finalizing; wait for its durable receipt"))?;
                     if let Some(saved) = runtime.completed_report(&id).map_err(internal)? {
                         state.manager.finish(&lease, saved).await.map(Json)
                     } else {
@@ -1818,31 +1972,7 @@ pub(super) fn routes() -> Router<LocalAppState> {
                 |State(state): State<LocalAppState>,
                  AxumPath(id): AxumPath<String>,
                  Json(report): Json<DelegateReport>| async move {
-                    let _switch = state.manager.switch_lock.lock().await;
-                    if report.task_id != id {
-                        return Err(error(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_task_id",
-                            "report task ID does not match the URL",
-                        ));
-                    }
-                    let runtime = state.manager.runtime()?;
-                    if let Some(saved) = runtime.completed_report(&id).map_err(internal)? {
-                        if let Some(lease) = runtime.lease_for(&id).map_err(internal)?
-                            && !saved
-                                .isolation
-                                .as_ref()
-                                .is_some_and(|i| i.retained_worktree.is_some())
-                        {
-                            state.manager.release(&lease, runtime).await?;
-                        }
-                        return Ok(Json(saved));
-                    }
-                    let lease = runtime
-                        .lease_for(&id)
-                        .map_err(internal)?
-                        .ok_or_else(|| workspace_conflict("task lease is no longer active"))?;
-                    state.manager.finish(&lease, report).await.map(Json)
+                    state.manager.finish_request(id,report).await.map(Json)
                 },
             ),
         )
@@ -2460,10 +2590,14 @@ pub(super) fn routes() -> Router<LocalAppState> {
                             if resuming {
                                 continue;
                             }
-                            if incoming.task_id.is_none() && send_phase_rank(&prev.send_phase) > 0 {
-                                incoming.task_id = prev.task_id.clone();
-                                incoming.target_id = prev.target_id.clone();
+                            if incoming.task_id.as_ref().zip(prev.task_id.as_ref()).is_some_and(|(incoming,prior)|incoming!=prior){
+                                return Err(workspace_conflict("batch task admission identity changed"));
                             }
+                            if incoming.task_id.is_none() && prev.task_id.is_some() {
+                                incoming.task_id = prev.task_id.clone();
+                                if incoming.target_id.is_none(){incoming.target_id = prev.target_id.clone();}
+                            }
+                            if incoming.isolation_branch.is_none(){incoming.isolation_branch=prev.isolation_branch.clone();}
                             if send_phase_rank(&prev.send_phase) > send_phase_rank(&incoming.send_phase) {
                                 incoming.send_phase = prev.send_phase.clone();
                             }
@@ -2884,6 +3018,51 @@ mod recovery_tests {
     }
 
     #[tokio::test]
+    async fn exact_dead_worker_raw_finish_archives_before_native_collect_without_replay() {
+        let (_temp,manager,root)=git_fixture();
+        let runtime=manager.runtime().unwrap();
+        let batch_id="j_0123456789abcdef0123-c0-w0";
+        let mut cp=BatchCheckpoint{schema_version:gemlatch::runtime_state::BATCH_CHECKPOINT_SCHEMA_VERSION,batch_id:batch_id.into(),origin:BatchOrigin::LocalHost,status:"running".into(),max_parallel:1,workspace_root:Some(root.clone()),items:vec![gemlatch::runtime_state::BatchCheckpointItem{id:"whole".into(),index:0,status:"preparing".into(),send_phase:"not_sent".into(),workspace_root:Some(root.clone()),..Default::default()}],..Default::default()};
+        runtime.set_batch_checkpoint(&cp).unwrap();
+        let req=serde_json::from_value(json!({"prompt":"write exact fixture","managed":{"isolate":true},"batch_id":batch_id,"batch_index":0})).unwrap();
+        let response=manager.submit_task(req).await.unwrap();
+        let id=response["task_id"].as_str().unwrap();
+        assert_eq!(runtime.batch_progress(batch_id).unwrap().unwrap().items[0].task_id.as_deref(),Some(id));
+        let mut lease=runtime.lease_for(id).unwrap().unwrap();let iso=lease.isolation.clone().unwrap();
+        std::fs::write(lease.active_root.join("output.txt"),"preserved draft").unwrap();
+        let bus=manager.current_tools().task_bus().unwrap();bus.claim_pending_task(Some(id)).unwrap();
+        assert_eq!(bus.on_tool_start("safe_patch").as_deref(),Some(id));bus.on_tool_finish("safe_patch",true,1);
+        bus.finalize_task(id,serde_json::from_value(json!({"status":"completed","summary":"saved browser completion"})).unwrap()).unwrap();
+        let dead=u32::MAX;lease.worker_pid=Some(dead);
+        WorkspaceManager::save_lease(runtime,&lease,WorkspaceManager::is_legacy_lease(runtime,id).unwrap()).unwrap();
+        let target="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        cp.status="paused".into();cp.paused_reason=Some("gateway_unreachable".into());cp.revision=2;cp.scheduler_pid=Some(dead);
+        cp.items[0]=gemlatch::runtime_state::BatchCheckpointItem{id:"whole".into(),index:0,task_id:Some(id.into()),status:"gateway_unreachable".into(),send_phase:"sent".into(),exit_code:Some(10),exit_reason:Some("gateway_unreachable".into()),target_id:Some(target.into()),workspace_root:Some(root.clone()),base_head:Some(iso.base.clone()),worker_pid:Some(dead),..Default::default()};
+        runtime.set_batch_checkpoint(&cp).unwrap();
+        let path=runtime.full_report_path(id).unwrap();
+        let mut report=gemlatch::delegate::FullDelegateReport{task_id:id.into(),status:TaskStatus::Completed,exit_code:0,exit_reason:"completed".into(),summary:"saved browser completion".into(),send_phase:Some("sent".into()),target_id:Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),chat_url:Some("https://gemini.google.com/app/fixture".into()),mcp_tool_calls:1,report_path:Some(strip_verbatim_prefix(&path).display().to_string()),..Default::default()};
+        gemlatch::runtime_state::write_atomic(&path,&serde_json::to_vec(&report).unwrap()).unwrap();
+        let snapshot=bus.get_task(id).unwrap();
+        assert!(manager.recover_exact_raw_finish(&lease,&snapshot).await.is_err());assert!(runtime.lease_for(id).unwrap().is_some());
+        report.target_id=Some(target.into());let raw=serde_json::to_vec(&report).unwrap();gemlatch::runtime_state::write_atomic(&path,&raw).unwrap();
+        cp.scheduler_pid=Some(std::process::id());runtime.set_batch_checkpoint(&cp).unwrap();
+        assert!(manager.recover_exact_raw_finish(&lease,&snapshot).await.is_err());
+        cp.scheduler_pid=Some(dead);runtime.set_batch_checkpoint(&cp).unwrap();
+        let token=RuntimeState::batch_state_token(&cp);
+        manager.recover(&lease).await.unwrap();
+        let compact=runtime.completed_report(id).unwrap().unwrap();
+        assert_eq!(compact.exit_code,0);assert_eq!(compact.send_phase.as_deref(),Some("sent"));assert_eq!(compact.target_id.as_deref(),Some(target));assert!(!compact.partial_output);
+        let preserved=compact.isolation.unwrap();assert_eq!(preserved.artifact_status.as_deref(),Some("verified"));assert!(preserved.commit_sha.is_some());
+        assert!(runtime.lease_for(id).unwrap().is_none());
+        let archive=runtime.reports().join("recovery").join(id);
+        assert_eq!(std::fs::read(archive.join("unconfirmed-finish-raw.json")).unwrap(),raw);
+        let proof:Value=serde_json::from_slice(&std::fs::read(archive.join("unconfirmed-finish-evidence.json")).unwrap()).unwrap();
+        assert_eq!(proof["batch_state_token"],token);assert_eq!(proof["item"]["status"],"gateway_unreachable");
+        assert_eq!(RuntimeState::batch_state_token(&runtime.batch_progress(batch_id).unwrap().unwrap()),token);
+        assert!(terminal_lane_evidence(&manager,id).is_err(),"old exit10 checkpoint must not be silently adopted");
+    }
+
+    #[tokio::test]
     async fn recovery_without_worker_report_preserves_completion_and_risks() {
         let (_temp, manager, _) = fixture();
         let req = serde_json::from_value(json!({"prompt":"start", "managed":{}})).unwrap();
@@ -3141,6 +3320,81 @@ mod recovery_tests {
         lease.expires_at = Utc::now() - TimeDelta::seconds(1);
         assert!(manager.recovery_needed(&lease).unwrap());
     }
+    #[tokio::test]
+    async fn batch_pause_during_isolation_preparation_rolls_back_only_unadmitted_worktree() {
+        let (_temp,manager,root)=git_fixture();let manager=Arc::new(manager);
+        let runtime=Arc::clone(manager.runtime().unwrap());let bus=manager.current_tools().task_bus().unwrap();
+        let batch_id="j_0123456789abcdef0123-c0-w0";
+        let mut cp=BatchCheckpoint{schema_version:gemlatch::runtime_state::BATCH_CHECKPOINT_SCHEMA_VERSION,batch_id:batch_id.into(),origin:BatchOrigin::LocalHost,status:"running".into(),max_parallel:2,workspace_root:Some(root.clone()),items:vec![gemlatch::runtime_state::BatchCheckpointItem{id:"whole".into(),index:0,status:"preparing".into(),send_phase:"not_sent".into(),workspace_root:Some(root),..Default::default()}],..Default::default()};
+        runtime.set_batch_checkpoint(&cp).unwrap();
+        let update=runtime.batch_update.lock().await;
+        let runner=Arc::clone(&manager);
+        let submit=tokio::spawn(async move{
+            let req=serde_json::from_value(json!({"prompt":"racing prep","managed":{"isolate":true},"batch_id":batch_id,"batch_index":0,"allow_concurrent":true,"wait_for_global_slot":true})).unwrap();
+            runner.submit_task(req).await
+        });
+        let checkout=tokio::time::timeout(Duration::from_secs(15),async{
+            loop{
+                if let Some(lease)=runtime.all_leases().unwrap().into_iter().find(|l|l.active_root.is_dir()){break lease.isolation.unwrap().worktree_path;}
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(bus.active_task_count(),0);
+        cp.status="paused".into();cp.paused_reason=Some("gateway_unreachable".into());runtime.set_batch_checkpoint(&cp).unwrap();
+        drop(update);
+        let (status,body)=tokio::time::timeout(Duration::from_secs(15),submit).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(status,StatusCode::CONFLICT,"{body:?}");
+        assert_eq!(bus.active_task_count(),0);assert!(runtime.all_leases().unwrap().is_empty());assert!(!checkout.exists());
+        let current=runtime.batch_progress(batch_id).unwrap().unwrap();assert_eq!(current.status,"paused");assert!(current.items[0].task_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn rolling_admission_busy_has_no_side_effect_and_retries_after_switch_unlock() {
+        let (_temp,manager,_)=fixture();
+        let bus=manager.current_tools().task_bus().unwrap();
+        let req:SubmitTaskRequest=serde_json::from_value(json!({"prompt":"rolling fixture","template":"recon","allow_concurrent":true,"wait_for_global_slot":true})).unwrap();
+        let switch=manager.switch_lock.lock().await;
+        let (status,body)=manager.submit_task(req.clone()).await.unwrap_err();
+        assert_eq!(status,StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body.0["error"],"workspace_admission_busy");
+        assert_eq!(bus.active_task_count(),0);assert!(manager.all_managed_leases().unwrap().is_empty());
+        drop(switch);
+        let response=manager.submit_task(req).await.unwrap();
+        assert!(response["task_id"].is_string());assert_eq!(bus.active_task_count(),1);
+    }
+
+    #[tokio::test]
+    async fn detached_finish_survives_request_abort_and_refuses_duplicate_collection() {
+        let (_temp,manager,_)=fixture();let manager=Arc::new(manager);
+        let req=serde_json::from_value(json!({"prompt":"finish fixture","managed":{}})).unwrap();
+        let response=manager.submit_task(req).await.unwrap();
+        let id=response["task_id"].as_str().unwrap().to_owned();
+        let runtime=Arc::clone(manager.runtime().unwrap());
+        let first=DelegateReport{task_id:id.clone(),status:TaskStatus::Completed,exit_code:0,exit_reason:"completed".into(),summary:"first exact durable finish".into(),send_phase:Some("sent".into()),..Default::default()};
+        let switch=manager.switch_lock.lock().await;
+        let runner=Arc::clone(&manager);let task_id=id.clone();let original=first.clone();
+        let outer=tokio::spawn(async move{runner.finish_request(task_id,original).await});
+        tokio::time::timeout(Duration::from_secs(2),async{
+            while !runtime.task_finalization_in_progress(&id){tokio::task::yield_now().await;}
+        }).await.unwrap();
+        let duplicate=tokio::time::timeout(Duration::from_secs(1),Arc::clone(&manager).finish_request(id.clone(),first.clone())).await.unwrap().unwrap_err();
+        assert_eq!(duplicate.0,StatusCode::CONFLICT);assert_eq!(duplicate.1.0["error"],"managed_finalization_in_progress");
+        outer.abort();assert!(outer.await.unwrap_err().is_cancelled());
+        drop(switch);
+        let saved=tokio::time::timeout(Duration::from_secs(10),async {
+            loop{
+                if !runtime.task_finalization_in_progress(&id)&&runtime.lease_for(&id).unwrap().is_none(){
+                    return runtime.completed_report(&id).unwrap().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(saved.task_id,id);assert_eq!(saved.summary,"first exact durable finish");assert_eq!(saved.exit_code,0);
+        let altered=DelegateReport{summary:"later duplicate must not overwrite".into(),..first};
+        let repeated=Arc::clone(&manager).finish_request(id.clone(),altered).await.unwrap();
+        assert_eq!(repeated.summary,saved.summary);
+    }
+
     #[tokio::test]
     async fn registered_worker_heartbeat_avoids_switch_contention_and_cannot_revive_cancelled_lease() {
         let (_temp,manager,_)=fixture();

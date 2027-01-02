@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::clock::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -334,6 +334,17 @@ pub struct RuntimeState {
     batch_changed: tokio::sync::watch::Sender<u64>,
     cooldown_lock: Mutex<()>,
     worker_state_lock:Mutex<()>,
+    task_finalizers:Mutex<BTreeSet<String>>,
+}
+
+pub struct TaskFinalizationGuard {
+    runtime: Arc<RuntimeState>,
+    task_id: String,
+}
+impl Drop for TaskFinalizationGuard {
+    fn drop(&mut self) {
+        self.runtime.task_finalizers.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.task_id);
+    }
 }
 
 impl RuntimeState {
@@ -364,7 +375,23 @@ impl RuntimeState {
             batch_changed: tokio::sync::watch::channel(0).0,
             cooldown_lock: Mutex::new(()),
             worker_state_lock:Mutex::new(()),
+            task_finalizers:Mutex::new(BTreeSet::new()),
         })
+    }
+
+    pub fn try_begin_task_finalization(self:&Arc<Self>,id:&str)->io::Result<Option<TaskFinalizationGuard>>{
+        validate_task_id(id)?;
+        let mut tasks=self.task_finalizers.lock().map_err(|_|io::Error::other("task finalization lock poisoned"))?;
+        if !tasks.insert(id.to_owned()){return Ok(None);}
+        Ok(Some(TaskFinalizationGuard { runtime:Arc::clone(self),task_id:id.to_owned() }))
+    }
+
+    pub fn task_finalization_in_progress(&self,id:&str)->bool{
+        self.task_finalizers.lock().map(|tasks|tasks.contains(id)).unwrap_or(true)
+    }
+
+    pub fn finalizing_task_ids(&self)->Vec<String>{
+        self.task_finalizers.lock().unwrap_or_else(|e|e.into_inner()).iter().cloned().collect()
     }
 
     pub fn lock_worker_state(&self)->std::sync::MutexGuard<'_,()>{

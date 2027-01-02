@@ -455,6 +455,9 @@ pub(super) fn app_with_max_mcp_body(
                     .runtime
                     .as_ref()
                     .map_or_else(Vec::new, |r| r.all_recovery_diagnostics().unwrap_or_default());
+                let finalizing_tasks=state.manager.runtime.as_ref().map_or_else(Vec::new,|runtime|runtime.finalizing_task_ids());
+                let mut active_task_ids=bus.as_ref().map_or_else(Vec::new,|b|b.active_task_ids());
+                active_task_ids.extend(finalizing_tasks.iter().cloned());active_task_ids.sort();active_task_ids.dedup();
                 Json(json!({
                     "status": "ok",
                     "version": env!("CARGO_PKG_VERSION"),
@@ -483,7 +486,8 @@ pub(super) fn app_with_max_mcp_body(
                     "fs_mode": fs_mode,
                     "unrestricted_fs": unrestricted_fs,
                     "active_task_id": bus.as_ref().and_then(|b| b.active_task_id()),
-                    "active_task_ids": bus.as_ref().map_or_else(Vec::new, |b| b.active_task_ids()),
+                    "active_task_ids": active_task_ids,
+                    "finalizing_tasks": finalizing_tasks,
                     "in_flight_calls": bus.as_ref().map_or(0, |b| b.in_flight_calls()),
                 }))
             }),

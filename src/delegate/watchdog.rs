@@ -556,6 +556,15 @@ pub(super) fn apply_model_policy(opts: &mut DelegateOptions) {
     }
 }
 
+fn admission_retryable(err:&LocalHttpError)->bool{
+    matches!(err,LocalHttpError::HttpStatus{status:429,body} if serde_json::from_str::<Value>(body).ok().is_some_and(|v|
+        matches!(v["error"].as_str(),Some("global_worker_limit"|"workspace_admission_busy"))))
+}
+
+fn admission_send_phase(err:&LocalHttpError)->&'static str{
+    if matches!(err,LocalHttpError::HttpStatus{status:400|403|409|413,..}){"not_sent"}else{"send_state_unknown"}
+}
+
 pub(super) async fn prepare_delegate(
     mut opts: DelegateOptions,
 ) -> Result<PreparedDelegate, DelegateError> {
@@ -834,10 +843,7 @@ pub(super) async fn prepare_delegate(
         .await
         {
             Ok(resp) => break resp,
-            Err(LocalHttpError::HttpStatus {
-                status: 429,
-                ref body,
-            }) if body.contains("global_worker_limit") => {
+            Err(err) if admission_retryable(&err) => {
                 if opts
                     .cancel_token
                     .as_ref()
@@ -865,7 +871,7 @@ pub(super) async fn prepare_delegate(
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            Err(err) => return Err(classify_http_error(&err, "failed to submit task")),
+            Err(err) => return Err(classify_http_error(&err,"failed to submit task").with_send_phase(admission_send_phase(&err))),
         }
     };
     let targets = match list_targets(opts.cdp_port, Duration::from_secs(3)).await {
@@ -889,16 +895,7 @@ pub(super) async fn prepare_delegate(
                     send_phase: delegate_err.send_phase.clone(),
                     ..Default::default()
                 };
-                let finish_path = format!("/local/tasks/{}/finish", submitted.task_id);
-                if let Ok(payload) = serde_json::to_value(&report) {
-                    let _ = post_json::<Value>(
-                        opts.port,
-                        &finish_path,
-                        &payload,
-                        Duration::from_secs(30),
-                    )
-                    .await;
-                }
+                let _=super::worker::finish_remote(opts.port,&report).await;
             }
             let _ = cancel_remote(opts.port, &submitted.task_id, false).await;
             return Err(delegate_err);
@@ -3034,6 +3031,18 @@ async fn finish_with_fallback(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn admission_busy_retries_only_proven_rejections_and_seals_ambiguous_transport() {
+        use super::*;
+        for code in ["global_worker_limit","workspace_admission_busy"]{
+            assert!(admission_retryable(&LocalHttpError::HttpStatus{status:429,body:json!({"error":code}).to_string()}));
+        }
+        assert!(!admission_retryable(&LocalHttpError::HttpStatus{status:429,body:"workspace_admission_busy".into()}));
+        assert!(!admission_retryable(&LocalHttpError::Timeout(70_000)));
+        assert_eq!(admission_send_phase(&LocalHttpError::Timeout(70_000)),"send_state_unknown");
+        assert_eq!(admission_send_phase(&LocalHttpError::HttpStatus{status:409,body:"batch paused".into()}),"not_sent");
+    }
+
     #[test]
     fn prepare_failure_seals_only_proven_send_phase() {
         use super::{DelegateError, DelegateErrorKind, preserve_prepare_send_phase};

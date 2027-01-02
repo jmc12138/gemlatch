@@ -180,7 +180,7 @@ impl JobEngine{
     let startup=e.clone();tokio::spawn(async move{
       tokio::time::sleep(Duration::from_secs(2)).await;
       let t=startup.manager.current_tools();
-      if !startup.shutdown.is_cancelled()&&!startup.active()&&startup.active_batches(None).is_ok_and(|v|!v)&&t.task_bus().is_some_and(|b|b.active_task_count()==0&&b.in_flight_calls()==0){
+      if !startup.shutdown.is_cancelled()&&!startup.active()&&startup.runtime.finalizing_task_ids().is_empty()&&startup.active_batches(None).is_ok_and(|v|!v)&&t.task_bus().is_some_and(|b|b.active_task_count()==0&&b.in_flight_calls()==0){
         if let Err(err)=gemlatch::delegate::prepare_fixed_chat_pool(startup.port,9222).await{eprintln!("GemLatch fixed-pool initialization paused: {err}");}
       }
     });
@@ -554,7 +554,8 @@ impl JobEngine{
  fn child_workers_live(&self,cp:&BatchCheckpoint)->Res<bool>{
   use gemlatch::runtime_state::worker_may_be_alive;
   if cp.scheduler_pid.is_some_and(|pid|worker_may_be_alive(pid,cp.scheduler_identity.as_deref()))||
-      cp.items.iter().any(|i|i.worker_pid.is_some_and(|pid|worker_may_be_alive(pid,i.process_identity.as_deref()))){return Ok(true);}
+      cp.items.iter().any(|i|i.worker_pid.is_some_and(|pid|worker_may_be_alive(pid,i.process_identity.as_deref())))||
+      cp.items.iter().filter_map(|i|i.task_id.as_deref()).any(|id|self.runtime.task_finalization_in_progress(id)){return Ok(true);}
   let ids:BTreeSet<_>=cp.items.iter().filter_map(|i|i.task_id.as_deref()).collect();
   let bus=self.manager.current_tools().task_bus().ok_or("task bus unavailable during child drain")?;
   if bus.active_task_ids().iter().any(|id|ids.contains(id.as_str())){return Ok(true);}
@@ -946,8 +947,8 @@ async fn dispatch(engine:&Arc<JobEngine>,name:&str,a:Value)->Res<Value>{
   "job_wait"=>engine.wait(jid()?,a["after_revision"].as_u64(),a["timeout_ms"].as_u64().unwrap_or(30000)).await,
   "job_cancel"=>engine.cancel(jid()?),"job_result"=>engine.result(jid()?),
   "job_list"=>{let all=engine.list()?;let total=all.len();let offset=a["offset"].as_u64().unwrap_or(0).min(total as u64)as usize;let limit=a["limit"].as_u64().unwrap_or(100).clamp(1,200)as usize;Ok(json!({"jobs":all.into_iter().rev().skip(offset).take(limit).collect::<Vec<_>>(),"total":total,"next_offset":(offset+limit<total).then_some(offset+limit)}))},
-  "job_health"=>{let t=engine.manager.current_tools();Ok(json!({"status":"ok","engine":"rust_native","glm_json_repair":std::env::var_os(format_repair::CONFIG).is_some(),"fixed_conversation_lanes":std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(),"execution_worker_cap":engine.manager.max_global_workers.min(if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){4}else{usize::MAX}),"lead_lane_cap":if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){1}else{0},"dedicated_browser_pool":std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v|v=="1"),"workspace":t.root(),"active_job":engine.active(),"worker_cap":engine.manager.max_global_workers,"shell_exec":engine.manager.allow_shell_exec,"active_tasks":t.task_bus().map(|b|b.active_task_ids()).unwrap_or_default(),"legacy_active_batches":engine.active_batches(engine.owner.lock().expect("job owner lock").batch.as_deref())?}))},
-  "job_pool_prepare"=>{let t=engine.manager.current_tools();if engine.active()||engine.active_batches(None)?||t.task_bus().is_some_and(|b|b.active_task_count()>0||b.in_flight_calls()>0){return Err("gateway busy; pool preparation deferred".into());}gemlatch::delegate::prepare_fixed_chat_pool(engine.port,9222).await},
+  "job_health"=>{let t=engine.manager.current_tools();let finalizing=engine.runtime.finalizing_task_ids();let mut active=t.task_bus().map(|b|b.active_task_ids()).unwrap_or_default();active.extend(finalizing.iter().cloned());active.sort();active.dedup();Ok(json!({"status":"ok","engine":"rust_native","glm_json_repair":std::env::var_os(format_repair::CONFIG).is_some(),"fixed_conversation_lanes":std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(),"execution_worker_cap":engine.manager.max_global_workers.min(if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){4}else{usize::MAX}),"lead_lane_cap":if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){1}else{0},"dedicated_browser_pool":std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v|v=="1"),"workspace":t.root(),"active_job":engine.active(),"worker_cap":engine.manager.max_global_workers,"shell_exec":engine.manager.allow_shell_exec,"active_tasks":active,"finalizing_tasks":finalizing,"legacy_active_batches":engine.active_batches(engine.owner.lock().expect("job owner lock").batch.as_deref())?}))},
+  "job_pool_prepare"=>{let t=engine.manager.current_tools();if engine.active()||!engine.runtime.finalizing_task_ids().is_empty()||engine.active_batches(None)?||t.task_bus().is_some_and(|b|b.active_task_count()>0||b.in_flight_calls()>0){return Err("gateway busy; pool preparation deferred".into());}gemlatch::delegate::prepare_fixed_chat_pool(engine.port,9222).await},
   "job_resume"=>engine.resume(jid()?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64()),
   "job_recover_delivery"=>engine.recover_delivery(jid()?,a["task_id"].as_str().ok_or("task_id required")?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64(),a["expected_delivery_token"].as_str()),
   "job_repair"=>engine.correct(jid()?,a["failed_id"].as_str().ok_or("failed_id required")?,a["instruction"].as_str().ok_or("instruction required")?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64(),a["expected_batch_state_token"].as_str(), &serde_json::from_value::<Vec<CorrectedInput>>(a.get("corrected_inputs").cloned().unwrap_or(json!([]))).map_err(|_|"invalid corrected_inputs")?,a["continue_chat"].as_bool().unwrap_or(false)),
@@ -1088,7 +1089,7 @@ mod tests {
   let root=j.request.workspace.clone();let id=j.job_id.clone();let name="c0-w0";let bid=format!("{id}-{name}");
   let specs=vec![json!({"id":"running","prompt":"task one"}),json!({"id":"queued","prompt":"task two"})];
   let mut cp=BatchCheckpoint{schema_version:BATCH_CHECKPOINT_SCHEMA_VERSION,batch_id:bid.clone(),status:"paused".into(),paused_reason:Some("cdp_unavailable".into()),workspace_root:Some(root.clone()),revision:1,scheduler_pid:Some(std::process::id()),max_parallel:2,
-   items:vec![BatchCheckpointItem{id:"running".into(),task_id:Some("task_running".into()),status:"running".into(),send_phase:"sent".into(),worker_pid:Some(std::process::id()),..Default::default()},BatchCheckpointItem{id:"queued".into(),index:1,status:"queued".into(),send_phase:"not_sent".into(),..Default::default()}],..Default::default()};
+   items:vec![BatchCheckpointItem{id:"running".into(),task_id:Some("task_abc".into()),status:"running".into(),send_phase:"sent".into(),worker_pid:Some(std::process::id()),..Default::default()},BatchCheckpointItem{id:"queued".into(),index:1,status:"queued".into(),send_phase:"not_sent".into(),..Default::default()}],..Default::default()};
   e.runtime.set_batch_checkpoint(&cp).unwrap();
   assert!(e.active_batches(None).unwrap());assert!(!e.active_batches(Some(&bid)).unwrap());
   j.active_stage=Some(name.into());j.stages.insert(name.into(),Stage{batch_id:bid.clone(),request_hash:model::hash(&serde_json::to_vec(&specs).unwrap()),workspace:root.clone(),admission:Some("confirmed".into()),..Default::default()});
@@ -1100,7 +1101,10 @@ mod tests {
   let mut old=e.read(&id).unwrap();old.status="paused".into();assert!(!e.resume_preview(&old).unwrap().0);
   let stale=old.stages[name].progress.clone();
   cp.revision+=1;cp.scheduler_pid=None;cp.items[0].worker_pid=None;cp.items[0].status="timed_out".into();cp.items[0].exit_code=Some(5);cp.items[1].status="paused".into();
+  let finalizer=e.runtime.try_begin_task_finalization("task_abc").unwrap().unwrap();
   e.runtime.set_batch_checkpoint(&cp).unwrap();
+  assert!(e.active_batches(None).unwrap(),"detached finalizer keeps paused batch busy after scheduler exit");
+  drop(finalizer);
   assert!(!e.active_batches(None).unwrap());
   let (mut j,error)=tokio::time::timeout(Duration::from_secs(8),handle).await.unwrap().unwrap();
   assert!(error.contains("paused; preserved for review/resume"));

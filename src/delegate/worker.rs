@@ -271,22 +271,50 @@ fn failure_report(id: &str, error: &DelegateError) -> DelegateReport {
     }
 }
 
-async fn finish_remote(
+fn exact_finish_receipt(expected:&DelegateReport,env:TaskEnvelope)->Option<DelegateReport>{
+    let saved=env.delegate_report?;
+    if env.task.task_id!=expected.task_id||saved.task_id!=expected.task_id||!saved.status.is_terminal()||
+        saved.status!=env.task.status||saved.report_path.is_none()||
+        expected.send_phase.as_ref().is_some_and(|phase|saved.send_phase.as_ref()!=Some(phase))||
+        expected.target_id.as_ref().is_some_and(|target|saved.target_id.as_ref()!=Some(target))||
+        expected.chat_url.as_ref().is_some_and(|chat|saved.chat_url.as_ref()!=Some(chat)){return None;}
+    Some(saved)
+}
+
+fn finish_needs_reconciliation(err:&LocalHttpError)->bool{
+    match err{
+        LocalHttpError::HttpStatus{status:409,body}=>serde_json::from_str::<Value>(body).ok().is_some_and(|v|v["error"]=="managed_finalization_in_progress"),
+        LocalHttpError::Io(_)|LocalHttpError::Timeout(_)|LocalHttpError::Protocol(_)|LocalHttpError::Json(_)|LocalHttpError::ResourceLimit{..}=>true,
+        _=>false,
+    }
+}
+
+pub(super) async fn finish_remote(
     port: u16,
     report: &DelegateReport,
 ) -> Result<DelegateReport, DelegateError> {
     let path = format!("/local/tasks/{}/finish", report.task_id);
     let payload = serde_json::to_value(report)
         .map_err(|e| DelegateError::new(DelegateErrorKind::LocalError, e.to_string()))?;
-    let mut result = post_json(port, &path, &payload, Duration::from_secs(120)).await;
-    for delay in [250, 1000] {
-        if !result.as_ref().err().is_some_and(transient) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-        result = post_json(port, &path, &payload, Duration::from_secs(120)).await;
+    let error=match post_json::<DelegateReport>(port,&path,&payload,Duration::from_secs(120)).await{
+        Ok(saved)=>return Ok(saved),
+        Err(error)=>error,
+    };
+    let reconcile=finish_needs_reconciliation(&error);
+    let status_path=format!("/local/tasks/{}",report.task_id);
+    let deadline=Instant::now()+Duration::from_secs(1800);
+    let mut idle_observations=0;
+    loop{
+        if let Ok(value)=get_json::<Value>(port,&status_path,Duration::from_secs(5)).await{
+            let finalizing=value["finalizing"].as_bool();
+            if let Ok(env)=serde_json::from_value::<TaskEnvelope>(value)
+                &&let Some(saved)=exact_finish_receipt(report,env){return Ok(saved);}
+            if finalizing==Some(false){idle_observations+=1;}else{idle_observations=0;}
+        }else{idle_observations=0;}
+        if !reconcile||idle_observations>=3||Instant::now()>=deadline{break;}
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    result.map_err(|e| classify_http_error(&e, "finalizing managed delegate"))
+    Err(classify_http_error(&error,"finalizing managed delegate; durable completion unconfirmed, no second collection requested"))
 }
 
 pub async fn run_wait(port: u16, id: &str, timeout: u64, format: OutputFormat) -> i32 {
@@ -445,6 +473,14 @@ pub(super) fn rate_limit_error(seconds: u64) -> DelegateError {
 }
 #[cfg(test)]
 mod failure_report_tests {
+    #[test]
+    fn finish_reconciliation_never_reposts_an_ambiguous_collection() {
+        use super::*;
+        assert!(finish_needs_reconciliation(&LocalHttpError::Timeout(120_000)));
+        assert!(finish_needs_reconciliation(&LocalHttpError::HttpStatus{status:409,body:json!({"error":"managed_finalization_in_progress"}).to_string()}));
+        assert!(!finish_needs_reconciliation(&LocalHttpError::HttpStatus{status:409,body:"managed_finalization_in_progress".into()}));
+        assert!(!finish_needs_reconciliation(&LocalHttpError::HttpStatus{status:500,body:"collection failed".into()}));
+    }
     use super::*;
 
     #[test]

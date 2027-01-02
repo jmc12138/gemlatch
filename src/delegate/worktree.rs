@@ -809,6 +809,30 @@ async fn private_directory(lease: &Lease, runtime: &RuntimeState) -> io::Result<
     Ok(directory)
 }
 
+pub async fn archive_unconfirmed_finish(lease:&Lease,runtime:&RuntimeState,raw:&[u8],proof:&[u8])->io::Result<()>{
+    crate::runtime_state::validate_lease(lease)?;
+    let directory=private_directory(lease,runtime).await?;
+    for (name,bytes) in [("unconfirmed-finish-raw.json",raw),("unconfirmed-finish-evidence.json",proof)]{
+        if bytes.len()>crate::budgets::REPORT_BYTES{return Err(io::Error::other("unconfirmed finish archive exceeds report budget"));}
+        let path=directory.join(name);
+        match fs::symlink_metadata(&path){
+            Ok(_)=>{
+                ordinary_file(&path)?;
+                if crate::budgets::read_file(&path,crate::budgets::REPORT_BYTES)?!=bytes{return Err(io::Error::other("unconfirmed finish archive conflict; worktree retained"));}
+            }
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{
+                let mut tmp=private_tempfile(&path)?;
+                tmp.write_all(bytes)?;tmp.as_file().sync_all()?;
+                tmp.persist_noclobber(&path).map_err(|e|e.error)?;
+                #[cfg(unix)]
+                fs::File::open(&directory)?.sync_all()?;
+            }
+            Err(e)=>return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn private_tempfile(path: &Path) -> io::Result<tempfile::NamedTempFile> {
     let temporary = tempfile::NamedTempFile::new_in(
         path.parent()
