@@ -82,8 +82,34 @@ struct SubmitArgs{
 fn parallel_default()->usize{4}fn round_default()->u32{64}fn timeout_default()->u64{7200}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 struct Request{prompt:String,workspace:PathBuf,max_parallel:usize,max_rounds:u32,task_timeout_sec:u64,expected_outputs:Vec<String>}
+
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct DeliveryRecovery{
+ batch_id:String,batch_token:String,item_id:String,task_id:String,report_path:PathBuf,report_sha256:String,
+ commit_sha:String,delivery_tree:String,archive_sha256:String,output_hashes:BTreeMap<String,String>
+}
+impl DeliveryRecovery{
+ fn token(&self)->Res<String>{Ok(model::hash(&serde_json::to_vec(self).map_err(|e|e.to_string())?))}
+}
+fn recovery_items(cp:&BatchCheckpoint,tid:&str,base:&str)->Res<BatchCheckpointItem>{
+ if cp.status!="partial"||cp.origin!=gemlatch::runtime_state::BatchOrigin::LocalHost||cp.paused_reason.is_some()||cp.items.len()<2{return Err("delivery recovery requires exact terminal partial isolated batch".into());}
+ let mut names=BTreeSet::new();let mut ids=BTreeSet::new();let mut indices=BTreeSet::new();let mut found=None;
+ for i in &cp.items{
+  let id=i.task_id.as_deref().ok_or("missing original task ID")?;
+  gemlatch::runtime_state::validate_task_id(id).map_err(|e|e.to_string())?;
+  if !names.insert(&i.id)||!ids.insert(id)||!indices.insert(i.index)||i.base_head.as_deref()!=Some(base)||i.send_phase!="sent"{return Err("original item identity, base or send state mismatch".into());}
+  if id==tid{
+   if i.status!="delivery_incomplete"||i.exit_reason.as_deref()!=Some("delivery_incomplete")||i.exit_code!=Some(gemlatch::delegate::EXIT_LOCAL_ERROR)||
+      i.artifact_status.as_deref()!=Some("worktree_retained")||i.retained_worktree.is_none()||i.commit_sha.is_some()||i.report_path.is_none()||i.isolation_branch.is_none(){return Err("task is not the exact retained incomplete delivery".into());}
+   found=Some(i.clone());
+  }else if !confirmed_complete(i)||i.artifact_status.as_deref()!=Some("verified")||i.commit_sha.as_ref().is_none_or(|v|v.len()!=40||!v.bytes().all(|b|b.is_ascii_hexdigit()))||i.retained_worktree.is_some()||i.worktree_path.is_some(){return Err("another original item is not a verified complete delivery".into());}
+ }
+ found.ok_or_else(||"exact retained task not found".into())
+}
+
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
-struct Stage{batch_id:String,request_hash:String,workspace:PathBuf,attempt:u32,done:bool,reports:Vec<Report>,progress:Value,#[serde(default)]preserved:Vec<BatchCheckpointItem>,#[serde(default)]admission:Option<String>}
+struct Stage{batch_id:String,request_hash:String,workspace:PathBuf,attempt:u32,done:bool,reports:Vec<Report>,progress:Value,#[serde(default)]preserved:Vec<BatchCheckpointItem>,#[serde(default)]admission:Option<String>,#[serde(default)]recovery:Option<DeliveryRecovery>}
 fn missing_checkpoint_safe_to_admit(s:&Stage)->bool{s.admission.as_deref()==Some("not_attempted")&&!s.done&&s.progress.is_null()}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Report{id:String,task_id:String,report_path:PathBuf,summary:String,web_model:Option<String>}
@@ -222,6 +248,7 @@ impl JobEngine{
   if let Err(reason)=model::validate_prompt_version(j.prompt_version){return Ok((false,reason));}
   if j.cancel_requested||!matches!(j.status.as_str(),"paused"|"failed"){return Ok((false,"only paused/failed, non-cancelled native jobs can resume".into()));}
   if let Some(s)=j.active_stage.as_ref().and_then(|name|j.stages.get(name)){
+   if let Some(proof)=&s.recovery{return Ok(match self.recovered_stage(j,j.active_stage.as_deref().unwrap_or_default(),proof){Ok(_)=>(true,"native delivery recovery verified; reattach original stage without replay".into()),Err(e)=>(false,e)});}
    if let Some(cp)=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?{
     if cp.status=="completed"||matches!(cp.status.as_str(),"queued"|"running"){return Ok((true,"reattach the same batch; never resend delivered work".into()));}
     if safe_partial(&cp){return Ok((true,"preserve successful items and retry only provably unsent items after verified cancellation".into()));}
@@ -296,6 +323,117 @@ impl JobEngine{
   }
   Ok(out)
  }
+
+ fn delivery_recovery_candidate(&self,j:&Job,name:&str,tid:&str)->Res<(DeliveryRecovery,BatchCheckpoint)>{
+  use gemlatch::{delegate::DelegateReport,task_bus::TaskStatus,runtime_state::worker_may_be_alive};
+  model::validate_prompt_version(j.prompt_version)?;
+  if j.cancel_requested||j.corrections.contains_key(name){return Err("cancelled or corrected stage cannot adopt recovery".into());}
+  let saved=j.stages.get(name).ok_or("missing original stage")?;
+  let snap=j.works.get(name).and_then(|w|w.snapshot.as_ref()).ok_or("missing original snapshot")?;
+  if !saved.preserved.is_empty()||saved.workspace!=snap.path||saved.admission.as_deref()!=Some("confirmed"){return Err("original stage identity mismatch".into());}
+  let cp=self.runtime.batch_progress(&saved.batch_id).map_err(|e|e.to_string())?.ok_or("missing original checkpoint")?;
+  if cp.batch_id!=saved.batch_id||cp.workspace_root.as_ref().and_then(|p|fs::canonicalize(p).ok()).as_ref()!=Some(&snap.path)||
+      cp.scheduler_pid.is_none_or(|pid|worker_may_be_alive(pid,cp.scheduler_identity.as_deref()))||
+      cp.items.iter().any(|i|i.worker_pid.is_none_or(|pid|worker_may_be_alive(pid,i.process_identity.as_deref()))){
+      return Err("original batch identity or dead-worker proof incomplete".into());
+  }
+  let old=recovery_items(&cp,tid,&snap.base)?;
+  let tasks=self.correction_tasks(j,name)?;
+  let ids:BTreeSet<_>=tasks.iter().map(|t|t.id.as_str()).collect();
+  if tasks.len()!=cp.items.len()||cp.items.iter().any(|i|!ids.contains(i.id.as_str()))||tasks.iter().any(|t|t.write_paths.is_empty()){return Err("original plan/write set mismatch".into());}
+  let task=tasks.iter().find(|t|t.id==old.id).ok_or("missing original task scope")?;
+  let tools=self.manager.current_tools();let bus=tools.task_bus().ok_or("task bus unavailable")?;
+  if bus.active_task_count()!=0||bus.in_flight_calls()!=0||self.active_batches(None)?||!self.runtime.all_leases().map_err(|e|e.to_string())?.is_empty(){return Err("gateway still has active or retained work; complete native task recovery first".into());}
+  let snap_task=bus.get_task(tid).map_err(|e|e.to_string())?;
+  if !snap_task.task.managed||snap_task.task.task_id!=tid||snap_task.task.batch_id.as_deref()!=Some(cp.batch_id.as_str())||snap_task.task.batch_index!=Some(old.index)||
+      snap_task.task.status!=TaskStatus::Completed||snap_task.task.isolation_branch!=old.isolation_branch||
+      snap_task.mcp_heartbeat.in_flight_calls!=0||snap_task.mcp_heartbeat.acceptance_in_flight!=0{
+      return Err("terminal task identity, completion or call proof mismatch".into());
+  }
+
+  let dir=self.runtime.reports().join("recovery").join(tid);
+  let archive_path=dir.join("delivery-incomplete-evidence.json");
+  let archived=gemlatch::budgets::read_file(&archive_path,gemlatch::budgets::REPORT_BYTES).map_err(|e|format!("native retained lease archive missing: {e}"))?;
+  let av:Value=serde_json::from_slice(&archived).map_err(|e|e.to_string())?;
+  let lease:gemlatch::runtime_state::Lease=serde_json::from_value(av["lease"].clone()).map_err(|e|e.to_string())?;
+  let iso_old=lease.isolation.as_ref().ok_or("archived lease lacks isolation")?;
+  let plain=|p:&Path|gemlatch::sandbox::strip_verbatim_prefix(p);
+  if lease.task_id!=tid||plain(&lease.original_root)!=plain(&snap.path)||plain(&iso_old.repo_root)!=plain(&snap.path)||
+     iso_old.base!=snap.base||Some(iso_old.branch.as_str())!=old.isolation_branch.as_deref()||iso_old.export_patch_only||
+     old.retained_worktree.as_ref().map(|p|plain(p)).as_ref()!=Some(&plain(&iso_old.worktree_path))||
+     !plain(&lease.active_root).starts_with(plain(&iso_old.worktree_path))||
+     lease.worker_pid.is_some_and(|pid|worker_may_be_alive(pid,old.process_identity.as_deref()))||
+     iso_old.worktree_path.exists(){return Err("archived retained lease identity or cleanup mismatch".into());}
+  for (file,key) in [("delivery-incomplete-full.json","full_sha256"),("delivery-incomplete-compact.json","compact_sha256")]{
+   let p=dir.join(file);
+   if !fs::symlink_metadata(&p).map_err(|e|e.to_string())?.file_type().is_file(){return Err("invalid original report archive".into());}
+   let bytes=gemlatch::budgets::read_file(&p,gemlatch::budgets::REPORT_BYTES).map_err(|e|e.to_string())?;
+   if av[key].as_str()!=Some(model::hash(&bytes).as_str()){return Err("original incomplete report archive hash mismatch".into());}
+   let r:DelegateReport=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+   if r.task_id!=tid||r.status!=TaskStatus::Completed||r.exit_code!=gemlatch::delegate::EXIT_LOCAL_ERROR||r.exit_reason!="delivery_incomplete"||
+      r.send_phase.as_deref()!=Some("sent")||r.action_required.as_deref()!=Some("Delivery incomplete. Inspect preservation_error and the retained worktree before recovery.")||
+      r.report_copy_error.is_some()||r.report_copy_pending_since.is_some()||
+      r.isolation.as_ref().is_none_or(|v|v.artifact_status.as_deref()!=Some("worktree_retained")||v.retained_worktree.as_ref().map(|p|plain(p)).as_ref()!=Some(&plain(&iso_old.worktree_path))||
+           v.preservation_error.is_none()||v.isolation_branch!=iso_old.branch){return Err("archived report does not prove exact retained sent delivery".into());}
+  }
+  let path=self.runtime.full_report_path(tid).map_err(|e|e.to_string())?;
+  if !fs::symlink_metadata(&path).map_err(|e|e.to_string())?.file_type().is_file(){return Err("recovered report is not a regular file".into());}
+  let path=fs::canonicalize(path).map_err(|e|e.to_string())?;
+  let same_path=|p:Option<&str>|p.and_then(|p|fs::canonicalize(p).ok()).as_ref()==Some(&path);
+  if !same_path(old.report_path.as_deref())||!path.starts_with(self.runtime.reports()){return Err("original report identity mismatch".into());}
+  let bytes=gemlatch::budgets::read_file(&path,gemlatch::budgets::REPORT_BYTES).map_err(|e|e.to_string())?;
+  let full:DelegateReport=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+  let compact=self.runtime.completed_report(tid).map_err(|e|e.to_string())?.ok_or("missing native recovered receipt")?;
+  let iso=full.isolation.as_ref().ok_or("missing native isolation recovery")?;
+  let sha=iso.commit_sha.as_ref().ok_or("native recovery has no verified commit")?;
+  let tree=iso.delivery_tree.as_ref().ok_or("native recovery has no verified delivery tree")?;
+  let matching=|r:&DelegateReport|r.task_id==tid&&r.status==TaskStatus::Completed&&r.exit_code==0&&r.exit_reason=="completed"&&
+      r.send_phase.as_deref()==Some("sent")&&r.action_required.is_none()&&!r.partial_output&&r.report_copy_error.is_none()&&r.report_copy_pending_since.is_none()&&
+      same_path(r.report_path.as_deref())&&r.target_id==full.target_id&&r.chat_url==full.chat_url&&
+      r.isolation.as_ref().is_some_and(|v|v.artifact_status.as_deref()==Some("verified")&&v.retained_worktree.is_none()&&v.preservation_error.is_none()&&
+         Some(v.isolation_branch.as_str())==old.isolation_branch.as_deref()&&v.commit_sha.as_ref()==Some(sha)&&v.delivery_tree.as_ref()==Some(tree));
+  if !matching(&full)||!matching(&compact)||old.target_id.as_ref().is_some_and(|id|full.target_id.as_ref()!=Some(id)){return Err("native recovered report is not verified terminal evidence".into());}
+  let hashes=staging::verify_recovered_commit(snap,task,tid,sha,tree,&j.request.workspace)?;
+  let proof=DeliveryRecovery{batch_id:cp.batch_id.clone(),batch_token:RuntimeState::batch_state_token(&cp),item_id:old.id.clone(),task_id:tid.into(),report_path:path,
+       report_sha256:model::hash(&bytes),commit_sha:sha.clone(),delivery_tree:tree.clone(),archive_sha256:model::hash(&archived),output_hashes:hashes};
+  let mut composite=cp;
+  let item=composite.items.iter_mut().find(|i|i.task_id.as_deref()==Some(tid)).ok_or("missing recovered item")?;
+  item.status="completed".into();item.exit_code=Some(0);item.exit_reason=Some("completed".into());item.artifact_status=Some("verified".into());item.commit_sha=Some(sha.clone());
+  item.retained_worktree=None;item.worktree_path=None;item.error=None;item.summary=Some("Native delivery recovered; quality review pending".into());
+  composite.status="completed".into();
+  self.report(&composite,&saved.workspace)?;
+  Ok((proof,composite))
+ }
+ fn recovered_stage(&self,j:&Job,name:&str,proof:&DeliveryRecovery)->Res<BatchCheckpoint>{
+  let (current,cp)=self.delivery_recovery_candidate(j,name,&proof.task_id)?;
+  if &current!=proof{return Err("native delivery recovery evidence changed; no replay".into());}
+  Ok(cp)
+ }
+ fn recover_delivery(&self,id:&str,tid:&str,dry_run:bool,revision:Option<u64>,token:Option<&str>)->Res<Value>{
+  let _lock=self.lock.lock().map_err(|_|"job store lock poisoned")?;let mut j=self.read(id)?;
+  if let Some((name,proof))=j.stages.iter().find_map(|(name,s)|s.recovery.as_ref().filter(|v|v.task_id==tid).map(|v|(name,v))){
+   let actual=proof.token()?;
+   if !dry_run&&token!=Some(actual.as_str()){return Err("existing delivery recovery token mismatch".into());}
+   return Ok(json!({"job_id":id,"revision":j.revision,"status":j.status,"dry_run":dry_run,"allowed":false,"already_adopted":true,"stage":name,"delivery_token":actual,"reason":"native recovery already adopted; inspect job status or safe resume"}));
+  }
+  let candidate=(||->Res<(String,DeliveryRecovery)>{
+   if j.status!="paused"||j.cancel_requested||self.active(){return Err("delivery adoption requires idle gateway and paused noncancelled job".into());}
+   let name=j.active_stage.as_ref().ok_or("missing active stage")?;
+   let work=j.works.get(name).ok_or("missing original work")?;
+   if work.published||work.deliveries.is_some()||j.stages.get(name).is_none_or(|s|s.done||s.recovery.is_some()){return Err("stage already staged or recovered".into());}
+   let (proof,_)=self.delivery_recovery_candidate(&j,name,tid)?;
+   Ok((name.clone(),proof))
+  })();
+  let (name,proof)=match candidate{Ok(v)=>v,Err(e)=>return if dry_run{Ok(json!({"job_id":id,"revision":j.revision,"dry_run":true,"allowed":false,"reason":e}))}else{Err(e)}};
+  let actual=proof.token()?;
+  if dry_run{return Ok(json!({"job_id":id,"revision":j.revision,"dry_run":true,"allowed":true,"stage":name,"task_id":tid,"batch_state_token":proof.batch_token,"delivery_token":actual,
+     "report_sha256":proof.report_sha256,"commit_sha":proof.commit_sha,"output_hashes":proof.output_hashes,"reason":"native verified delivery only; original sent task never replayed; independent quality review still required"}));}
+  if revision!=Some(j.revision)||token!=Some(actual.as_str()){return Err("delivery adoption refused: obtain current preview revision and exact delivery token".into());}
+  j.stages.get_mut(&name).ok_or("missing original stage")?.recovery=Some(proof);
+  j.status="queued".into();j.error=None;j.retry_unsent=false;j.revision+=1;j.updated_at=now();atomic(&self.path(id)?,&j)?;
+  self.wake.notify_one();self.change.send_modify(|v|*v=v.wrapping_add(1));Ok(j.status())
+ }
+
  fn correction_preview(&self,j:&Job,failed_id:&str,instruction:&str,corrected_inputs:&[CorrectedInput],continue_chat:bool)->Res<(String,IsolatedCorrection,usize)>{
   model::validate_prompt_version(j.prompt_version)?;
   if j.status!="paused"||j.cancel_requested||instruction.trim().is_empty()||instruction.len()>8000{return Err("correction requires a paused, noncancelled Job and explicit bounded instruction".into());}
@@ -433,6 +571,11 @@ impl JobEngine{
   let request_hash=model::hash(&serde_json::to_vec(&tasks).map_err(|e|e.to_string())?);
   let mut s=if let Some(s)=j.stages.get(name){if s.request_hash!=request_hash||s.workspace!=workspace{return Err("stage replay identity mismatch".into())}s.clone()}else{Stage{batch_id:format!("{}-{name}",j.job_id),request_hash,workspace:workspace.to_path_buf(),admission:Some("not_attempted".into()),..Default::default()}};
   if !model::valid_id(&s.batch_id){return Err("invalid child batch id".into())}
+  if let Some(proof)=s.recovery.as_ref(){
+   let cp=self.recovered_stage(j,name,proof)?;let reports=self.report(&cp,workspace)?;
+   if !s.done{s.done=true;s.reports=reports.iter().cloned().map(|mut r|{r.summary=bounded(&r.summary,1800);r}).collect();j.stages.insert(name.into(),s);j.active_stage=None;self.save(j)?;self.set_batch(None);}
+   return Ok((reports,cp));
+  }
   if s.done{let cp=self.runtime.batch_progress(&s.batch_id).map_err(|e|e.to_string())?.ok_or("completed stage checkpoint missing")?;let combined=combine(&s,cp)?;let reports=self.report(&combined,workspace)?;return Ok((reports,combined));}
   j.active_stage=Some(name.into());j.status=if name.contains("review")||name.contains("-v")||name.ends_with("-final"){"reviewing"}else if name.contains("plan"){"planning"}else{"executing"}.into();j.stages.insert(name.into(),s.clone());self.save(j)?;
   self.set_batch(Some(s.batch_id.clone()));
@@ -702,6 +845,7 @@ fn tools()->Vec<Value>{let id=json!({"job_id":{"type":"string"}});vec![
  tool_schema("job_health","Read gateway, Job engine and active/pending job health; no shell or browser operations.",json!({}),&[]),
  tool_schema("job_pool_prepare","Automatically prepare one Lead and four Gemini worker chat pages. Idle gateway only; reuse existing verified conversations, close only surplus verified idle Gemini chat pages and open only missing pages. No prompts, approvals or verification actions.",json!({}),&[]),
  tool_schema("job_resume","Safe recovery. dry_run first; actual resume requires exact returned revision, never replays sent/ambiguous stages.",json!({"job_id":{"type":"string"},"dry_run":{"type":"boolean"},"expected_revision":{"type":"integer"}}),&["job_id"]),
+ tool_schema("job_recover_delivery","Adopt one natively recovered previously sent isolated delivery, without replay; requires successful task recovery, dry-run revision and exact delivery token. Quality review still required.",json!({"job_id":{"type":"string"},"task_id":{"type":"string"},"dry_run":{"type":"boolean"},"expected_revision":{"type":"integer"},"expected_delivery_token":{"type":"string"}}),&["job_id","task_id"]),
  tool_schema("job_repair","Operator-authorized distinct correction of one known terminal failed sent item in an isolated write wave. Never replays original sent work. Preserves successful verified commits. Preview and exact revision/batch token required.",json!({"job_id":{"type":"string"},"failed_id":{"type":"string"},"instruction":{"type":"string"},"dry_run":{"type":"boolean"},"expected_revision":{"type":"integer"},"expected_batch_state_token":{"type":"string"},"continue_chat":{"type":"boolean"},"corrected_inputs":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"before_sha256":{"type":"string"},"after_sha256":{"type":"string"}},"required":["path","before_sha256","after_sha256"],"additionalProperties":false}}}),&["job_id","failed_id","instruction"])
 ]}
 fn rpc_result(id:Value,v:Value)->Value{json!({"jsonrpc":"2.0","id":id,"result":v})}
@@ -717,6 +861,7 @@ async fn dispatch(engine:&Arc<JobEngine>,name:&str,a:Value)->Res<Value>{
   "job_health"=>{let t=engine.manager.current_tools();Ok(json!({"status":"ok","engine":"rust_native","glm_json_repair":std::env::var_os(format_repair::CONFIG).is_some(),"fixed_conversation_lanes":std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(),"execution_worker_cap":engine.manager.max_global_workers.min(if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){4}else{usize::MAX}),"lead_lane_cap":if std::env::var_os("GEMLATCH_FIXED_CHAT_LANES_FILE").is_some(){1}else{0},"dedicated_browser_pool":std::env::var("GEMLATCH_DEDICATED_BROWSER_POOL").is_ok_and(|v|v=="1"),"workspace":t.root(),"active_job":engine.active(),"worker_cap":engine.manager.max_global_workers,"shell_exec":engine.manager.allow_shell_exec,"active_tasks":t.task_bus().map(|b|b.active_task_ids()).unwrap_or_default(),"legacy_active_batches":engine.active_batches(engine.owner.lock().expect("job owner lock").batch.as_deref())?}))},
   "job_pool_prepare"=>{let t=engine.manager.current_tools();if engine.active()||engine.active_batches(None)?||t.task_bus().is_some_and(|b|b.active_task_count()>0||b.in_flight_calls()>0){return Err("gateway busy; pool preparation deferred".into());}gemlatch::delegate::prepare_fixed_chat_pool(engine.port,9222).await},
   "job_resume"=>engine.resume(jid()?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64()),
+  "job_recover_delivery"=>engine.recover_delivery(jid()?,a["task_id"].as_str().ok_or("task_id required")?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64(),a["expected_delivery_token"].as_str()),
   "job_repair"=>engine.correct(jid()?,a["failed_id"].as_str().ok_or("failed_id required")?,a["instruction"].as_str().ok_or("instruction required")?,a["dry_run"].as_bool().unwrap_or(true),a["expected_revision"].as_u64(),a["expected_batch_state_token"].as_str(), &serde_json::from_value::<Vec<CorrectedInput>>(a.get("corrected_inputs").cloned().unwrap_or(json!([]))).map_err(|_|"invalid corrected_inputs")?,a["continue_chat"].as_bool().unwrap_or(false)),
   _=>Err("unknown job tool".into())
  }
@@ -800,6 +945,21 @@ mod tests {
    cp.items[1]=bad.clone();cp.items[1].retained_worktree=Some(PathBuf::from("retained"));assert!(correction_items(&cp,"bad",base).is_err());
    cp.items[1]=bad;cp.items[0].base_head=Some("different".into());assert!(correction_items(&cp,"bad",base).is_err());
  }
+
+ #[test]
+ fn retained_delivery_recovery_only_accepts_exact_sent_partial_item(){
+  let base="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  let good=BatchCheckpointItem{id:"good".into(),index:0,task_id:Some("t_aaa".into()),status:"completed".into(),send_phase:"sent".into(),exit_code:Some(0),base_head:Some(base.into()),commit_sha:Some("b".repeat(40)),artifact_status:Some("verified".into()),..Default::default()};
+  let target=BatchCheckpointItem{id:"retained".into(),index:1,task_id:Some("t_bbb".into()),status:"delivery_incomplete".into(),send_phase:"sent".into(),exit_code:Some(gemlatch::delegate::EXIT_LOCAL_ERROR),exit_reason:Some("delivery_incomplete".into()),base_head:Some(base.into()),artifact_status:Some("worktree_retained".into()),retained_worktree:Some(PathBuf::from("retained")),isolation_branch:Some("gemlatch/t_bbb".into()),report_path:Some("report.json".into()),..Default::default()};
+  let mut cp=BatchCheckpoint{status:"partial".into(),items:vec![good,target.clone()],..Default::default()};
+  assert_eq!(recovery_items(&cp,"t_bbb",base).unwrap(),target);
+  assert!(!safe_partial(&cp));assert!(correction_items(&cp,"retained",base).is_err());
+  for phase in ["not_sent","send_state_unknown"]{cp.items[1].send_phase=phase.into();assert!(recovery_items(&cp,"t_bbb",base).is_err());}
+  cp.items[1]=target.clone();cp.items[1].index=0;assert!(recovery_items(&cp,"t_bbb",base).is_err());
+  cp.items[1]=target.clone();cp.items[1].retained_worktree=None;assert!(recovery_items(&cp,"t_bbb",base).is_err());
+  cp.items[1]=target.clone();cp.items[0].artifact_status=None;assert!(recovery_items(&cp,"t_bbb",base).is_err());
+ }
+
  #[test]
  fn serial_review_correction_requires_terminal_specific_needs_input(){
   let i=BatchCheckpointItem{id:"one".into(),status:"needs_input".into(),send_phase:"sent".into(),exit_reason:Some("needs_input".into()),exit_code:Some(3),task_id:Some("task_test".into()),report_path:Some("report.json".into()),..Default::default()};

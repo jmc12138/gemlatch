@@ -1069,6 +1069,8 @@ impl WorkspaceManager {
             bus.public_snapshot(bus.get_task(&lease.task_id).map_err(internal)?)
                 .task
         };
+        let retry_delivery=incomplete_delivery(&report)&&task.status==TaskStatus::Completed;
+        if retry_delivery{archive_incomplete_delivery(runtime,lease).map_err(internal)?;}
         report.reconcile_task(&task);
         let success = report.status == TaskStatus::Completed && report.exit_code == EXIT_COMPLETED;
         report.isolation = worktree::collect(lease, runtime, success, current.redactor())
@@ -1086,6 +1088,9 @@ impl WorkspaceManager {
                 report.exit_reason = "delivery_incomplete".into();
             }
             report.action_required=Some("Delivery incomplete. Inspect preservation_error and the retained worktree before recovery.".into());
+        }
+        if retry_delivery&&report.exit_code==EXIT_COMPLETED&&report.isolation.as_ref().is_some_and(|v|v.artifact_status.as_deref()==Some("verified")&&v.retained_worktree.is_none()&&v.preservation_error.is_none()&&v.commit_sha.is_some()){
+            report.action_required=None;report.partial_output=false;
         }
         if report.report_copy_pending_since.is_some() {
             report.report_copy_pending_since = Some(unix_now());
@@ -1502,6 +1507,44 @@ fn valid_batch_token(token: &str) -> bool {
 fn terminal_lane_index_matches(task_index: Option<usize>, checkpoint_index: usize) -> bool {
     task_index == Some(checkpoint_index)
 }
+
+fn incomplete_delivery(report:&DelegateReport)->bool{
+    report.status==TaskStatus::Completed&&report.exit_code==EXIT_LOCAL_ERROR&&report.exit_reason=="delivery_incomplete"&&
+        report.action_required.as_deref()==Some("Delivery incomplete. Inspect preservation_error and the retained worktree before recovery.")&&
+        report.isolation.as_ref().is_some_and(|v|v.artifact_status.as_deref()==Some("worktree_retained")&&v.retained_worktree.is_some()&&v.preservation_error.is_some())
+}
+fn archive_incomplete_delivery(runtime:&RuntimeState,lease:&Lease)->std::io::Result<()>{
+    use std::io::Write;
+    use sha2::{Digest,Sha256};
+    let dir=gemlatch::runtime_state::make_directory(&runtime.reports().join("recovery").join(&lease.task_id))?;
+    let marker=dir.join("delivery-incomplete-evidence.json");
+    let read=|p:&Path|gemlatch::budgets::read_file(p,gemlatch::budgets::REPORT_BYTES);
+    let hash=|b:&[u8]|Sha256::digest(b).iter().map(|x|format!("{x:02x}")).collect::<String>();
+    let save=|path:&Path,bytes:&[u8]|->std::io::Result<()>{
+        if path.exists(){if read(path)?==bytes{return Ok(());}return Err(std::io::Error::other("incomplete delivery archive conflict"));}
+        let mut tmp=tempfile::NamedTempFile::new_in(&dir)?;
+        tmp.write_all(bytes)?;tmp.as_file().sync_all()?;tmp.persist_noclobber(path).map_err(|e|e.error)?;Ok(())
+    };
+    let full_archive=dir.join("delivery-incomplete-full.json");
+    let compact_archive=dir.join("delivery-incomplete-compact.json");
+    if marker.exists(){
+        let v:Value=serde_json::from_slice(&read(&marker)?)?;
+        if v["lease"]["task_id"]!=lease.task_id||v["full_sha256"]!=hash(&read(&full_archive)?)||v["compact_sha256"]!=hash(&read(&compact_archive)?){
+            return Err(std::io::Error::other("incomplete delivery archive identity or hash mismatch"));
+        }
+        return Ok(());
+    }
+    let full=read(&runtime.full_report_path(&lease.task_id)?)?;
+    let compact=read(&runtime.reports().join(format!("{}.compact.json",lease.task_id)))?;
+    let original:DelegateReport=serde_json::from_slice(&full)?;
+    let original_compact:DelegateReport=serde_json::from_slice(&compact)?;
+    if original.task_id!=lease.task_id||original_compact.task_id!=lease.task_id||!incomplete_delivery(&original)||!incomplete_delivery(&original_compact){
+        return Err(std::io::Error::other("original incomplete delivery report identity mismatch"));
+    }
+    save(&full_archive,&full)?;save(&compact_archive,&compact)?;
+    save(&marker,&serde_json::to_vec(&json!({"lease":lease,"full_sha256":hash(&full),"compact_sha256":hash(&compact)}))?)
+}
+
 fn terminal_lane_tuple(status: TaskStatus, code: i32, reason: &str, checkpoint_status: &str) -> bool {
     matches!((status, code, reason, checkpoint_status),
         (TaskStatus::Completed, 0, "completed", "completed")

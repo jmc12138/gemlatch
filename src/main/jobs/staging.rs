@@ -152,6 +152,44 @@ pub(super) fn collect(s:&Snapshot,tasks:&[Task],items:&[BatchCheckpointItem],iso
     }
     Ok(deliveries)
 }
+
+pub(super) fn verify_recovered_commit(s:&Snapshot,t:&Task,tid:&str,sha:&str,tree:&str,source:&Path)->Res<BTreeMap<String,String>>{
+    use sha2::{Digest,Sha256};
+    let hash_id=|v:&str|v.len()==40&&v.bytes().all(|b|b.is_ascii_hexdigit());
+    gemlatch::runtime_state::validate_task_id(tid).map_err(|e|e.to_string())?;
+    if !hash_id(sha)||!hash_id(tree)||t.write_paths.is_empty()||
+       text(&s.path,&["rev-parse",&format!("refs/gemlatch/deliveries/{tid}")])?!=sha||
+       text(&s.path,&["rev-parse",&format!("{sha}^")])?!=s.base||
+       text(&s.path,&["rev-parse",&format!("{sha}^{{tree}}")])?!=tree{
+        return Err("recovered delivery commit, tree or ancestry mismatch".into());
+    }
+    let changed=safe_files(git(&s.path,&["diff","--name-only","-z",&s.base,sha])?)?;
+    let permitted: BTreeSet<_>=t.write_paths.iter().cloned().collect();
+    if !changed.is_subset(&permitted){return Err("recovered worker changed paths outside its fence".into());}
+    let mut out=BTreeMap::new();
+    for p in &t.write_paths{
+        model::rel(p)?;
+        let spec=format!("{sha}:{p}");
+        let mode=text(&s.path,&["ls-tree",sha,"--",p])?;
+        if !(mode.starts_with("100644 blob ")||mode.starts_with("100755 blob ")){return Err("recovered delivery is not a regular blob".into());}
+        let count=text(&s.path,&["cat-file","-s",&spec])?.parse::<u64>().map_err(|e|e.to_string())?;
+        if count>model::MAX_FILE_BYTES{return Err("recovered blob exceeds 512 MiB".into());}
+        let mut child=git_cmd(&s.path).args(["cat-file","blob",&spec]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
+        let mut stdout=child.stdout.take().ok_or("missing git output")?.take(count+1);
+        let mut h=Sha256::new();let mut n=0u64;let mut buf=[0u8;128*1024];
+        let read=(||->std::io::Result<()>{loop{let k=stdout.read(&mut buf)?;if k==0{break;}n+=k as u64;h.update(&buf[..k]);}Ok(())})();
+        if read.is_err()||n!=count{let _=child.kill();let _=child.wait();return Err("recovered blob size/read mismatch".into());}
+        if !child.wait().map_err(|e|e.to_string())?.success(){return Err("recovered blob retrieval failed".into());}
+        let hash=h.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let dest=model::target(source,p)?;
+        let prior=s.before.get(p).ok_or("missing original output precondition")?;
+        let actual=existing(&dest)?;
+        if &actual!=prior&&actual.as_deref()!=Some(hash.as_str()){return Err(format!("concurrent user edit preserved: {p}"));}
+        if out.insert(p.clone(),hash).is_some(){return Err("duplicate recovered output path".into());}
+    }
+    Ok(out)
+}
+
 fn existing(path:&Path)->Res<Option<String>>{
     if path.exists(){if !path.is_file(){return Err("output conflicts with non-file".into());}Ok(Some(model::hash_file(path)?))}else{Ok(None)}
 }
@@ -265,6 +303,23 @@ mod tests{
   assert_eq!(text(&r,&["rev-parse","HEAD"]).unwrap(),before);assert_eq!(fs::read_to_string(r.join("input.txt")).unwrap(),"dirty change");
   assert!(snapshot(&r,&r.join(".mcp-trash/next-wave"),&tasks).is_ok());
  }
+
+ #[test]
+ fn recovered_commit_hashes_exact_fence_and_preimage(){
+  let d=tempfile::tempdir().unwrap();let r=fs::canonicalize(d.path()).unwrap();fs::write(r.join("input.txt"),"input").unwrap();
+  let t=task();let s=snapshot(&r,&r.join(".mcp-trash/recovery-test"),std::slice::from_ref(&t)).unwrap();
+  fs::write(s.path.join("out.txt"),"recovered bytes").unwrap();git(&s.path,&["add","--","out.txt"]).unwrap();git(&s.path,&["commit","-qm","delivery"]).unwrap();
+  let sha=text(&s.path,&["rev-parse","HEAD"]).unwrap();let tree=text(&s.path,&["rev-parse","HEAD^{tree}"]).unwrap();
+  git(&s.path,&["update-ref","refs/gemlatch/deliveries/t_abc123",&sha]).unwrap();
+  let h=verify_recovered_commit(&s,&t,"t_abc123",&sha,&tree,&r).unwrap();
+  assert_eq!(h.get("out.txt"),Some(&model::hash(b"recovered bytes")));assert!(!r.join("out.txt").exists());
+  assert!(verify_recovered_commit(&s,&t,"t_def456",&sha,&tree,&r).is_err());
+  assert!(verify_recovered_commit(&s,&t,"t_abc123",&sha,&"0".repeat(40),&r).is_err());
+  let mut wrong=t.clone();wrong.write_paths=vec!["input.txt".into()];assert!(verify_recovered_commit(&s,&wrong,"t_abc123",&sha,&tree,&r).is_err());
+  fs::write(r.join("out.txt"),"user edit").unwrap();assert!(verify_recovered_commit(&s,&t,"t_abc123",&sha,&tree,&r).is_err());
+  assert_eq!(fs::read_to_string(r.join("out.txt")).unwrap(),"user edit");
+ }
+
  #[test]
  fn publish_conflict_and_replay(){let d=tempfile::tempdir().unwrap();let r=fs::canonicalize(d.path()).unwrap();let src=r.join("deliver");fs::write(&src,"new").unwrap();let ds=[Delivery{path:"out.txt".into(),source:src,prior:None,sha256:model::hash(b"new"),bytes:3}];assert!(publish(&r,&ds).is_ok());assert!(publish(&r,&ds).is_ok());fs::write(r.join("out.txt"),"user edit").unwrap();assert!(publish(&r,&ds).is_err());}
 }

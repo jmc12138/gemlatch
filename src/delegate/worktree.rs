@@ -1,15 +1,17 @@
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::clock::{TimeDelta, Utc};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::git_diff::git;
-use crate::process::{CaptureMode, run_with_capture};
+use crate::process::{CaptureMode, ProcessResult, run_with_capture, run_with_stdout_file};
 use crate::read_output::sha256_hex;
 use crate::redact::Redactor;
 use crate::runtime_state::{
@@ -18,7 +20,8 @@ use crate::runtime_state::{
 };
 use crate::sandbox::strip_verbatim_prefix;
 
-const MAX_PATCH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DIAGNOSTIC_BYTES: usize = 8 * 1024 * 1024;
+const PATCH_TIMEOUT_MS: u64 = 300_000;
 
 pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io::Result<Lease> {
     crate::runtime_state::validate_task_id(id)?;
@@ -307,6 +310,8 @@ struct Preservation {
     base: String,
     tree: String,
     patch_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    patch_bytes: Option<u64>,
     #[serde(default)]
     cleanup_allowed: bool,
 }
@@ -366,6 +371,7 @@ async fn collect_preserved(
             base: isolation.base.clone(),
             tree: String::new(),
             patch_sha256: String::new(),
+            patch_bytes: None,
             cleanup_allowed: false,
         })?,
     )?;
@@ -377,20 +383,20 @@ async fn collect_preserved(
     )
     .await?;
     let recovery = private.join("recovery.patch");
-    let patch = tree_diff(isolation, runtime, &full_tree, FULL_SCOPE, true).await?;
-    private_write(&recovery, patch.as_bytes())?;
-    let rebuilt = replay_patch(isolation, runtime, &recovery).await?;
+    let recovery_fingerprint = export_patch(isolation, runtime, &full_tree, FULL_SCOPE, &recovery).await?;
+    let rebuilt = replay_verified_patch(isolation, runtime, &recovery, &recovery_fingerprint).await?;
     if rebuilt != full_tree {
         return Err(io::Error::other(
             "recovery patch did not reconstruct the complete worktree tree",
         ));
     }
-    let digest = sha256_hex(patch.as_bytes());
+    let digest = recovery_fingerprint.sha256.clone();
     let mut preservation = Preservation {
         task_id: lease.task_id.clone(),
         base: isolation.base.clone(),
         tree: full_tree.clone(),
         patch_sha256: digest.clone(),
+        patch_bytes: Some(recovery_fingerprint.bytes),
         cleanup_allowed: false,
     };
     private_write(
@@ -453,22 +459,17 @@ async fn collect_preserved(
         std::ffi::OsString::from(":(exclude,glob)**/.runtime/**"),
     ];
     let deliverable_tree = capture_tree(isolation, runtime, false).await?;
-    let delivery = tree_diff(isolation, runtime, &deliverable_tree, &scopes, true).await?;
     let delivery_path = private.join("delivery.patch");
-    private_write(&delivery_path, delivery.as_bytes())?;
-    let delivery_tree = if delivery == patch {
-        if crate::budgets::read_file(&delivery_path, MAX_PATCH_BYTES)? != patch.as_bytes() {
-            return Err(io::Error::other(
-                "saved delivery patch changed during verification",
-            ));
-        }
+    let delivery_fingerprint = export_patch(isolation, runtime, &deliverable_tree, &scopes, &delivery_path).await?;
+    let delivery_tree = if delivery_fingerprint == recovery_fingerprint {
+        verify_patch_fingerprint(&delivery_path, &delivery_fingerprint).await?;
         rebuilt
     } else {
-        replay_patch(isolation, runtime, &delivery_path).await?
+        replay_verified_patch(isolation, runtime, &delivery_path, &delivery_fingerprint).await?
     };
     result.delivery_tree = Some(delivery_tree.clone());
     result.delivery_patch_path = Some(delivery_path);
-    let stat = checked(
+    let stat = bounded_diagnostic(
         isolation_git(&isolation.worktree_path, runtime).args([
             "diff",
             "--no-ext-diff",
@@ -481,23 +482,19 @@ async fn collect_preserved(
         64 * 1024,
     )
     .await?;
-    result.diff_stat = redactor.redact(crate::redact::TextKind::Source, &stat);
-    let diagnostic = tree_diff(isolation, runtime, &delivery_tree, FULL_SCOPE, false).await?;
-    let binary = diagnostic.contains("Binary files ");
-    let (diagnostic, hits) = redactor.redact_diff(&diagnostic);
-    let applicable = hits == 0 && !binary;
+    result.diff_stat = stat.map(|stat|redactor.redact(crate::redact::TextKind::Source, &stat))
+        .unwrap_or_else(||"Verified delivery; diff stat exceeds diagnostic display budget.".into());
+    let diagnostic = bounded_diagnostic(
+        &mut tree_diff_command(isolation, runtime, &delivery_tree, FULL_SCOPE, false),
+        "summarize complete delivery patch",
+        MAX_DIAGNOSTIC_BYTES,
+    ).await?;
+    let (diagnostic, applicable) = inspection_patch(diagnostic, redactor);
     let path = runtime.reports().join(format!(
         "{}.{}",
         lease.task_id,
         if success { "patch" } else { "failed.patch" }
     ));
-    let diagnostic = if applicable {
-        diagnostic
-    } else {
-        format!(
-            "# Inspection only: redacted or binary content; use the private verified recovery artifact.\n{diagnostic}"
-        )
-    };
     write_atomic(&path, diagnostic.as_bytes())?;
     result.patch_path = Some(path);
     result.patch_applicable = applicable;
@@ -598,13 +595,13 @@ async fn capture_tree(
     .await
 }
 
-async fn tree_diff<S: AsRef<std::ffi::OsStr>>(
+fn tree_diff_command<S: AsRef<std::ffi::OsStr>>(
     isolation: &Isolation,
     runtime: &RuntimeState,
     tree: &str,
     scope: &[S],
     binary: bool,
-) -> io::Result<String> {
+) -> Command {
     let mut cmd = isolation_git(&isolation.worktree_path, runtime);
     cmd.args([
         "diff",
@@ -617,12 +614,118 @@ async fn tree_diff<S: AsRef<std::ffi::OsStr>>(
         cmd.arg("--binary");
     }
     cmd.args([&isolation.base, tree]).args(scope);
-    checked(
-        &mut cmd,
-        "export complete isolated changes",
-        MAX_PATCH_BYTES,
-    )
-    .await
+    cmd
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PatchFingerprint {
+    bytes: u64,
+    sha256: String,
+}
+
+fn ordinary_file(path: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::other("recovery artifact is not an ordinary file; worktree retained"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x0400 != 0 {
+            return Err(io::Error::other("recovery artifact is a reparse point; worktree retained"));
+        }
+    }
+    Ok(metadata)
+}
+
+fn fingerprint_file(path: &Path) -> io::Result<PatchFingerprint> {
+    let expected_len = ordinary_file(path)?.len();
+    let mut file = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 { break; }
+        bytes = bytes.checked_add(count as u64).ok_or_else(||io::Error::other("patch size overflow"))?;
+        if bytes > expected_len {
+            return Err(io::Error::other("recovery artifact changed while hashing"));
+        }
+        hash.update(&buffer[..count]);
+    }
+    if bytes != expected_len || file.metadata()?.len() != bytes || ordinary_file(path)?.len() != bytes {
+        return Err(io::Error::other("recovery artifact length changed while hashing"));
+    }
+    Ok(PatchFingerprint { bytes, sha256: hash.finalize().iter().map(|b|format!("{b:02x}")).collect() })
+}
+
+async fn patch_fingerprint(path: &Path) -> io::Result<PatchFingerprint> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || fingerprint_file(&path)).await.map_err(io::Error::other)?
+}
+
+async fn verify_patch_fingerprint(path: &Path, expected: &PatchFingerprint) -> io::Result<()> {
+    if patch_fingerprint(path).await? != *expected {
+        return Err(io::Error::other("saved patch changed during verification; worktree retained"));
+    }
+    Ok(())
+}
+
+async fn export_patch<S: AsRef<std::ffi::OsStr>>(
+    isolation: &Isolation,
+    runtime: &RuntimeState,
+    tree: &str,
+    scope: &[S],
+    path: &Path,
+) -> io::Result<PatchFingerprint> {
+    let temporary = private_tempfile(path)?;
+    let mut file = tokio::fs::File::from_std(temporary.reopen()?);
+    let (result, stdout_sha256) = run_with_stdout_file(
+        tree_diff_command(isolation, runtime, tree, scope, true),
+        PATCH_TIMEOUT_MS,
+        4096,
+        CancellationToken::new(),
+        &mut file,
+    ).await?;
+    process_succeeded(&result, "export complete isolated changes")?;
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+    let fingerprint = PatchFingerprint { bytes: result.stdout_total_bytes, sha256: stdout_sha256 };
+    verify_patch_fingerprint(temporary.path(), &fingerprint).await?;
+    persist_private(temporary, path)?;
+    verify_patch_fingerprint(path, &fingerprint).await?;
+    Ok(fingerprint)
+}
+
+async fn replay_verified_patch(
+    isolation: &Isolation,
+    runtime: &RuntimeState,
+    patch: &Path,
+    expected: &PatchFingerprint,
+) -> io::Result<String> {
+    verify_patch_fingerprint(patch, expected).await?;
+    let tree = replay_patch(isolation, runtime, patch).await?;
+    verify_patch_fingerprint(patch, expected).await?;
+    Ok(tree)
+}
+
+fn inspection_patch(diagnostic: Option<String>, redactor: &Redactor) -> (String, bool) {
+    let Some(diagnostic) = diagnostic else {
+        return ("# Inspection only: complete diff exceeds diagnostic display budget; use the private verified recovery artifact.\n".into(), false);
+    };
+    let binary = diagnostic.contains("Binary files ");
+    let (diagnostic, hits) = redactor.redact_diff(&diagnostic);
+    let applicable = hits == 0 && !binary;
+    let prefix = "# Inspection only: redacted or binary content; use the private verified recovery artifact.\n";
+    if diagnostic.len() > MAX_DIAGNOSTIC_BYTES.saturating_sub(if applicable {0} else {prefix.len()}) {
+        return ("# Inspection only: redacted diff exceeds diagnostic display budget; use the private verified recovery artifact.\n".into(), false);
+    }
+    if applicable {
+        (diagnostic, true)
+    } else {
+        (format!("{prefix}{diagnostic}"), false)
+    }
 }
 
 async fn replay_patch(
@@ -641,13 +744,14 @@ async fn replay_patch(
     )
     .await?;
     if fs::metadata(patch)?.len() != 0 {
-        checked(
+        checked_with_timeout(
             isolation_git(&isolation.worktree_path, runtime)
                 .env("GIT_INDEX_FILE", &index)
                 .args(["apply", "--cached", "--binary", "--whitespace=nowarn", "--"])
                 .arg(strip_verbatim_prefix(patch)),
             "verify recovery patch application",
             4096,
+            PATCH_TIMEOUT_MS,
         )
         .await?;
     }
@@ -705,9 +809,8 @@ async fn private_directory(lease: &Lease, runtime: &RuntimeState) -> io::Result<
     Ok(directory)
 }
 
-fn private_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    let mut temporary = tempfile::NamedTempFile::new_in(
+fn private_tempfile(path: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let temporary = tempfile::NamedTempFile::new_in(
         path.parent()
             .ok_or_else(|| io::Error::other("missing private parent"))?,
     )?;
@@ -718,7 +821,10 @@ fn private_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    temporary.write_all(bytes)?;
+    Ok(temporary)
+}
+
+fn persist_private(temporary: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|e| e.error)?;
     #[cfg(unix)]
@@ -726,8 +832,13 @@ fn private_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn private_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut temporary = private_tempfile(path)?;
+    temporary.write_all(bytes)?;
+    persist_private(temporary, path)
+}
+
 async fn verify_cleanup(lease: &Lease, runtime: &RuntimeState) -> io::Result<()> {
-    use std::io::Read;
     let isolation = lease.isolation.as_ref().expect("isolation checked");
     let tree = current_tree(isolation, runtime).await?;
     let base_tree = object_id(
@@ -743,11 +854,7 @@ async fn verify_cleanup(lease: &Lease, runtime: &RuntimeState) -> io::Result<()>
     let manifest_path = directory.join("manifest.json");
     let patch_path = directory.join("recovery.patch");
     for path in [&manifest_path, &patch_path] {
-        if !fs::symlink_metadata(path)?.file_type().is_file() {
-            return Err(io::Error::other(
-                "recovery artifact is not an ordinary file; worktree retained",
-            ));
-        }
+        ordinary_file(path)?;
     }
     let mut manifest = Vec::new();
     fs::File::open(manifest_path)?
@@ -757,17 +864,17 @@ async fn verify_cleanup(lease: &Lease, runtime: &RuntimeState) -> io::Result<()>
         return Err(io::Error::other("recovery manifest exceeds budget"));
     }
     let manifest: Preservation = serde_json::from_slice(&manifest)?;
-    let mut patch = Vec::new();
-    fs::File::open(&patch_path)?
-        .take(MAX_PATCH_BYTES as u64 + 1)
-        .read_to_end(&mut patch)?;
     if !manifest.cleanup_allowed
-        || patch.len() > MAX_PATCH_BYTES
         || manifest.task_id != lease.task_id
         || manifest.base != isolation.base
         || manifest.tree != tree
-        || manifest.patch_sha256 != sha256_hex(&patch)
-        || replay_patch(isolation, runtime, &patch_path).await? != tree
+    {
+        return Err(io::Error::other("recovery manifest no longer matches worktree; worktree retained"));
+    }
+    let fingerprint = patch_fingerprint(&patch_path).await?;
+    if manifest.patch_sha256 != fingerprint.sha256
+        || manifest.patch_bytes.is_some_and(|bytes| bytes != fingerprint.bytes)
+        || replay_verified_patch(isolation, runtime, &patch_path, &fingerprint).await? != tree
     {
         return Err(io::Error::other(
             "recovery artifact no longer matches worktree; worktree retained",
@@ -884,31 +991,150 @@ pub async fn discard_unsubmitted_branch(lease: &Lease, runtime: &RuntimeState) -
     Ok(())
 }
 
-async fn checked(cmd: &mut Command, label: &str, limit: usize) -> io::Result<String> {
-    let result = run_with_capture(
-        std::mem::replace(cmd, Command::new("git")),
-        30_000,
-        limit,
-        CaptureMode::Prefix,
-        CancellationToken::new(),
-    )
-    .await?;
-    if result.exit_code != Some(0)
-        || result.timed_out
-        || result.cancelled
-        || result.stdout_truncated
-    {
+fn process_succeeded(result: &ProcessResult, label: &str) -> io::Result<()> {
+    if result.exit_code != Some(0) || result.timed_out || result.cancelled {
         return Err(io::Error::other(format!(
             "{label} failed (exit {:?}, timed out {}, truncated {})",
             result.exit_code, result.timed_out, result.stdout_truncated
         )));
     }
+    Ok(())
+}
+
+async fn captured(cmd: &mut Command, label: &str, limit: usize, timeout_ms: u64) -> io::Result<ProcessResult> {
+    let result = run_with_capture(
+        std::mem::replace(cmd, Command::new("git")),
+        timeout_ms,
+        limit,
+        CaptureMode::Prefix,
+        CancellationToken::new(),
+    ).await?;
+    process_succeeded(&result, label)?;
+    Ok(result)
+}
+
+async fn checked_with_timeout(cmd: &mut Command, label: &str, limit: usize, timeout_ms: u64) -> io::Result<String> {
+    let result = captured(cmd, label, limit, timeout_ms).await?;
+    if result.stdout_truncated {
+        return Err(io::Error::other(format!("{label} failed (exit {:?}, timed out {}, truncated true)",result.exit_code,result.timed_out)));
+    }
     Ok(result.stdout)
+}
+
+async fn checked(cmd: &mut Command, label: &str, limit: usize) -> io::Result<String> {
+    checked_with_timeout(cmd, label, limit, 30_000).await
+}
+
+async fn bounded_diagnostic(cmd: &mut Command, label: &str, limit: usize) -> io::Result<Option<String>> {
+    let result = captured(cmd, label, limit, PATCH_TIMEOUT_MS).await?;
+    Ok((!result.stdout_truncated).then_some(result.stdout))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn large_binary_patch_preserves_reconstructs_and_cleans_scoped_worktree() {
+        use std::io::{Seek, SeekFrom};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("scope")).unwrap();
+        let repo = fs::canonicalize(repo).unwrap();
+        let runtime = RuntimeState::open(&root, 0).unwrap();
+        checked(isolation_git(&repo, &runtime).args(["init", "-q"]), "init fixture", 4096).await.unwrap();
+        fs::write(repo.join("scope/input.txt"), b"original").unwrap();
+        checked(isolation_git(&repo, &runtime).args(["add", "--", "."]), "stage fixture", 4096).await.unwrap();
+        checked(isolation_git(&repo, &runtime).args(["commit", "-qm", "base"]), "commit fixture", 4096).await.unwrap();
+        let base = object_id(isolation_git(&repo, &runtime).args(["rev-parse", "HEAD"]), "fixture base").await.unwrap();
+        let task_id = "t_largepatch";
+        let checkout = root.join("checkout");
+        let lease = Lease {
+            task_id: task_id.into(),
+            original_root: repo.join("scope"),
+            active_root: checkout.join("scope"),
+            worker_pid: None,
+            expires_at: Utc::now() + TimeDelta::seconds(60),
+            isolation: Some(Isolation {
+                repo_root: repo.clone(), worktree_path: checkout.clone(), branch: format!("gemlatch/{task_id}"),
+                base: base.clone(), export_patch_only: false, cargo_target_dir: None,
+                private_cargo_target: false, pooled_cargo_target: false, cargo_target_lock: None,
+                worktree_prepare_ms: 0,
+            }),
+        };
+        create(&lease, &runtime).await.unwrap();
+        validate_checkout(&lease).unwrap();
+        let isolation = lease.isolation.as_ref().unwrap();
+        let mut bytes = vec![0u8; 11 * 1024 * 1024];
+        let mut seed = 0x4da276637f40acf1u64;
+        for chunk in bytes.chunks_mut(8) {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            chunk.copy_from_slice(&seed.to_le_bytes()[..chunk.len()]);
+        }
+        bytes[0] = 0;
+        let large = lease.active_root.join("large.bin");
+        fs::write(&large, &bytes).unwrap();
+        let original_blob = object_id(
+            isolation_git(&checkout, &runtime).args(["hash-object", "scope/large.bin"]),
+            "original binary blob",
+        ).await.unwrap();
+        fs::write(checkout.join("outside.txt"), b"private out-of-scope change").unwrap();
+        let full_tree = current_tree(isolation, &runtime).await.unwrap();
+        let redactor = Redactor::new(&crate::redact::RedactionConfig::default(), None).unwrap();
+        let result = collect(&lease, &runtime, true, &redactor).await.unwrap().unwrap();
+        assert_eq!(result.artifact_status.as_deref(), Some("verified"), "{:?}", result.preservation_error);
+        assert!(result.preservation_error.is_none() && result.retained_worktree.is_none());
+        let recovery = result.recovery_path.as_ref().unwrap();
+        let delivery = result.delivery_patch_path.as_ref().unwrap();
+        let recovery_fingerprint = patch_fingerprint(recovery).await.unwrap();
+        let delivery_fingerprint = patch_fingerprint(delivery).await.unwrap();
+        assert!(recovery_fingerprint.bytes > MAX_DIAGNOSTIC_BYTES as u64);
+        assert!(delivery_fingerprint.bytes > MAX_DIAGNOSTIC_BYTES as u64);
+        assert_eq!(result.recovery_sha256.as_deref(), Some(recovery_fingerprint.sha256.as_str()));
+        assert_eq!(replay_verified_patch(isolation, &runtime, recovery, &recovery_fingerprint).await.unwrap(), full_tree);
+        assert_eq!(object_id(
+            isolation_git(&checkout, &runtime).args(["rev-parse", &format!("{full_tree}:scope/large.bin")]),
+            "recovered binary blob",
+        ).await.unwrap(), original_blob);
+        assert!(object_id(isolation_git(&checkout, &runtime).args(["rev-parse", &format!("{full_tree}:outside.txt")]), "preserved outside change").await.is_ok());
+        let delivery_tree = result.delivery_tree.as_ref().unwrap();
+        assert_eq!(replay_verified_patch(isolation, &runtime, delivery, &delivery_fingerprint).await.unwrap(), *delivery_tree);
+        let commit = result.commit_sha.as_ref().unwrap();
+        let changed = checked(isolation_git(&repo, &runtime).args(["diff", "--name-only", &base, commit]), "scoped changes", 4096).await.unwrap();
+        assert_eq!(changed.trim(), "scope/large.bin");
+        assert_eq!(object_id(isolation_git(&repo, &runtime).args(["rev-parse", &format!("{commit}:scope/large.bin")]), "delivered binary blob").await.unwrap(), original_blob);
+        assert!(!result.patch_applicable);
+        assert!(fs::read_to_string(result.patch_path.as_ref().unwrap()).unwrap().starts_with("# Inspection only:"));
+        let limited = bounded_diagnostic(
+            &mut tree_diff_command(isolation, &runtime, &full_tree, FULL_SCOPE, false), "tiny fixture display budget", 16,
+        ).await.unwrap();
+        assert!(limited.is_none());
+        let (inspection, applicable) = inspection_patch(limited, &redactor);
+        assert!(!applicable && inspection.starts_with("# Inspection only:"));
+        assert!(!inspection.contains("outside.txt"));
+
+        let mut file = OpenOptions::new().read(true).write(true).open(recovery).unwrap();
+        let mut first = [0u8; 1];
+        file.read_exact(&mut first).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(&[first[0] ^ 0x80]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert!(remove(&lease, &runtime).await.is_err());
+        assert!(checkout.is_dir());
+        let mut file = OpenOptions::new().write(true).open(recovery).unwrap();
+        file.write_all(&first).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        remove(&lease, &runtime).await.unwrap();
+        assert!(!checkout.exists());
+        assert_eq!(patch_fingerprint(recovery).await.unwrap(), recovery_fingerprint);
+        assert_eq!(object_id(isolation_git(&repo, &runtime).args(["rev-parse", &format!("{commit}:scope/large.bin")]), "retained delivery after cleanup").await.unwrap(), original_blob);
+    }
 
     #[test]
     fn target_pool_bounds_slots_and_reuses_released_slot() {

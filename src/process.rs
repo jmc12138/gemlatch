@@ -19,7 +19,8 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -90,11 +91,40 @@ pub async fn run(
 #[doc = " capture budget is rejected. Unlike shell::execute, this generic runner does"]
 #[doc = " not impose the shell-specific 300-second timeout cap."]
 pub async fn run_with_capture(
+    command: Command,
+    timeout_ms: u64,
+    max_bytes: usize,
+    capture_mode: CaptureMode,
+    cancel: CancellationToken,
+) -> io::Result<ProcessResult> {
+    run_with_capture_inner(command, timeout_ms, max_bytes, capture_mode, cancel, None).await
+}
+
+pub(crate) async fn run_with_stdout_file(
+    command: Command,
+    timeout_ms: u64,
+    max_bytes: usize,
+    cancel: CancellationToken,
+    file: &mut tokio::fs::File,
+) -> io::Result<(ProcessResult, String)> {
+    let mut sink = StdoutFile { file, hash: Sha256::new() };
+    let result = run_with_capture_inner(command, timeout_ms, max_bytes, CaptureMode::Prefix, cancel, Some(&mut sink)).await?;
+    let sha256 = sink.hash.finalize().iter().map(|b|format!("{b:02x}")).collect();
+    Ok((result, sha256))
+}
+
+struct StdoutFile<'a> {
+    file: &'a mut tokio::fs::File,
+    hash: Sha256,
+}
+
+async fn run_with_capture_inner(
     mut command: Command,
     timeout_ms: u64,
     max_bytes: usize,
     capture_mode: CaptureMode,
     cancel: CancellationToken,
+    mut stdout_file: Option<&mut StdoutFile<'_>>,
 ) -> io::Result<ProcessResult> {
     if timeout_ms == 0 || max_bytes == 0 {
         return Err(io::Error::new(
@@ -137,8 +167,8 @@ pub async fn run_with_capture(
         let execution = async {
             tokio::try_join!(
                 wait(&mut child, &mut status),
-                drain(&mut stdout_pipe, &mut stdout),
-                drain(&mut stderr_pipe, &mut stderr),
+                drain(&mut stdout_pipe, &mut stdout, stdout_file.as_deref_mut()),
+                drain(&mut stderr_pipe, &mut stderr, None),
             )?;
             Ok(())
         };
@@ -162,8 +192,8 @@ pub async fn run_with_capture(
             let _ = tokio::time::timeout(CLEANUP_TIMEOUT, async {
                 tokio::try_join!(
                     wait(&mut child, &mut status),
-                    drain(&mut stdout_pipe, &mut stdout),
-                    drain(&mut stderr_pipe, &mut stderr),
+                    drain(&mut stdout_pipe, &mut stdout, stdout_file.as_deref_mut()),
+                    drain(&mut stderr_pipe, &mut stderr, None),
                 )
             })
             .await;
@@ -183,12 +213,20 @@ async fn wait(child: &mut Child, status: &mut Option<ExitStatus>) -> io::Result<
     Ok(())
 }
 
-async fn drain(reader: &mut (impl AsyncRead + Unpin), capture: &mut Capture) -> io::Result<()> {
+async fn drain(
+    reader: &mut (impl AsyncRead + Unpin),
+    capture: &mut Capture,
+    mut file: Option<&mut StdoutFile<'_>>,
+) -> io::Result<()> {
     let mut buffer = [0u8; 8192];
     loop {
         let count = reader.read(&mut buffer).await?;
         if count == 0 {
             return Ok(());
+        }
+        if let Some(sink) = file.as_deref_mut() {
+            sink.file.write_all(&buffer[..count]).await?;
+            sink.hash.update(&buffer[..count]);
         }
         capture.push(&buffer[..count]);
     }
