@@ -1034,8 +1034,14 @@ fn fixed_prior_session_fields(record:&FixedReceipt,r:&Value,chat:&str,target_id:
         && (r["ui_mode"].is_null()||r["web_model"].is_null())
         && proof.chat==chat&&proof.target_id==target_id{
         let prior=FixedReceipt{path:proof.prior_path.clone(),sha256:proof.prior_sha256.clone(),retired:None};
-        if let Some(saved)=retirement_prior_report(&prior,&proof.prior_task_id,chat)
-            && saved["status"]=="completed"&&saved["exit_code"].as_i64()==Some(0)&&saved["exit_reason"]=="completed"&&saved["target_id"].as_str()==Some(target_id){
+        let verified_prior_target=match proof.reopened_from.as_deref(){
+            Some(old) if retired_receipt_matches(record,r,&proof.evidence.task_id,chat,target_id)=>Some(old),
+            Some(_)=>None,
+            None=>Some(target_id)
+        };
+        if let Some(expected_target)=verified_prior_target
+            && let Some(saved)=retirement_prior_report(&prior,&proof.prior_task_id,chat)
+            && saved["status"]=="completed"&&saved["exit_code"].as_i64()==Some(0)&&saved["exit_reason"]=="completed"&&saved["target_id"].as_str()==Some(expected_target){
             if r["ui_mode"].is_null(){ui_mode=saved["ui_mode"].as_str().map(str::to_owned);}
             if r["web_model"].is_null(){web_model=saved["web_model"].as_str().map(str::to_owned);}
         }
@@ -1599,7 +1605,7 @@ mod fixed_lane_tests{
         let old="11111111111111111111111111111111";let new="22222222222222222222222222222222";
         let prior_id="t_00000000000000000000000000000001";let pid="t_00000000000000000000000000000002";
         let prior_path=d.path().join("prior.json");
-        fs::write(&prior_path,serde_json::to_vec(&json!({"task_id":prior_id,"chat_url":chat,"target_id":old,"send_phase":"sent","status":"completed","exit_code":0,"exit_reason":"completed"})).unwrap()).unwrap();
+        fs::write(&prior_path,serde_json::to_vec(&json!({"task_id":prior_id,"chat_url":chat,"target_id":old,"send_phase":"sent","status":"completed","exit_code":0,"exit_reason":"completed","ui_mode":"task","web_model":"Neon"})).unwrap()).unwrap();
         let prior=make_receipt(prior_path.to_str().unwrap(),prior_id,chat).unwrap();
         let lane=FixedLane{role:"worker".into(),target_id:old.into(),chat:Some(chat.into()),last_task_id:Some(prior_id.into()),receipt:Some(prior.clone()),pending_task_id:Some(pid.into()),opening:false};
         let t=CdpTarget{id:new.into(),target_type:"page".into(),title:String::new(),url:chat.into(),web_socket_debugger_url:None};
@@ -1614,7 +1620,11 @@ mod fixed_lane_tests{
         let e=TerminalEvidence{task_id:pid.into(),batch_id:"j_0123456789abcdef0123-c0-w0".into(),revision:13,checkpoint_token:"1".repeat(64),batch_index:0,status:"failed".into(),exit_code:12,exit_reason:"cdp_unavailable".into(),target_id:None,report_path:path.clone(),report_sha256:hash.clone(),lease_absent:true};
         let mut record=FixedReceipt{path,sha256:hash,retired:Some(RetiredProof{evidence:e,chat:chat.into(),target_id:new.into(),origin_confirmed:false,adopted_compound:true,prior_task_id:prior_id.into(),prior_path:prior.path.clone(),prior_sha256:prior.sha256.clone(),reopened_from:Some(old.into())})};
         assert!(fixed_receipt_verified(&record,pid,chat,new,false,true));assert!(!fixed_receipt_verified(&record,pid,chat,new,true,true));
+        assert_eq!(fixed_prior_session_fields(&record,&raw,chat,new),(Some("task".into()),Some("Neon".into())));
+        assert_eq!(fixed_prior_session_fields(&record,&raw,chat,old),(None,None));
+        assert_eq!(fixed_prior_session_fields(&record,&raw,"https://gemini.google.com/app/other",new),(None,None));
         record.retired.as_mut().unwrap().reopened_from=Some("33333333333333333333333333333333".into());assert!(!fixed_receipt_verified(&record,pid,chat,new,false,true));
+        assert_eq!(fixed_prior_session_fields(&record,&raw,chat,new),(None,None));
         record.retired.as_mut().unwrap().reopened_from=Some(old.into());record.retired.as_mut().unwrap().evidence.target_id=Some(old.into());assert!(!fixed_receipt_verified(&record,pid,chat,new,false,true));
     }
     #[test]fn scoped_readiness_counts_only_verified_idle_roles(){
