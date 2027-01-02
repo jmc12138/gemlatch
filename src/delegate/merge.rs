@@ -77,6 +77,7 @@ struct TaskDiff {
     id: String,
     files: Vec<String>,
     patch: PathBuf,
+    independently_ready_regular_paths: bool,
 }
 
 pub fn preflight(root: Option<&Path>, inputs: &[MergeTaskInput]) -> MergeReadiness {
@@ -204,10 +205,15 @@ pub fn preflight(root: Option<&Path>, inputs: &[MergeTaskInput]) -> MergeReadine
                 if let Err(message) = trial {
                     task.conflict_files = conflict_paths(root, &index, &files, &message);
                 }
+                let independently_ready_regular_paths = task.ready
+                    && task.patch_applies_cleanly == Some(true)
+                    && task.base_head.as_deref() == Some(target_head.as_str())
+                    && regular_path_changes(root, &target_head, task.commit_sha.as_deref().unwrap_or(""), &files);
                 diffs.push(TaskDiff {
                     id: input.id.clone(),
                     files,
                     patch: patch_path,
+                    independently_ready_regular_paths,
                 });
             }
             Err(reason) => task.reason = reason,
@@ -248,7 +254,13 @@ pub fn preflight(root: Option<&Path>, inputs: &[MergeTaskInput]) -> MergeReadine
                 conflict_files: Vec::new(),
                 reason: "left_simulation_failed".into(),
             };
-            if reset_index(root, &index, &target_head)
+            if left.independently_ready_regular_paths
+                && right.independently_ready_regular_paths
+                && disjoint_regular_paths(&left.files, &right.files)
+            {
+                pair.checked = true;
+                pair.reason = "disjoint_regular_paths_verified".into();
+            } else if reset_index(root, &index, &target_head)
                 .and_then(|_| apply_patch(root, &index, &left.patch, ApplyMode::Merge))
                 .is_ok()
             {
@@ -357,6 +369,61 @@ pub fn preflight(root: Option<&Path>, inputs: &[MergeTaskInput]) -> MergeReadine
     result.reason = (!stable).then(|| "target_changed_during_preflight".into());
     result.merge_preflight_ms = started.elapsed().as_millis() as u64;
     result
+}
+
+// Fast-path proof is intentionally narrower than Git's accepted pathname set.
+// Ambiguous names, structural changes, attributes and renames use the real pair trials.
+fn safe_regular_path(path: &str) -> bool {
+    path.split('/').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && !part.ends_with('.')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            && !matches!(
+                part.split('.').next().unwrap_or("").to_ascii_uppercase().as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "COM0" | "COM1" | "COM2" | "COM3"
+                    | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+                    | "LPT0" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5"
+                    | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+            )
+    })
+}
+
+fn disjoint_regular_paths(left: &[String], right: &[String]) -> bool {
+    left.iter().chain(right).all(|path| safe_regular_path(path))
+        && left.iter().all(|a| right.iter().all(|b| {
+            for (x, y) in a.split('/').zip(b.split('/')) {
+                if x != y {
+                    // Even differing directory spellings can alias on Windows.
+                    return !x.eq_ignore_ascii_case(y);
+                }
+            }
+            // Same path or one is an ancestor of the other.
+            false
+        }))
+}
+
+fn regular_path_changes(root: &Path, base: &str, commit: &str, files: &[String]) -> bool {
+    let Ok(out) = git(root)
+        .args(["diff", "--raw", "--no-abbrev", "--no-renames", "-z", "--no-ext-diff", base, commit, "--"])
+        .output()
+    else { return false; };
+    if !out.status.success() { return false; }
+    let Ok(raw) = std::str::from_utf8(&out.stdout) else { return false; };
+    let Some(raw) = raw.strip_suffix('\0') else { return raw.is_empty() && files.is_empty(); };
+    let entries: Vec<_> = raw.split('\0').collect();
+    if entries.len() % 2 != 0 { return false; }
+    let mut changed = BTreeSet::new();
+    for pair in entries.chunks_exact(2) {
+        let fields: Vec<_> = pair[0].split_whitespace().collect();
+        if fields.len() != 5
+            || !matches!((fields[0], fields[1], fields[4]),
+                (":000000", "100644", "A") | (":100644", "100644", "M"))
+            || !safe_regular_path(pair[1])
+            || !changed.insert(pair[1])
+        { return false; }
+    }
+    changed.len() == files.len() && files.iter().all(|file| changed.contains(file.as_str()))
 }
 
 fn read_diff(
@@ -932,6 +999,88 @@ mod tests {
         assert_eq!(git_ok(root, &["status", "--porcelain"]), "");
     }
     #[test]
+    fn disjoint_path_proof_rejects_aliases_structural_and_special_paths() {
+        let proof = |a: &str, b: &str| disjoint_regular_paths(&[a.into()], &[b.into()]);
+        assert!(proof("paper/a.pdf", "paper/b.pdf"));
+        assert!(!proof("paper/a.pdf", "paper/a.pdf/content"));
+        assert!(!proof("Paper/a.pdf", "paper/b.pdf"));
+        assert!(!proof("paper/a.pdf", "paper/A.pdf"));
+        assert!(!proof("paper/a.pdf", "paper/A.pdf/content"));
+        assert!(!proof("paper/.gitattributes", "paper/b.pdf"));
+        assert!(!proof("paper/short~1", "paper/b.pdf"));
+        assert!(!proof("paper/CON.txt", "paper/b.pdf"));
+        assert!(!proof("paper/what.", "paper/b.pdf"));
+        assert!(!proof("paper/caf?.pdf", "paper/b.pdf"));
+    }
+
+    #[test]
+    fn independent_binary_tasks_skip_pair_trial_but_merge_exactly() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let base = seed_repo(root);
+        let mut inputs = Vec::new();
+        let a = [0, 1, 2, 255, 0, 42].repeat(4096);
+        let b = [0, 18, 255, 2, 0, 99].repeat(4096);
+        for (id, path, bytes) in [("a", "a.pdf", &a), ("b", "b.pdf", &b)] {
+            git_ok(root, &["checkout", "-qb", id, &base]);
+            fs::write(root.join(path), bytes).unwrap();
+            git_ok(root, &["add", path]);
+            git_ok(root, &["commit", "-qm", id]);
+            inputs.push(MergeTaskInput {
+                id: id.into(),
+                task_id: None,
+                status: "completed".into(),
+                exit_code: 0,
+                base_head: Some(base.clone()),
+                commit_sha: Some(git_ok(root, &["rev-parse", "HEAD"])),
+            });
+        }
+        git_ok(root, &["checkout", "-q", &base]);
+        let r = preflight(Some(root), &inputs);
+        assert!(r.tasks.iter().all(|t| t.ready), "{r:?}");
+        assert_eq!(r.pairs[0].reason, "disjoint_regular_paths_verified");
+        assert_eq!(r.suggested_order, ["a", "b"]);
+        assert!(r.pairs[0].checked && !r.pairs[0].conflict);
+        assert_eq!(git_ok(root, &["status", "--porcelain"]), "");
+        assert!(!root.join("a.pdf").exists() && !root.join("b.pdf").exists());
+        // Independently apply the suggested order and assert the exact blobs.
+        git_ok(root, &["cherry-pick", inputs[0].commit_sha.as_deref().unwrap()]);
+        git_ok(root, &["cherry-pick", inputs[1].commit_sha.as_deref().unwrap()]);
+        assert_eq!(fs::read(root.join("a.pdf")).unwrap(), a);
+        assert_eq!(fs::read(root.join("b.pdf")).unwrap(), b);
+    }
+
+    #[test]
+    fn path_prefix_conflict_and_rename_use_real_trials() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let base = seed_repo(root);
+        let mut inputs = Vec::new();
+        for (id, path) in [("a", "output"), ("b", "output/child")] {
+            git_ok(root, &["checkout", "-qb", id, &base]);
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, [0, 4, 5]).unwrap();
+            git_ok(root, &["add", path]);
+            git_ok(root, &["commit", "-qm", id]);
+            inputs.push(MergeTaskInput {
+                id: id.into(), task_id: None, status: "completed".into(), exit_code: 0,
+                base_head: Some(base.clone()), commit_sha: Some(git_ok(root, &["rev-parse", "HEAD"])),
+            });
+        }
+        git_ok(root, &["checkout", "-q", &base]);
+        let r = preflight(Some(root), &inputs);
+        assert!(r.pairs[0].checked && r.pairs[0].conflict, "{r:?}");
+        assert_eq!(r.pairs[0].reason, "trial_merge_failed_after_left");
+        assert_eq!(r.suggested_order.len(), 1);
+        git_ok(root, &["checkout", "-qb", "rename", &base]);
+        git_ok(root, &["mv", "worker.txt", "renamed.txt"]);
+        git_ok(root, &["commit", "-qm", "rename"]);
+        let commit = git_ok(root, &["rev-parse", "HEAD"]);
+        assert!(!regular_path_changes(root, &base, &commit, &["renamed.txt".into()]));
+    }
+
+    #[test]
     fn probe_merge_triple() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
@@ -969,6 +1118,7 @@ mod tests {
         assert_eq!(index, fs::read(root.join(".git/index")).unwrap());
         assert_eq!(run(&["status", "--porcelain"]), "");
         assert!(r.pairs.iter().all(|p| p.checked && !p.conflict));
+        assert!(r.pairs.iter().all(|p| p.reason != "disjoint_regular_paths_verified"));
         assert_eq!(r.tasks[2].reason, "cumulative_trial_merge_failed");
         assert!(!r.tasks[2].ready);
         assert!(r.tasks[2].can_fast_forward);
